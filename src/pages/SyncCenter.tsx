@@ -1236,8 +1236,32 @@ function ConnectedSync() {
 }
 
 export default function SyncCenter() {
-  const { syncConfig } = useApp();
+  const { syncConfig, serverStorage } = useApp();
   const connected = Boolean(syncConfig && syncConfig.token && syncConfig.repo);
+  if (serverStorage?.enabled) {
+    return (
+      <div className="sync-page">
+        <PageHeader
+          eyebrow="MULTI-DEVICE SYNC"
+          title="多端同步"
+          description="通过 GitHub、Gitee 或 GitLab 的专用私有仓库，在多台设备之间安全同步库存。"
+        />
+        <InlineAlert
+          tone="warning"
+          icon={<AlertTriangle size={18} />}
+          title="当前使用团队服务器存储"
+          actions={
+            <Link to="/storage" className={buttonClass('primary', 'sm')}>
+              <span className="btn-label">前往团队服务器</span>
+            </Link>
+          }
+        >
+          已启用团队服务器存储，库存集中保存在自定义服务器上，Git 多端同步暂不可用。如需改用 Git
+          私有仓库同步，请先在「团队服务器」页退出团队服务器模式。
+        </InlineAlert>
+      </div>
+    );
+  }
   return (
     <div className="sync-page">
       {connected ? (

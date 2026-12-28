@@ -113,6 +113,7 @@
   .intake-layout,
   .data-layout,
   .settings-grid,
+  .storage-grid,
   .sync-setup-grid,
   .sync-grid {
     grid-template-columns: minmax(0, 1fr);

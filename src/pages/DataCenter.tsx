@@ -87,7 +87,7 @@ type ImportSuccess = {
 };
 
 export default function DataCenter() {
-  const { items, movements, operations, settings, refresh } = useApp();
+  const { items, movements, operations, settings, serverStorage, refresh } = useApp();
   const toast = useToast();
   const confirm = useConfirm();
 
@@ -104,6 +104,7 @@ export default function DataCenter() {
   const [exporting, setExporting] = useState<InventoryExportFormat | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+  const serverMode = Boolean(serverStorage?.enabled);
 
   const defaults: InventoryImportDefaults = useMemo(
     () => ({
@@ -276,6 +277,10 @@ export default function DataCenter() {
   };
 
   const handleRestoreFile = async (file: File) => {
+    if (serverMode) {
+      toast.warning('团队服务器模式下不可在本机恢复备份', '请先退出团队服务器模式，避免单台设备的备份覆盖团队库存。');
+      return;
+    }
     setRestoring(true);
     try {
       const text = await file.text();
@@ -680,22 +685,37 @@ export default function DataCenter() {
               导出完整备份（.json）
             </Button>
             <div className="backup-restore">
-              <div className="backup-restore-label">
-                <strong>从备份恢复</strong>
-                <span>恢复会替换本机的库存、流水与单据，请先确认已保存当前备份。</span>
-              </div>
-              <FileDrop
-                compact
-                accept=".json"
-                onFile={(file) => void handleRestoreFile(file)}
-                title={restoring ? '正在校验备份…' : '选择备份文件（.json）恢复'}
-                hint="仅接受 LanStock 完整备份文件"
-                icon={restoring ? <Loader2 size={18} className="spin" /> : <UploadCloud size={18} />}
-              />
+              {serverMode ? (
+                <div className="backup-restore-label">
+                  <strong>从备份恢复（团队服务器模式下不可用）</strong>
+                  <span>
+                    为避免单台设备的备份覆盖团队库存，团队服务器模式禁用了本机恢复。请先退出团队服务器模式，在本地模式恢复后再按需连接；服务器数据目录的备份请由管理员处理。
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <div className="backup-restore-label">
+                    <strong>从备份恢复</strong>
+                    <span>恢复会替换本机的库存、流水与单据，请先确认已保存当前备份。</span>
+                  </div>
+                  <FileDrop
+                    compact
+                    accept=".json"
+                    onFile={(file) => void handleRestoreFile(file)}
+                    title={restoring ? '正在校验备份…' : '选择备份文件（.json）恢复'}
+                    hint="仅接受 LanStock 完整备份文件"
+                    icon={restoring ? <Loader2 size={18} className="spin" /> : <UploadCloud size={18} />}
+                  />
+                </>
+              )}
             </div>
             <div className="backup-note">
               <ShieldCheck size={14} />
-              <span>多端同步与本地备份互不替代：同步在设备间合并流水；备份用于完整保存或迁移单台设备的数据。</span>
+              <span>
+                {serverMode
+                  ? '团队服务器模式下，完整备份可导出当前团队库存；服务器端数据目录仍应由管理员定期备份。'
+                  : '多端同步与本地备份互不替代：同步在设备间合并流水；备份用于完整保存或迁移单台设备的数据。'}
+              </span>
             </div>
           </div>
         </aside>

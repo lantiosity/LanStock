@@ -9,6 +9,7 @@ import {
   Loader2,
   PackageSearch,
   ScrollText,
+  Server,
   Settings2,
   Smartphone
 } from 'lucide-react';
@@ -16,6 +17,7 @@ import { cn } from '@/lib/cn';
 import { relativeTime } from '@/lib/format';
 import { useApp } from '@/context/AppContext';
 import { useSync } from '@/context/SyncContext';
+import { useServerStorage } from '@/context/ServerStorageContext';
 import { APP_VERSION } from '@shared/version';
 import { BrandMark } from './Logo';
 
@@ -30,20 +32,45 @@ const MAIN_NAV = [
 
 const SYSTEM_NAV = [
   { to: '/sync', label: '多端同步', icon: CloudCog },
+  { to: '/storage', label: '团队服务器', icon: Server },
   { to: '/settings', label: '设置', icon: Settings2 }
 ];
 
 export function Sidebar() {
-  const { settings, syncConfig, items } = useApp();
-  const { syncing } = useSync();
+  const { settings, syncConfig, serverStorage, items } = useApp();
+  const { syncing: gitSyncing } = useSync();
+  const { syncing: serverSyncing } = useServerStorage();
   const connected = Boolean(syncConfig?.token && syncConfig?.repo);
+  const serverMode = Boolean(serverStorage?.enabled);
   const activeCount = items.filter((i) => !i.deletedAt).length;
 
+  let cardTo = '/sync';
   let syncTitle = '开启多端同步';
   let syncSub = 'Git 私有仓库 · 端到端加密';
   let syncTone = 'idle';
-  if (connected) {
-    if (syncing) {
+  let cardSyncing = gitSyncing;
+  if (serverMode && serverStorage) {
+    cardTo = '/storage';
+    cardSyncing = serverSyncing;
+    if (serverSyncing) {
+      syncTitle = '正在保存…';
+      syncSub = '同步团队库存中';
+      syncTone = 'syncing';
+    } else if (serverStorage.lastStatus === 'error') {
+      syncTitle = '团队服务器异常';
+      syncSub = '点击查看错误并重试';
+      syncTone = 'error';
+    } else if (serverStorage.lastSyncAt) {
+      syncTitle = serverStorage.serverName || '团队服务器';
+      syncSub = `团队库存已同步 · ${relativeTime(serverStorage.lastSyncAt)}`;
+      syncTone = 'success';
+    } else {
+      syncTitle = serverStorage.serverName || '团队服务器';
+      syncSub = '等待首次同步';
+      syncTone = 'idle';
+    }
+  } else if (connected) {
+    if (gitSyncing) {
       syncTitle = '正在同步…';
       syncSub = '与云端安全合并中';
       syncTone = 'syncing';
@@ -116,9 +143,9 @@ export function Sidebar() {
       </nav>
 
       <div className="sidebar-foot">
-        <Link to="/sync" className={cn('sidebar-sync-card', `tone-${syncTone}`)} title={syncTitle}>
+        <Link to={cardTo} className={cn('sidebar-sync-card', `tone-${syncTone}`)} title={syncTitle}>
           <span className="sync-card-icon">
-            {syncing ? <Loader2 size={18} className="spin" /> : <CloudCog size={18} />}
+            {cardSyncing ? <Loader2 size={18} className="spin" /> : serverMode ? <Server size={18} /> : <CloudCog size={18} />}
           </span>
           <span className="sync-card-text">
             <strong>{syncTitle}</strong>

@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   PackageSearch,
   Search,
+  Server,
   Settings2,
   Sparkles,
   X
@@ -70,7 +71,8 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       { id: 'act-bom', title: 'BOM 配料出库', subtitle: '上传 BOM，自动匹配库存与缺料分析', keywords: 'BOM 配料 出库 领料 缺料 bom outbound', to: '/outbound/bom', icon: <ArrowUpFromLine size={17} />, group: '快捷操作' },
       { id: 'act-quick-out', title: '手动出库 / 扫码出库', subtitle: '选择批次或扫描 LanStock 标签', keywords: '出库 领料 手动 扫码 quick outbound', to: '/outbound/quick', icon: <ArrowUpFromLine size={17} />, group: '快捷操作' },
       { id: 'act-data', title: '导入 / 导出库存数据', subtitle: 'CSV、Excel、JSON 与完整备份', keywords: '导入 导出 excel csv json 备份 数据 data', to: '/data', icon: <DatabaseBackup size={17} />, group: '快捷操作' },
-      { id: 'act-sync', title: '多端同步', subtitle: 'GitHub / Gitee / GitLab 私有仓库', keywords: '同步 git github gitee gitlab 加密 云端 sync', to: '/sync', icon: <CloudCog size={17} />, group: '快捷操作' }
+      { id: 'act-sync', title: '多端同步', subtitle: 'GitHub / Gitee / GitLab 私有仓库', keywords: '同步 git github gitee gitlab 加密 云端 sync', to: '/sync', icon: <CloudCog size={17} />, group: '快捷操作' },
+      { id: 'act-storage', title: '团队服务器', subtitle: '库存集中保存到自定义服务器，成员共享', keywords: '团队 服务器 集中 共享 server storage team', to: '/storage', icon: <Server size={17} />, group: '快捷操作' }
     ],
     []
   );
@@ -81,6 +83,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       { id: 'page-inv', title: '库存管理', subtitle: '搜索、筛选、编辑与标签打印', keywords: '库存 物料 列表 inventory', to: '/inventory', icon: <PackageSearch size={17} />, group: '页面' },
       { id: 'page-history', title: '出入库流水', subtitle: '完整审计记录与撤销冲正', keywords: '流水 记录 历史 单据 审计 history', to: '/history', icon: <DatabaseBackup size={17} />, group: '页面' },
       { id: 'page-sync', title: '多端同步', subtitle: '连接 Git 私有仓库，多设备安全同步', keywords: '同步 云 多端 sync', to: '/sync', icon: <CloudCog size={17} />, group: '页面' },
+      { id: 'page-storage', title: '团队服务器', subtitle: '将库存集中保存在团队自己的服务器', keywords: '团队 服务器 集中 存储 server storage team', to: '/storage', icon: <Server size={17} />, group: '页面' },
       { id: 'page-settings', title: '设置', subtitle: '工作区、默认值、演示数据与备份', keywords: '设置 偏好 工作区 settings', to: '/settings', icon: <Settings2 size={17} />, group: '页面' }
     ],
     []

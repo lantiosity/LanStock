@@ -14,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   ScanLine,
+  Server,
   ShieldCheck,
   Sparkles,
   Undo2,
@@ -49,7 +50,7 @@ import {
   type OperationView
 } from '@/lib/selectors';
 import { Badge } from '@/components/ui/Badge';
-import { Button } from '@/components/ui/Button';
+import { Button, buttonClass } from '@/components/ui/Button';
 import { InlineAlert, SectionHeading } from '@/components/ui/Misc';
 import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { StockStatusBadge } from '@/components/ui/StockStatusBadge';
@@ -169,7 +170,7 @@ function FlowChart({ data }: { data: DailyFlow[] }) {
   );
 }
 
-function EmptyDashboard({ onSeed, seeding }: { onSeed: () => void; seeding: boolean }) {
+function EmptyDashboard({ onSeed, seeding, serverMode }: { onSeed: () => void; seeding: boolean; serverMode: boolean }) {
   const navigate = useNavigate();
   return (
     <div className="dashboard empty-dashboard">
@@ -178,20 +179,28 @@ function EmptyDashboard({ onSeed, seeding }: { onSeed: () => void; seeding: bool
           <div className="eyebrow light"><span className="eyebrow-dot" /> LanStock</div>
           <h1>把每一颗元件，<br />放在看得见的地方。</h1>
           <p>
-            从立创订单、包装二维码到 BOM 配料，一套为电子工程师打造的本地优先库存工作台。
-            数据保存在当前设备，通过 Git 私有仓库在 Windows、Linux、Android 与 Web 之间端到端加密同步。
+            {serverMode
+              ? '当前团队服务器上还没有库存数据。开始入库后，团队成员共享同一套库存；本地数据被清除后也可以从服务器重新载入。'
+              : '从立创订单、包装二维码到 BOM 配料，一套为电子工程师打造的本地优先库存工作台。数据保存在当前设备，通过 Git 私有仓库在 Windows、Linux、Android 与 Web 之间端到端加密同步。'}
           </p>
           <div className="empty-hero-actions">
-            <Button variant="accent" size="lg" icon={<Sparkles size={17} />} loading={seeding} onClick={onSeed}>
-              载入演示数据，先逛一圈
-            </Button>
+            {serverMode ? (
+              <Link to="/storage" className={buttonClass('accent', 'lg')}>
+                <Server size={17} />
+                <span className="btn-label">查看团队服务器</span>
+              </Link>
+            ) : (
+              <Button variant="accent" size="lg" icon={<Sparkles size={17} />} loading={seeding} onClick={onSeed}>
+                载入演示数据，先逛一圈
+              </Button>
+            )}
             <Button variant="hero-ghost" size="lg" icon={<ArrowDownToLine size={17} />} onClick={() => navigate('/inbound/manual')}>
-              录入第一个物料
+              {serverMode ? '录入第一个团队物料' : '录入第一个物料'}
             </Button>
           </div>
           <div className="empty-hero-points">
-            <span><ShieldCheck size={15} /> 本地优先存储</span>
-            <span><CloudCog size={15} /> 多端加密同步</span>
+            <span><ShieldCheck size={15} /> {serverMode ? '团队服务器存储' : '本地优先存储'}</span>
+            <span><CloudCog size={15} /> {serverMode ? '本地清除后可恢复' : '多端加密同步'}</span>
             <span><DatabaseBackup size={15} /> CSV / Excel / JSON</span>
           </div>
         </div>
@@ -228,9 +237,15 @@ function EmptyDashboard({ onSeed, seeding }: { onSeed: () => void; seeding: bool
         </div>
         <div className="empty-step">
           <span className="step-num">03</span>
-          <h3>让每台设备同步</h3>
-          <p>登录 GitHub / Gitee / GitLab，在专用私有仓库中合并流水与物料信息。</p>
-          <Link to="/sync" className="text-link">配置多端同步 <ArrowRight size={14} /></Link>
+          <h3>{serverMode ? '让团队共享库存' : '让每台设备同步'}</h3>
+          <p>
+            {serverMode
+              ? '库存集中保存在团队服务器上，成员连接同一台服务器即可共享；清除本机数据不会影响服务器上的库存。'
+              : '登录 GitHub / Gitee / GitLab，在专用私有仓库中合并流水与物料信息。'}
+          </p>
+          <Link to={serverMode ? '/storage' : '/sync'} className="text-link">
+            {serverMode ? '管理团队服务器' : '配置多端同步'} <ArrowRight size={14} />
+          </Link>
         </div>
       </section>
     </div>
@@ -238,7 +253,7 @@ function EmptyDashboard({ onSeed, seeding }: { onSeed: () => void; seeding: bool
 }
 
 export default function Dashboard() {
-  const { items, movements, operations, settings, refresh } = useApp();
+  const { items, movements, operations, settings, serverStorage, refresh } = useApp();
   const toast = useToast();
   const confirm = useConfirm();
   const [seeding, setSeeding] = useState(false);
@@ -252,8 +267,13 @@ export default function Dashboard() {
   const opViews = useMemo(() => buildOperationViews(operations, movements), [operations, movements]);
   const demoCount = items.filter((i) => i.isDemo).length;
   const hasData = active.length > 0 || items.length > 0;
+  const serverMode = Boolean(serverStorage?.enabled);
 
   const handleSeed = async () => {
+    if (serverMode) {
+      toast.warning('团队服务器模式下不可载入演示数据', '请先在「设置」中清除演示数据或退出团队服务器模式。');
+      return;
+    }
     setSeeding(true);
     try {
       const res = await seedDemoData(repo);
@@ -267,6 +287,10 @@ export default function Dashboard() {
   };
 
   const handleClearDemo = async () => {
+    if (serverMode) {
+      toast.warning('团队服务器模式下不可在本机清除演示数据', '请先退出团队服务器模式后再清除。');
+      return;
+    }
     const ok = await confirm({
       title: '清除全部演示数据？',
       description: '将删除所有带演示标记的库存条目、流水和单据，你自己录入的真实数据不会受影响。已同步到云端时，下次同步会被其他设备再次合并回来。',
@@ -284,7 +308,7 @@ export default function Dashboard() {
   };
 
   if (!hasData) {
-    return <EmptyDashboard onSeed={handleSeed} seeding={seeding} />;
+    return <EmptyDashboard onSeed={handleSeed} seeding={seeding} serverMode={serverMode} />;
   }
 
   const restockCount = totals.restockCount;
@@ -309,7 +333,7 @@ export default function Dashboard() {
 
   return (
     <div className="dashboard">
-      {demoCount > 0 && (
+      {demoCount > 0 && !serverMode && (
         <InlineAlert
           tone="warning"
           className="demo-banner"

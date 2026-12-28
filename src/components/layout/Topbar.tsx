@@ -1,20 +1,43 @@
 import { Link } from 'react-router-dom';
-import { Bell, Cloud, Loader2, Plus, Search } from 'lucide-react';
+import { Bell, Cloud, Loader2, Plus, Search, Server } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { itemStockState } from '@/lib/inventory';
 import { useApp } from '@/context/AppContext';
 import { useSync } from '@/context/SyncContext';
+import { useServerStorage } from '@/context/ServerStorageContext';
 import { BrandMark } from './Logo';
 
 export function Topbar({ onOpenSearch }: { onOpenSearch: () => void }) {
-  const { items, syncConfig } = useApp();
-  const { syncing } = useSync();
+  const { items, syncConfig, serverStorage } = useApp();
+  const { syncing: gitSyncing } = useSync();
+  const { syncing: serverSyncing } = useServerStorage();
   const alerts = items.filter((i) => !i.deletedAt && itemStockState(i) !== 'ok').length;
   const connected = Boolean(syncConfig?.token && syncConfig?.repo);
+  const serverMode = Boolean(serverStorage?.enabled);
 
+  let pillTo = '/sync';
+  let pillTitle = '多端同步';
   let syncLabel = '仅本机';
   let syncTone = 'idle';
-  if (syncing) {
+  let pillSyncing = gitSyncing;
+  if (serverMode && serverStorage) {
+    pillTo = '/storage';
+    pillTitle = '团队服务器';
+    pillSyncing = serverSyncing;
+    if (serverSyncing) {
+      syncLabel = '保存中';
+      syncTone = 'syncing';
+    } else if (serverStorage.lastStatus === 'error') {
+      syncLabel = '服务器异常';
+      syncTone = 'error';
+    } else if (serverStorage.lastSyncAt) {
+      syncLabel = '团队服务器';
+      syncTone = 'success';
+    } else {
+      syncLabel = '待同步';
+      syncTone = 'idle';
+    }
+  } else if (gitSyncing) {
     syncLabel = '同步中';
     syncTone = 'syncing';
   } else if (connected) {
@@ -56,8 +79,8 @@ export function Topbar({ onOpenSearch }: { onOpenSearch: () => void }) {
           <Bell size={19} />
           {alerts > 0 && <span className="topbar-count">{alerts > 99 ? '99+' : alerts}</span>}
         </Link>
-        <Link to="/sync" className={cn('sync-pill', `tone-${syncTone}`)} title="多端同步">
-          {syncing ? <Loader2 size={15} className="spin" /> : <Cloud size={15} />}
+        <Link to={pillTo} className={cn('sync-pill', `tone-${syncTone}`)} title={pillTitle}>
+          {pillSyncing ? <Loader2 size={15} className="spin" /> : serverMode ? <Server size={15} /> : <Cloud size={15} />}
           <span>{syncLabel}</span>
         </Link>
         <Link to="/inbound" className="btn btn-primary btn-sm topbar-cta">

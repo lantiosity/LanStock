@@ -20,6 +20,7 @@ const BulkOutbound = lazy(() => import('@/pages/outbound/BulkOutbound'));
 const History = lazy(() => import('@/pages/History'));
 const DataCenter = lazy(() => import('@/pages/DataCenter'));
 const SyncCenter = lazy(() => import('@/pages/SyncCenter'));
+const ServerStorage = lazy(() => import('@/pages/ServerStorage'));
 const Settings = lazy(() => import('@/pages/Settings'));
 
 function NotFound() {
@@ -58,6 +59,7 @@ export default function App() {
         <Route path="history" element={<History />} />
         <Route path="data" element={<DataCenter />} />
         <Route path="sync" element={<SyncCenter />} />
+        <Route path="storage" element={<ServerStorage />} />
         <Route path="settings" element={<Settings />} />
         <Route path="*" element={<NotFound />} />
       </Route>

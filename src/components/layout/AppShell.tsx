@@ -1,12 +1,18 @@
 import { Suspense, useEffect, useState } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
-import { Spinner } from '@/components/ui/Misc';
+import { Link, Outlet, useLocation } from 'react-router-dom';
+import { AlertTriangle } from 'lucide-react';
+import { InlineAlert, Spinner } from '@/components/ui/Misc';
+import { Button, buttonClass } from '@/components/ui/Button';
+import { useApp } from '@/context/AppContext';
+import { useServerStorage } from '@/context/ServerStorageContext';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { CommandPalette } from './CommandPalette';
 import { MobileNav } from './MobileNav';
 
 export function AppShell() {
+  const { serverStorage } = useApp();
+  const { syncing, syncNow } = useServerStorage();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const location = useLocation();
 
@@ -31,6 +37,26 @@ export function AppShell() {
       <div className="app-main">
         <Topbar onOpenSearch={() => setPaletteOpen(true)} />
         <main className="page-container">
+          {serverStorage?.enabled && serverStorage.lastStatus === 'error' ? (
+            <InlineAlert
+              tone="danger"
+              icon={<AlertTriangle size={18} />}
+              title="团队服务器同步失败"
+              className="storage-error-banner"
+              actions={
+                <div className="storage-error-actions">
+                  <Button variant="secondary" size="sm" loading={syncing} onClick={() => void syncNow({ quiet: true })}>
+                    重试
+                  </Button>
+                  <Link to="/storage" className={buttonClass('ghost', 'sm')}>
+                    查看团队服务器
+                  </Link>
+                </div>
+              }
+            >
+              {serverStorage.lastError || '无法连接团队服务器，当前显示本机缓存；请检查网络或服务器状态。'}
+            </InlineAlert>
+          ) : null}
           <Suspense
             fallback={
               <div className="page-loading">

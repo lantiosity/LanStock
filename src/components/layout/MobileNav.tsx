@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   PackageSearch,
   ScrollText,
+  Server,
   Settings2,
   X
 } from 'lucide-react';
@@ -19,6 +20,7 @@ const MORE_LINKS = [
   { to: '/history', label: '出入库流水', desc: '审计、筛选与撤销冲正', icon: ScrollText },
   { to: '/data', label: '数据中心', desc: 'CSV / Excel / JSON 与备份', icon: DatabaseBackup },
   { to: '/sync', label: '多端同步', desc: 'Git 私有仓库端到端加密', icon: CloudCog },
+  { to: '/storage', label: '团队服务器', desc: '集中保存库存，成员共享', icon: Server },
   { to: '/settings', label: '设置', desc: '工作区、默认值与设备', icon: Settings2 }
 ];
 
