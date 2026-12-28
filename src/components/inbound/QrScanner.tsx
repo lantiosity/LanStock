@@ -1,0 +1,238 @@
+import { useEffect, useRef, useState } from 'react';
+import { BrowserMultiFormatReader } from '@zxing/browser';
+import { BarcodeFormat, DecodeHintType } from '@zxing/library';
+import { Camera, CameraOff, ImagePlus, Loader2, ScanLine } from 'lucide-react';
+import { Button } from '@/components/ui/Button';
+import { cn } from '@/lib/cn';
+
+type QrScannerProps = {
+  active: boolean;
+  onActiveChange: (active: boolean) => void;
+  onDetected: (text: string, source: 'camera' | 'image') => void;
+  busy?: boolean;
+  className?: string;
+};
+
+function friendlyCameraError(err: unknown): string {
+  const name = err instanceof DOMException ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return '摄像头权限被拒绝。请在浏览器地址栏的站点权限中允许摄像头，或改用图片识别 / 扫码枪。';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return '没有检测到可用的摄像头设备，请改用图片识别或扫码枪输入。';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return '摄像头可能正被其他应用占用，请关闭占用程序后重试。';
+  }
+  if (!window.isSecureContext) {
+    return '当前页面不是安全上下文。浏览器仅在 HTTPS 或 localhost 下允许调用摄像头，请改用图片识别或扫码枪。';
+  }
+  return '无法启动摄像头，请检查权限与设备后重试，或改用图片识别 / 扫码枪。';
+}
+
+/**
+ * 双通道扫码组件：摄像头连续扫码（ZXing）+ 本地图片识别。
+ * 兼容二维码、Code128 等一维条码；不向任何服务器上传图像。
+ */
+export function QrScanner({ active, onActiveChange, onDetected, busy = false, className }: QrScannerProps) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const busyRef = useRef(busy);
+  const onDetectedRef = useRef(onDetected);
+  const onActiveChangeRef = useRef(onActiveChange);
+  const lastRef = useRef<{ text: string; at: number } | null>(null);
+  const [error, setError] = useState<string>('');
+  const [starting, setStarting] = useState(false);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [flash, setFlash] = useState(false);
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+  useEffect(() => {
+    onDetectedRef.current = onDetected;
+    onActiveChangeRef.current = onActiveChange;
+  }, [onDetected, onActiveChange]);
+
+  const secureContext = typeof window !== 'undefined' && window.isSecureContext && Boolean(navigator.mediaDevices?.getUserMedia);
+
+  const emit = (text: string, source: 'camera' | 'image') => {
+    const clean = text.trim();
+    if (!clean) return;
+    const now = Date.now();
+    const last = lastRef.current;
+    if (last && last.text === clean && now - last.at < 1800) return;
+    lastRef.current = { text: clean, at: now };
+    setFlash(true);
+    window.setTimeout(() => setFlash(false), 420);
+    onDetectedRef.current(clean, source);
+  };
+
+  useEffect(() => {
+    if (!active) {
+      setStarting(false);
+      return;
+    }
+    let cancelled = false;
+    let controls: { stop: () => void } | null = null;
+    setError('');
+    setStarting(true);
+    const hints = new Map<DecodeHintType, unknown>();
+    hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+      BarcodeFormat.QR_CODE,
+      BarcodeFormat.CODE_128,
+      BarcodeFormat.CODE_39,
+      BarcodeFormat.DATA_MATRIX
+    ]);
+    hints.set(DecodeHintType.TRY_HARDER, true);
+    const reader = new BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 180, delayBetweenScanSuccess: 600 });
+
+    (async () => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new DOMException('Insecure context', 'SecurityError');
+      }
+      const video = videoRef.current;
+      if (!video) return;
+      controls = await reader.decodeFromConstraints(
+        { audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+        video,
+        (result) => {
+          if (cancelled || !result) return;
+          if (busyRef.current) return;
+          emit(result.getText(), 'camera');
+        }
+      );
+      if (cancelled) {
+        controls.stop();
+        return;
+      }
+      setStarting(false);
+    })().catch((err) => {
+      if (cancelled) return;
+      setStarting(false);
+      setError(friendlyCameraError(err));
+      onActiveChangeRef.current(false);
+    });
+
+    return () => {
+      cancelled = true;
+      setStarting(false);
+      try {
+        controls?.stop();
+      } catch {
+        // 忽略停止时的异常
+      }
+      const video = videoRef.current;
+      if (video) {
+        try {
+          video.pause();
+        } catch {
+          // ignore
+        }
+        video.srcObject = null;
+      }
+    };
+    // emit 使用最新 props 通过回调捕获；这里仅在 active 变化时重启摄像头
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
+  const decodeImage = async (file: File | undefined) => {
+    if (!file) return;
+    setImageBusy(true);
+    setError('');
+    const url = URL.createObjectURL(file);
+    try {
+      const hints = new Map<DecodeHintType, unknown>();
+      hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+        BarcodeFormat.QR_CODE,
+        BarcodeFormat.CODE_128,
+        BarcodeFormat.CODE_39,
+        BarcodeFormat.DATA_MATRIX
+      ]);
+      hints.set(DecodeHintType.TRY_HARDER, true);
+      const reader = new BrowserMultiFormatReader(hints);
+      const result = await reader.decodeFromImageUrl(url);
+      emit(result.getText(), 'image');
+    } catch {
+      setError('未能从这张图片中识别出二维码。请使用更清晰、完整的二维码图片，或粘贴码内容。');
+    } finally {
+      URL.revokeObjectURL(url);
+      setImageBusy(false);
+    }
+  };
+
+  return (
+    <div className={cn('qr-scanner', className)}>
+      <div className={cn('qr-camera', active && 'is-on', flash && 'is-flash')}>
+        <video ref={videoRef} className="qr-video" muted playsInline aria-label="扫码摄像头画面" />
+        {!active && (
+          <div className="qr-placeholder">
+            <span className="qr-placeholder-icon"><ScanLine size={28} /></span>
+            <strong>摄像头扫码</strong>
+            <span>对准立创元件包装标签或 LanStock 物料标签</span>
+          </div>
+        )}
+        {active && (
+          <>
+            <div className="qr-frame" aria-hidden="true">
+              <span className="qr-corner tl" />
+              <span className="qr-corner tr" />
+              <span className="qr-corner bl" />
+              <span className="qr-corner br" />
+              <span className="qr-laser" />
+            </div>
+            <div className="qr-live-badge"><span className="live-dot" /> 正在识别{busy ? ' · 处理中' : ''}</div>
+          </>
+        )}
+        {starting && (
+          <div className="qr-starting">
+            <Loader2 size={22} className="spin" />
+            <span>正在启动摄像头…</span>
+          </div>
+        )}
+      </div>
+
+      <div className="qr-controls">
+        {active ? (
+          <Button variant="secondary" icon={<CameraOff size={16} />} onClick={() => onActiveChange(false)}>
+            停止扫码
+          </Button>
+        ) : (
+          <Button icon={<Camera size={16} />} onClick={() => onActiveChange(true)}>
+            开启摄像头
+          </Button>
+        )}
+        <Button
+          variant="secondary"
+          icon={imageBusy ? <Loader2 size={16} className="spin" /> : <ImagePlus size={16} />}
+          onClick={() => fileRef.current?.click()}
+          disabled={imageBusy}
+        >
+          从图片识别
+        </Button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/*"
+          className="sr-only"
+          aria-label="选择二维码图片"
+          onChange={(e) => {
+            void decodeImage(e.target.files?.[0]);
+            e.target.value = '';
+          }}
+        />
+      </div>
+
+      {!secureContext && (
+        <div className="qr-note">
+          当前页面无法调用摄像头（需要通过 HTTPS 或 localhost 访问）。你仍然可以使用图片识别，或连接 USB 扫码枪 / 粘贴二维码内容。
+        </div>
+      )}
+      {error && (
+        <div className="qr-error" role="alert">
+          {error}
+        </div>
+      )}
+    </div>
+  );
+}
