@@ -1,5 +1,5 @@
 /**
- * 发布产物自动校验：
+ * 发布产物自动校验（版本目录 release/<version>/）：
  * - manifest.json 中每个产物的 SHA-256 与文件大小；
  * - Windows ZIP：PE 架构（x64=0x8664 / arm64=0xAA64）与关键文件；
  * - Linux tar.gz：ELF 架构（x64=62 / arm64=183 / armv7l=40）、可执行权限位与关键文件；
@@ -13,10 +13,10 @@ import { finished } from 'node:stream/promises';
 import { extract as tarExtract } from 'tar-stream';
 import yauzl from 'yauzl';
 import zlib from 'node:zlib';
+import { PACKAGE_VERSION, RELEASE_DIR, RELEASE_ROOT } from './lib/release.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const RELEASE = path.join(ROOT, 'release');
-const manifest = JSON.parse(await fsp.readFile(path.join(RELEASE, 'manifest.json'), 'utf8'));
+const manifest = JSON.parse(await fsp.readFile(path.join(RELEASE_DIR, 'manifest.json'), 'utf8'));
 
 function sha256File(file) {
   return new Promise((resolve, reject) => {
@@ -148,8 +148,28 @@ const expected = {
 
 let failed = false;
 const report = [];
+const metadataIssues = [];
+if (manifest.version !== PACKAGE_VERSION || manifest.product !== 'LanStock') {
+  metadataIssues.push(`manifest 的 product/version 异常：${manifest.product}/${manifest.version}`);
+}
+for (const relativePath of ['README.md', 'LATEST']) {
+  if (!fs.existsSync(path.join(RELEASE_ROOT, relativePath))) metadataIssues.push(`缺少发布索引文件：release/${relativePath}`);
+}
+for (const relativePath of ['README.md', 'SHA256SUMS.txt', 'manifest.json']) {
+  if (!fs.existsSync(path.join(RELEASE_DIR, relativePath))) metadataIssues.push(`缺少版本元数据：${relativePath}`);
+}
+try {
+  const latest = fs.readFileSync(path.join(RELEASE_ROOT, 'LATEST'), 'utf8').trim();
+  if (latest !== PACKAGE_VERSION) metadataIssues.push(`LATEST 内容为 ${latest}，应为 ${PACKAGE_VERSION}`);
+} catch {
+  // 已在上方记录缺失
+}
+if (metadataIssues.length > 0) {
+  failed = true;
+  console.log(`BAD  发布索引与元数据\n    - ${metadataIssues.join('\n    - ')}`);
+}
 for (const artifact of manifest.artifacts) {
-  const abs = path.join(RELEASE, artifact.file);
+  const abs = path.join(RELEASE_DIR, artifact.file);
   const issues = [];
   if (!fs.existsSync(abs)) {
     issues.push('文件不存在');
@@ -215,6 +235,21 @@ for (const artifact of manifest.artifacts) {
 }
 
 await fsp.mkdir(path.join(ROOT, 'test-results'), { recursive: true });
-await fsp.writeFile(path.join(ROOT, 'test-results', 'release-verify.json'), JSON.stringify({ pass: !failed, artifacts: report, manifest: manifest.artifacts.map(({ file, sha256, size }) => ({ file, sha256, size })) }, null, 2));
+await fsp.writeFile(
+  path.join(ROOT, 'test-results', 'release-verify.json'),
+  JSON.stringify(
+    {
+      product: manifest.product,
+      version: manifest.version,
+      releaseDir: `release/${manifest.version}`,
+      pass: !failed,
+      metadataIssues,
+      artifacts: report,
+      manifest: manifest.artifacts.map(({ file, sha256, size }) => ({ file, sha256, size }))
+    },
+    null,
+    2
+  )
+);
 console.log(failed ? '\nRELEASE_VERIFY_FAIL' : `\nRELEASE_VERIFY_PASS (${manifest.artifacts.length} artifacts)`);
 process.exitCode = failed ? 1 : 0;

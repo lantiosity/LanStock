@@ -347,7 +347,7 @@ async function packageTarget(target) {
       kind: 'portable-zip',
       runtime: `Electron ${electronVersion}`
     });
-    console.log(`✓ ${info.relativeFile} (${(info.size / 1024 / 1024).toFixed(1)} MB) sha256=${info.sha256.slice(0, 16)}…`);
+    console.log(`✓ release/${PACKAGE_VERSION}/${info.relativeFile} (${(info.size / 1024 / 1024).toFixed(1)} MB) sha256=${info.sha256.slice(0, 16)}…`);
   } else if (platform === 'linux') {
     await fsp.writeFile(path.join(outPath, 'README-LINUX.txt'), LINUX_README(arch), 'utf8');
     await fsp.copyFile(path.join(ASSETS_DIR, 'icon.png'), path.join(outPath, 'icon.png'));
@@ -363,7 +363,7 @@ async function packageTarget(target) {
       kind: 'portable-tar-gz',
       runtime: `Electron ${electronVersion}`
     });
-    console.log(`✓ ${info.relativeFile} (${(info.size / 1024 / 1024).toFixed(1)} MB) sha256=${info.sha256.slice(0, 16)}…`);
+    console.log(`✓ release/${PACKAGE_VERSION}/${info.relativeFile} (${(info.size / 1024 / 1024).toFixed(1)} MB) sha256=${info.sha256.slice(0, 16)}…`);
   } else {
     throw new Error(`不支持的平台：${platform}`);
   }

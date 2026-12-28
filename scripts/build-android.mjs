@@ -4,7 +4,7 @@
  * 正式模式（默认）：
  *   node scripts/build-android.mjs
  *   生成 dist-android → cap sync → Gradle assembleRelease（R8 + 发布签名）
- *   → release/android/LanStock-<version>-android-universal.apk + 发布清单。
+ *   → release/<version>/android/LanStock-<version>-android-universal.apk + 清单与索引。
  *
  * 跨端联调模式（仅用于自动化测试，产物不进入 release/）：
  *   node scripts/build-android.mjs --e2e
@@ -189,7 +189,7 @@ async function main() {
         kind: 'signed-release-apk',
         runtime: 'Capacitor 9.2.1 / Android WebView'
       });
-      console.log(`✓ ${info.relativeFile} (${(info.size / 1024 / 1024).toFixed(1)} MB) sha256=${info.sha256.slice(0, 16)}…`);
+      console.log(`✓ release/${PACKAGE_VERSION}/${info.relativeFile} (${(info.size / 1024 / 1024).toFixed(1)} MB) sha256=${info.sha256.slice(0, 16)}…`);
 
       const apksigner = findTool('apksigner');
       if (apksigner) {

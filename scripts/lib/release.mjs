@@ -1,5 +1,13 @@
 /**
- * 发布产物清单：为 release/ 下的二进制计算 SHA256 并写入统一 manifest 与 SHA256SUMS.txt。
+ * 发布产物归档、清单与索引。
+ *
+ * 目录约定：
+ *   release/README.md                    版本索引（自动生成）
+ *   release/LATEST                       当前版本号（自动生成）
+ *   release/<version>/README.md          版本发布说明（自动生成）
+ *   release/<version>/manifest.json      机器可读产物清单
+ *   release/<version>/SHA256SUMS.txt     校验值汇总
+ *   release/<version>/desktop|android/   平台产物
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -7,8 +15,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 
 export const ROOT = path.resolve(import.meta.dirname, '../..');
-export const RELEASE_DIR = path.join(ROOT, 'release');
+export const RELEASE_ROOT = path.join(ROOT, 'release');
 export const PACKAGE_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+export const RELEASE_DIR = path.join(RELEASE_ROOT, PACKAGE_VERSION);
+
+const ROOT_METADATA_FILES = ['README.md', 'LATEST'];
+const VERSION_METADATA_FILES = ['manifest.json', 'SHA256SUMS.txt', 'README.md'];
 
 export async function sha256File(filePath) {
   return new Promise((resolve, reject) => {
@@ -20,10 +32,207 @@ export async function sha256File(filePath) {
   });
 }
 
+function sortedArtifacts(manifest) {
+  return [...manifest.artifacts].sort((a, b) => a.file.localeCompare(b.file));
+}
+
+function platformLabel(artifact) {
+  if (artifact.platform === 'windows') return 'Windows';
+  if (artifact.platform === 'linux') return 'Linux';
+  if (artifact.platform === 'android') return 'Android';
+  return artifact.platform;
+}
+
+function kindLabel(artifact) {
+  if (artifact.kind === 'signed-release-apk') return '签名 APK';
+  if (artifact.kind === 'portable-zip') return '便携 ZIP';
+  if (artifact.kind === 'portable-tar-gz') return '便携 tar.gz';
+  return artifact.kind;
+}
+
+function formatSize(bytes) {
+  return `${(bytes / 1024 / 1024).toFixed(2)} MiB`;
+}
+
+function checksumText(manifest) {
+  const lines = sortedArtifacts(manifest).map((artifact) => `${artifact.sha256}  ${artifact.file}`);
+  return `${lines.join('\n')}\n`;
+}
+
+function artifactPath(manifest, platform, arch) {
+  return manifest.artifacts.find((artifact) => artifact.platform === platform && artifact.arch === arch)?.file ?? '';
+}
+
+function buildVersionReadme(manifest) {
+  const windows = manifest.artifacts.filter((artifact) => artifact.platform === 'windows');
+  const linux = manifest.artifacts.filter((artifact) => artifact.platform === 'linux');
+  const android = manifest.artifacts.find((artifact) => artifact.platform === 'android');
+  const lines = [
+    `# LanStock ${manifest.version} 发布包`,
+    '',
+    '> 应用名：**LanStock**　版本：**' + manifest.version + '**',
+    '',
+    '本目录是 LanStock ' + manifest.version + ' 的固定版本发布归档，共 ' + manifest.artifacts.length + ' 个可独立运行的安装包。`manifest.json` 为机器可读清单，`SHA256SUMS.txt` 为校验值汇总；本文件与校验清单由发布脚本根据清单生成。',
+    '',
+    '## 产物清单',
+    '',
+    '| 平台 | 架构 | 类型 | 运行时 | 文件 | 大小 | SHA-256 |',
+    '| --- | --- | --- | --- | --- | --- | --- |'
+  ];
+  for (const artifact of sortedArtifacts(manifest)) {
+    const fileName = path.posix.basename(artifact.file);
+    lines.push(
+      '| ' + platformLabel(artifact) + ' | ' + artifact.arch + ' | ' + kindLabel(artifact) + ' | ' + (artifact.runtime ?? '—') +
+        ' | [' + fileName + '](' + artifact.file + ') | ' + formatSize(artifact.size) + ' | `' + artifact.sha256 + '` |'
+    );
+  }
+  lines.push(
+    '',
+    '## 快速安装',
+    '',
+    '### Windows（x64 / arm64）',
+    ''
+  );
+  if (windows.length > 0) {
+    for (const artifact of windows) {
+      lines.push('- `' + artifact.arch + '`：解压 `' + artifact.file + '`，双击解压目录中的 `LanStock.exe`；未做商业代码签名，SmartScreen 提示时选择“更多信息 → 仍要运行”。');
+    }
+  } else {
+    lines.push('- 本版本未提供 Windows 产物。');
+  }
+  lines.push(
+    '',
+    '### Linux（x64 / arm64 / armv7l）',
+    '',
+    '```bash',
+    'tar -xzf <对应架构的 .tar.gz>',
+    'cd <解压目录>',
+    './LanStock            # 可选：./install-desktop.sh 添加桌面菜单',
+    '```',
+    ''
+  );
+  if (linux.length > 0) {
+    for (const artifact of linux) {
+      lines.push('- `' + artifact.arch + '`：`' + artifact.file + '`');
+    }
+  } else {
+    lines.push('- 本版本未提供 Linux 产物。');
+  }
+  lines.push(
+    '- 系统需要 GTK3、NSS、libasound2 等常见桌面库；如遇 `chrome-sandbox` 权限提示，请设置 root 所有的 `4755` 权限或临时使用 `./LanStock --no-sandbox`。',
+    '',
+    '### Android',
+    ''
+  );
+  if (android) {
+    lines.push(
+      '- 安装 `' + android.file + '`（Android 8.0+；允许安装未知来源应用）。应用标签为 **LanStock**。',
+      '- 当前 APK 为本地自签名发布包，未上架应用商店；首次使用相机扫码请允许相机权限。'
+    );
+  } else {
+    lines.push('- 本版本未提供 Android 产物。');
+  }
+  lines.push(
+    '',
+    '## 校验',
+    '',
+    '在本目录（`release/' + manifest.version + '/`）执行：',
+    '',
+    '```bash',
+    '# Linux / macOS',
+    'sha256sum -c SHA256SUMS.txt',
+    '```',
+    '',
+    '```powershell',
+    '# Windows PowerShell（单个文件示例）',
+    'Get-FileHash .\\desktop\\LanStock-' + manifest.version + '-windows-x64-portable.zip -Algorithm SHA256',
+    '```',
+    '',
+    '## 数据、同步与边界',
+    '',
+    '- 数据保持本地：Windows 桌面为 `%APPDATA%\\LanStock`，Linux 桌面为 `~/.config/LanStock`，Android 为应用私有 WebView 存储。卸载/清理应用数据前请在“数据中心”导出完整备份。',
+    '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令；远端文件 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密。Windows 与 Android 的实际双端同步已通过自动化验证。',
+    '- 验证范围：Windows x64 发布包已解压实测，Android 正式 APK 已在 Android 16 x86_64 模拟器安装启动；Windows arm64、Linux 各架构完成构建与 PE/ELF/归档静态校验，未在对应目标机器实机运行。',
+    '- 本版本不包含应用商店上架、商业桌面签名或自动更新；完整说明、验证记录与已知边界见源码仓库 `docs/RELEASE.md` 与 `docs/verification/README.md`。',
+    ''
+  );
+  return lines.join('\n');
+}
+
+async function listVersionManifests() {
+  const manifests = [];
+  let entries = [];
+  try {
+    entries = await fsp.readdir(RELEASE_ROOT, { withFileTypes: true });
+  } catch {
+    return manifests;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const manifest = JSON.parse(await fsp.readFile(path.join(RELEASE_ROOT, entry.name, 'manifest.json'), 'utf8'));
+      if (manifest && manifest.version === entry.name && Array.isArray(manifest.artifacts) && manifest.artifacts.length > 0) {
+        manifests.push(manifest);
+      }
+    } catch {
+      // 忽略尚未生成清单的目录
+    }
+  }
+  return manifests.sort((a, b) => b.version.localeCompare(a.version, undefined, { numeric: true }));
+}
+
+function buildRootReadme(manifests) {
+  const lines = [
+    '# LanStock 发布归档',
+    '',
+    '本目录按版本归档可直接分发的独立软件；每个版本目录内含平台产物、机器可读清单、校验值汇总与版本说明。',
+    '',
+    '当前最新版本：**' + PACKAGE_VERSION + '**（`LATEST` 文件），版本入口见下表。',
+    '',
+    '| 版本 | 产物数 | 总大小 | 发布说明 |',
+    '| --- | --- | --- | --- |'
+  ];
+  for (const manifest of manifests) {
+    const total = manifest.artifacts.reduce((sum, artifact) => sum + (artifact.size ?? 0), 0);
+    lines.push(
+      '| ' + manifest.version + ' | ' + manifest.artifacts.length + ' | ' + formatSize(total) + ' | [' + manifest.version + '/README.md](' + manifest.version + '/README.md) |'
+    );
+  }
+  lines.push(
+    '',
+    '使用方式：进入对应版本目录，按其中的 `README.md` 选择平台与架构；先使用 `SHA256SUMS.txt` 校验下载文件，再按说明启动。',
+    '',
+    '维护方式：发布脚本在登记产物时自动更新本目录；可运行 `pnpm run release:organize` 校验清单与文件一致性并重建索引，`pnpm run verify:release` 进一步校验架构、归档权限与 APK 正式配置。',
+    '',
+    '二进制与签名私钥不纳入 Git（`release/` 已在 `.gitignore` 中忽略）；源码、构建脚本与文档见仓库根目录。',
+    ''
+  );
+  return lines.join('\n');
+}
+
+async function writeReleaseIndex(manifest) {
+  await fsp.mkdir(RELEASE_DIR, { recursive: true });
+  const cleanManifest = {
+    product: 'LanStock',
+    version: manifest.version,
+    artifacts: sortedArtifacts(manifest).map((artifact) => ({ ...artifact }))
+  };
+  await fsp.writeFile(path.join(RELEASE_DIR, 'manifest.json'), `${JSON.stringify(cleanManifest, null, 2)}\n`, 'utf8');
+  await fsp.writeFile(path.join(RELEASE_DIR, 'SHA256SUMS.txt'), checksumText(cleanManifest), 'utf8');
+  await fsp.writeFile(path.join(RELEASE_DIR, 'README.md'), buildVersionReadme(cleanManifest), 'utf8');
+  const manifests = await listVersionManifests();
+  await fsp.writeFile(path.join(RELEASE_ROOT, 'README.md'), buildRootReadme(manifests), 'utf8');
+  await fsp.writeFile(path.join(RELEASE_ROOT, 'LATEST'), `${PACKAGE_VERSION}\n`, 'utf8');
+  return cleanManifest;
+}
+
 export async function registerReleaseArtifact(filePath, metadata) {
   const absFile = path.resolve(filePath);
-  const stat = await fsp.stat(absFile);
   const relativeFile = path.relative(RELEASE_DIR, absFile).split(path.sep).join('/');
+  if (!relativeFile || relativeFile.startsWith('..') || path.isAbsolute(relativeFile)) {
+    throw new Error(`发布产物必须位于版本目录 release/${PACKAGE_VERSION}/ 内：${absFile}`);
+  }
+  const stat = await fsp.stat(absFile);
   const sha256 = await sha256File(absFile);
   const manifestPath = path.join(RELEASE_DIR, 'manifest.json');
   let manifest = { product: 'LanStock', version: PACKAGE_VERSION, artifacts: [] };
@@ -35,6 +244,8 @@ export async function registerReleaseArtifact(filePath, metadata) {
   } catch {
     // 首次生成
   }
+  manifest.product = 'LanStock';
+  manifest.version = PACKAGE_VERSION;
   manifest.artifacts = manifest.artifacts.filter((artifact) => artifact.file !== relativeFile);
   manifest.artifacts.push({
     ...metadata,
@@ -42,11 +253,77 @@ export async function registerReleaseArtifact(filePath, metadata) {
     size: stat.size,
     sha256
   });
-  manifest.artifacts.sort((a, b) => a.file.localeCompare(b.file));
-  manifest.version = PACKAGE_VERSION;
-  await fsp.mkdir(RELEASE_DIR, { recursive: true });
-  await fsp.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  const sums = manifest.artifacts.map((artifact) => `${artifact.sha256}  ${artifact.file}`).join('\n');
-  await fsp.writeFile(path.join(RELEASE_DIR, 'SHA256SUMS.txt'), `${sums}\n`, 'utf8');
-  return { relativeFile, sha256, size: stat.size };
+  await writeReleaseIndex(manifest);
+  return { relativeFile, sha256, size: stat.size, releaseDir: RELEASE_DIR };
+}
+
+async function listFiles(dir, relative = '') {
+  const out = [];
+  for (const entry of await fsp.readdir(dir, { withFileTypes: true })) {
+    const rel = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...(await listFiles(path.join(dir, entry.name), rel)));
+    else out.push(rel);
+  }
+  return out;
+}
+
+/**
+ * 整理并校验当前版本发布目录：
+ * - 校验清单中每个产物存在、大小一致、SHA-256 一致；
+ * - 发现版本目录内未登记的产物文件时报错，避免遗留旧包；
+ * - 重写 manifest、SHA256SUMS、版本 README、顶层 README 与 LATEST。
+ */
+export async function organizeRelease() {
+  const manifestPath = path.join(RELEASE_DIR, 'manifest.json');
+  let manifest;
+  try {
+    manifest = JSON.parse(await fsp.readFile(manifestPath, 'utf8'));
+  } catch {
+    throw new Error(`缺少当前版本发布清单：${manifestPath}`);
+  }
+  if (manifest.product !== 'LanStock' || manifest.version !== PACKAGE_VERSION || !Array.isArray(manifest.artifacts)) {
+    throw new Error('发布清单的 product/version/artifacts 与当前包不一致。');
+  }
+  if (manifest.artifacts.length === 0) throw new Error('发布清单为空。');
+  const registered = new Set();
+  let totalBytes = 0;
+  for (const artifact of manifest.artifacts) {
+    if (typeof artifact.file !== 'string' || artifact.file.startsWith('/') || artifact.file.includes('\\') || artifact.file.split('/').includes('..')) {
+      throw new Error(`非法的产物相对路径：${String(artifact.file)}`);
+    }
+    const abs = path.resolve(RELEASE_DIR, artifact.file);
+    if (!abs.startsWith(`${RELEASE_DIR}${path.sep}`)) throw new Error(`产物路径越界：${artifact.file}`);
+    let stat;
+    try {
+      stat = await fsp.stat(abs);
+    } catch {
+      throw new Error(`缺少已登记产物：${artifact.file}`);
+    }
+    if (!stat.isFile()) throw new Error(`产物不是普通文件：${artifact.file}`);
+    if (stat.size !== artifact.size) throw new Error(`产物大小不一致：${artifact.file}（清单 ${artifact.size}，实际 ${stat.size}）`);
+    const actualSha = await sha256File(abs);
+    if (actualSha !== artifact.sha256) throw new Error(`产物 SHA-256 不一致：${artifact.file}`);
+    registered.add(artifact.file);
+    totalBytes += stat.size;
+  }
+  const rootEntries = await fsp.readdir(RELEASE_ROOT, { withFileTypes: true });
+  for (const entry of rootEntries) {
+    if (entry.isFile() && !ROOT_METADATA_FILES.includes(entry.name)) {
+      throw new Error(`release 顶层存在未归档文件：${entry.name}`);
+    }
+  }
+  const actualFiles = await listFiles(RELEASE_DIR);
+  const extras = actualFiles.filter((file) => !registered.has(file) && !VERSION_METADATA_FILES.includes(file));
+  if (extras.length > 0) {
+    throw new Error(`发现未登记在 manifest 中的发布文件：${extras.join(', ')}。请清理旧文件后再运行整理脚本。`);
+  }
+  const cleanManifest = await writeReleaseIndex(manifest);
+  return {
+    version: PACKAGE_VERSION,
+    artifactCount: cleanManifest.artifacts.length,
+    totalBytes,
+    releaseDir: RELEASE_DIR,
+    readme: path.join(RELEASE_DIR, 'README.md'),
+    rootReadme: path.join(RELEASE_ROOT, 'README.md')
+  };
 }
