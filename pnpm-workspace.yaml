@@ -1,0 +1,7 @@
+allowBuilds:
+  esbuild: true
+  sharp: true
+  electron: true
+  electron-winstaller: true
+minimumReleaseAgeExclude:
+  - '@fontsource-variable/jetbrains-mono@6.0.1'
