@@ -26,6 +26,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { createApp } from '../server/app';
 import { createGitService } from '../server/git';
+import { oauthClientIdsFromEnv } from '../server/oauth';
 import type { GitProviderId } from '../shared/contracts';
 
 const APP_SCHEME = 'lanstock';
@@ -105,7 +106,12 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     if (override) baseUrls[provider] = override;
   }
   const git = Object.keys(baseUrls).length > 0 ? createGitService(undefined, { baseUrls }) : undefined;
-  const expressApp = createApp({ staticDir, apiToken: token, ...(git ? { git } : {}) });
+  const expressApp = createApp({
+    staticDir,
+    apiToken: token,
+    oauthClientIds: oauthClientIdsFromEnv(process.env),
+    ...(git ? { git } : {})
+  });
   const server = http.createServer(expressApp);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

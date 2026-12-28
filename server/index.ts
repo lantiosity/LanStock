@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { APP_VERSION, createApp } from './app';
+import { oauthClientIdsFromEnv } from './oauth';
 
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_HOST = '0.0.0.0';
@@ -105,7 +106,10 @@ export function startServer(options: StartServerOptions = {}): Server {
   const host = options.host ?? normalizeHost(process.env.HOST);
   const log = options.log ?? ((line: string) => console.log(line));
 
-  const app = createApp(options.staticDir !== undefined ? { staticDir: options.staticDir } : {});
+  const app = createApp({
+    ...(options.staticDir !== undefined ? { staticDir: options.staticDir } : {}),
+    oauthClientIds: oauthClientIdsFromEnv(process.env)
+  });
   const server = app.listen(port, host, () => {
     const address = server.address();
     const actualPort = typeof address === 'object' && address !== null ? address.port : port;

@@ -127,6 +127,46 @@ export type GitPutFileResponse = {
   commit: string | null;
 };
 
+/* ------------------------------ Git 直接登录授权（OAuth 设备授权） ------------------------------ */
+
+/** 支持 OAuth 2.0 设备授权的平台（GitHub / GitLab 17.1+）；Gitee 暂不支持。 */
+export type GitOAuthProviderId = 'github' | 'gitlab';
+
+/** 当前部署（环境变量或 Android 构建）已预配置的 OAuth Client ID 状态；不返回 Client ID 本身。 */
+export type GitOAuthStatusResponse = {
+  providers: Record<GitProviderId, { enabled: boolean }>;
+};
+
+export type GitOAuthStartRequest = {
+  provider: GitProviderId;
+  /** 可选的公开 OAuth Client ID；服务端已配置时优先使用服务端配置。 */
+  clientId?: string;
+};
+
+export type GitOAuthStartResponse = {
+  provider: GitOAuthProviderId;
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string | null;
+  expiresIn: number;
+  /** 建议轮询间隔（秒）。 */
+  interval: number;
+};
+
+export type GitOAuthPollRequest = {
+  provider: GitProviderId;
+  deviceCode: string;
+  clientId?: string;
+};
+
+export type GitOAuthPollResponse =
+  | { status: 'pending' }
+  | { status: 'slow_down'; interval: number }
+  | { status: 'success'; token: string }
+  | { status: 'expired' }
+  | { status: 'denied' };
+
 export type GitErrorCode =
   | 'AUTH'
   | 'FORBIDDEN'
@@ -136,7 +176,8 @@ export type GitErrorCode =
   | 'RATE_LIMIT'
   | 'UPSTREAM'
   | 'NETWORK'
-  | 'BAD_REQUEST';
+  | 'BAD_REQUEST'
+  | 'OAUTH_NOT_CONFIGURED';
 
 export type HealthResponse = {
   ok: boolean;

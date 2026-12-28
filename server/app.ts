@@ -16,6 +16,7 @@ import type {
   GitCreateRepoResponse,
   GitGetFileResponse,
   GitGetRepoResponse,
+  GitOAuthProviderId,
   GitProviderId,
   GitPutFileResponse,
   GitRepoInfo,
@@ -26,6 +27,7 @@ import type {
 } from '../shared/contracts';
 import { LCSC_MAX_PAGE, LCSC_MIN_PAGE, LcscError, createLcscService, type LcscService } from './lcsc';
 import { GitServiceError, createGitService, type GitFetchLike, type GitService } from './git';
+import { createGitOAuthService, type GitOAuthService } from './oauth';
 import { APP_VERSION } from '../shared/version';
 
 export { APP_VERSION };
@@ -53,6 +55,10 @@ export interface CreateAppOptions {
   lcsc?: LcscRouteService;
   /** Git 同步服务；缺省时用 fetchImpl 创建新实例 */
   git?: GitService;
+  /** Git OAuth 直接登录授权服务；缺省时用 fetchImpl + oauthClientIds 创建新实例 */
+  oauth?: GitOAuthService;
+  /** 部署方预配置的 OAuth Client ID（当前支持 github / gitlab） */
+  oauthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
   /** 注入给默认 lcsc / git 服务的 fetch 实现（测试用） */
   fetchImpl?: GitFetchLike;
   /** 生产静态目录，默认 path.resolve(process.cwd(), 'dist') */
@@ -182,6 +188,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   const lcsc: LcscRouteService = options.lcsc ?? createLcscService({ fetchImpl: options.fetchImpl });
   const git: GitService = options.git ?? createGitService(options.fetchImpl);
+  const oauth: GitOAuthService =
+    options.oauth ?? createGitOAuthService({ fetchImpl: options.fetchImpl, clientIds: options.oauthClientIds });
 
   const staticDir = path.resolve(options.staticDir ?? path.resolve(process.cwd(), DEFAULT_STATIC_DIR));
   const indexHtmlPath = path.join(staticDir, 'index.html');
@@ -356,6 +364,31 @@ export function createApp(options: CreateAppOptions = {}): Express {
         revision: body.revision as string | null | undefined
       });
       res.json(response);
+    })
+  );
+
+  /* ------------------------------ Git 直接登录授权（OAuth 设备授权） ------------------------------ */
+
+  app.get(
+    '/api/git/oauth/status',
+    wrap((_req, res) => {
+      res.json(oauth.status());
+    })
+  );
+
+  app.post(
+    '/api/git/oauth/start',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      res.json(await oauth.start(body));
+    })
+  );
+
+  app.post(
+    '/api/git/oauth/poll',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      res.json(await oauth.poll(body));
     })
   );
 
