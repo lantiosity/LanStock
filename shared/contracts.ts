@@ -1,0 +1,145 @@
+/** 立创商城搜索结果（由服务端解析公开搜索页得到） */
+export type LcscPriceTier = {
+  start: number;
+  end: number; // -1 表示无上限
+  price: number;
+};
+
+export type LcscProduct = {
+  lcscCode: string;
+  mpn: string;
+  brand: string;
+  pkg: string;
+  category: string;
+  description: string;
+  stock: number;
+  price: number;
+  priceTiers: LcscPriceTier[];
+  minBuy: number;
+  moq: number;
+  unit: string;
+  stockStatus: string;
+  productUrl: string;
+  imageUrl: string;
+  datasheetUrl: string;
+  params: Record<string, string>;
+  isMro: boolean;
+  supplier: string;
+  minPackageQty: number;
+  minPackageUnit: string;
+};
+
+export type LcscSearchResponse = {
+  items: LcscProduct[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  fetchedAt: string;
+  source: '立创商城';
+};
+
+export type LcscProductResponse = {
+  item: LcscProduct | null;
+};
+
+export type ApiErrorBody = {
+  error: {
+    code: string;
+    message: string;
+  };
+};
+
+/* ------------------------------ Git 同步代理 ------------------------------ */
+
+export type GitProviderId = 'github' | 'gitee' | 'gitlab';
+
+export type GitAccount = {
+  provider: GitProviderId;
+  login: string;
+  name: string;
+  avatarUrl: string;
+  htmlUrl: string;
+};
+
+export type GitRepoInfo = {
+  provider: GitProviderId;
+  id: string;
+  owner: string;
+  name: string;
+  fullName: string;
+  branch: string;
+  url: string;
+  private: boolean;
+  description: string;
+};
+
+export type GitFileInfo = {
+  exists: boolean;
+  content: string | null;
+  /** GitHub/Gitee 为文件 sha；GitLab 为 blob id */
+  version: string | null;
+  /** GitLab 更新文件时用于冲突检测的 last_commit_id；其他平台与 version 相同 */
+  revision: string | null;
+};
+
+export type GitVerifyRequest = { provider: GitProviderId; token: string };
+export type GitVerifyResponse = { account: GitAccount };
+
+export type GitCreateRepoRequest = {
+  provider: GitProviderId;
+  token: string;
+  name: string;
+  description?: string;
+};
+export type GitCreateRepoResponse = { repo: GitRepoInfo };
+
+export type GitGetRepoRequest = {
+  provider: GitProviderId;
+  token: string;
+  owner: string;
+  repo: string;
+  repoId?: string | null;
+};
+export type GitGetRepoResponse = { repo: GitRepoInfo };
+
+export type GitGetFileRequest = {
+  provider: GitProviderId;
+  token: string;
+  repo: GitRepoInfo;
+  path: string;
+};
+export type GitGetFileResponse = { file: GitFileInfo };
+
+export type GitPutFileRequest = {
+  provider: GitProviderId;
+  token: string;
+  repo: GitRepoInfo;
+  path: string;
+  message: string;
+  contentBase64: string;
+  version?: string | null;
+  revision?: string | null;
+};
+export type GitPutFileResponse = {
+  version: string | null;
+  revision: string | null;
+  commit: string | null;
+};
+
+export type GitErrorCode =
+  | 'AUTH'
+  | 'FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'VALIDATION'
+  | 'RATE_LIMIT'
+  | 'UPSTREAM'
+  | 'NETWORK'
+  | 'BAD_REQUEST';
+
+export type HealthResponse = {
+  ok: boolean;
+  version: string;
+  time: string;
+};

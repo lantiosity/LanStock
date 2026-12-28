@@ -1,0 +1,295 @@
+import type { GitProviderId } from '@shared/contracts';
+
+export type MovementType = 'in' | 'out' | 'adjust';
+
+export type InboundMethod = 'order' | 'scan' | 'lcsc' | 'manual' | 'import';
+export type OutboundMethod = 'quick' | 'scan' | 'bom' | 'bulk';
+export type OperationMethod = InboundMethod | OutboundMethod | 'count' | 'undo' | 'system';
+export type MovementSource = InboundMethod | OutboundMethod | 'count' | 'system';
+
+export type OperationKind = 'inbound' | 'outbound' | 'adjust' | 'reversal';
+
+export type ItemCategory =
+  | '电阻'
+  | '电容'
+  | '电感'
+  | '二极管'
+  | '三极管'
+  | '集成电路'
+  | '连接器'
+  | '传感器'
+  | '电源'
+  | '晶振'
+  | '开发板'
+  | '结构件'
+  | '其他';
+
+/**
+ * 库存条目 = 物料 × 库位 × 批次。
+ * stock 字段是由 movements 聚合得到的缓存；同步时以流水并集重新计算。
+ */
+export type Item = {
+  id: string;
+  lcscCode: string;
+  mpn: string;
+  brand: string;
+  pkg: string;
+  category: string;
+  description: string;
+  params: Record<string, string>;
+  datasheetUrl: string;
+  productUrl: string;
+  imageUrl: string;
+  supplier: string;
+  location: string;
+  batch: string;
+  stock: number;
+  minStock: number;
+  unitCost: number;
+  moq: number;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string | null;
+  lww: string;
+  isDemo?: boolean;
+};
+
+/** 库存流水：同步时按 id 取并集，永不修改（append-only）。 */
+export type Movement = {
+  id: string;
+  operationId: string;
+  itemId: string;
+  itemLabel: string;
+  itemMeta: {
+    mpn: string;
+    lcscCode: string;
+    pkg: string;
+    location: string;
+    batch: string;
+  };
+  type: MovementType;
+  delta: number;
+  unitCost: number;
+  project: string;
+  createdAt: string;
+  actor: string;
+  note: string;
+  source: MovementSource;
+  sourceKey?: string;
+  isReversal?: boolean;
+  reversesOperationId?: string;
+  isDemo?: boolean;
+};
+
+/** 业务单据：同步时按 id 取并集，撤销通过新增冲正单据表达，不修改原单。 */
+export type Operation = {
+  id: string;
+  kind: OperationKind;
+  method: OperationMethod;
+  title: string;
+  ref: string;
+  project: string;
+  actor: string;
+  note: string;
+  sourceFile?: string;
+  createdAt: string;
+  reversesOperationId?: string | null;
+  isDemo?: boolean;
+};
+
+export type DeviceInfo = {
+  id: string;
+  name: string;
+  lastSeenAt: string;
+  createdAt: string;
+};
+
+export type SyncData = {
+  schemaVersion: 1;
+  generatedAt: string;
+  items: Item[];
+  movements: Movement[];
+  operations: Operation[];
+  devices: DeviceInfo[];
+};
+
+export type SyncEnvelope =
+  | {
+      format: 'lanstock-sync';
+      version: 1;
+      encrypted: false;
+      updatedAt: string;
+      deviceId: string;
+      data: SyncData;
+    }
+  | {
+      format: 'lanstock-sync';
+      version: 1;
+      encrypted: true;
+      updatedAt: string;
+      deviceId: string;
+      kdf: {
+        name: 'PBKDF2';
+        hash: 'SHA-256';
+        iterations: number;
+        salt: string;
+      };
+      cipher: {
+        name: 'AES-GCM';
+        iv: string;
+        tagLength: 128;
+      };
+      payload: string;
+    };
+
+export type SyncTransportState = {
+  exists: boolean;
+  version: string | null;
+  revision: string | null;
+  rawText: string | null;
+  envelope: SyncEnvelope | null;
+};
+
+export type AppSettings = {
+  workspaceName: string;
+  actorName: string;
+  deviceId: string;
+  deviceName: string;
+  defaultLocation: string;
+  defaultSupplier: string;
+  defaultMinStock: number;
+  onboardingDismissed: boolean;
+};
+
+export type SyncConfig = {
+  provider: GitProviderId;
+  token: string;
+  accountLogin: string;
+  accountName: string;
+  accountAvatarUrl: string;
+  accountHtmlUrl: string;
+  owner: string;
+  repo: string;
+  repoId: string;
+  branch: string;
+  repoUrl: string;
+  encryption: boolean;
+  passphrase: string;
+  autoSync: boolean;
+  createdAt: string;
+  lastSyncAt: string | null;
+  lastStatus: 'idle' | 'success' | 'error';
+  lastMessage: string;
+  lastError: string;
+  lastRemoteVersion: string | null;
+  lastRemoteRevision: string | null;
+  lastSummary: string;
+};
+
+export type SyncLogEntry = {
+  id: string;
+  at: string;
+  status: 'success' | 'error';
+  direction: string;
+  message: string;
+  stats?: {
+    itemsAdded: number;
+    itemsUpdated: number;
+    movementsAdded: number;
+    operationsAdded: number;
+    pulled: boolean;
+    pushed: boolean;
+  };
+};
+
+/* ------------------------------ 业务输入输出 ------------------------------ */
+
+export type InboundInput = {
+  lcscCode?: string;
+  mpn: string;
+  brand?: string;
+  pkg?: string;
+  category?: string;
+  description?: string;
+  params?: Record<string, string>;
+  datasheetUrl?: string;
+  productUrl?: string;
+  imageUrl?: string;
+  supplier?: string;
+  location: string;
+  batch?: string;
+  qty: number;
+  unitCost: number;
+  minStock?: number;
+  moq?: number;
+  notes?: string;
+  sourceKey?: string;
+};
+
+export type InboundResult = {
+  item: Item;
+  created: boolean;
+  stockBefore: number;
+  stockAfter: number;
+};
+
+export type PlannedAllocation = {
+  itemId: string;
+  qty: number;
+  unitCost: number;
+  location: string;
+  batch: string;
+  createdAt: string;
+};
+
+export type PlannedOutboundLine = {
+  requirement: OutboundRequirement;
+  matchedBy: 'lcsc' | 'mpn' | 'manual' | 'none' | 'single';
+  allocations: PlannedAllocation[];
+  available: number;
+  fulfilled: number;
+  shortage: number;
+  status: 'full' | 'partial' | 'shortage' | 'unmatched';
+};
+
+export type OutboundRequirement = {
+  id: string;
+  lcscCode?: string;
+  mpn?: string;
+  label?: string;
+  qty: number;
+  preferredItemId?: string;
+  note?: string;
+};
+
+export type OutboundPlan = {
+  lines: PlannedOutboundLine[];
+  totalRequested: number;
+  totalFulfilled: number;
+  totalShortage: number;
+  totalCost: number;
+  shortages: PlannedOutboundLine[];
+};
+
+export type OutboundResult = {
+  operation: Operation;
+  lines: PlannedOutboundLine[];
+  totalCost: number;
+};
+
+export type QrParsed =
+  | {
+      kind: 'package';
+      raw: string;
+      lcscCode: string;
+      mpn: string;
+      qty: number;
+      pdi: string;
+      orderNo: string;
+      extra: Record<string, string>;
+    }
+  | { kind: 'item-label'; raw: string; itemId: string }
+  | { kind: 'product-code'; raw: string; lcscCode: string }
+  | { kind: 'product-url'; raw: string; lcscCode: string }
+  | { kind: 'unknown'; raw: string; hint: string };
