@@ -1,0 +1,124 @@
+/**
+ * CapacitorHttp 适配层：把 Android 原生 HTTP 请求包装成标准 fetch 形状，
+ * 供现有的 Git / 立创服务代码（server/git.ts、server/lcsc.ts）原样复用。
+ *
+ * 关键点：
+ * - 原生插件绕过 WebView 的 CORS 限制，因此独立 Android 应用不需要任何中心代理服务器；
+ * - 原生插件遇到 JSON 响应会自动解析为对象，这里统一还原成 Response 文本，保留状态码与响应头；
+ * - 尊重调用方传入的 AbortSignal（服务端代码依赖它实现超时取消）。
+ */
+import { CapacitorHttp, type HttpOptions, type HttpResponse } from '@capacitor/core';
+
+export interface NativeHttpClient {
+  request(options: HttpOptions): Promise<HttpResponse>;
+}
+
+const NATIVE_TIMEOUT_MS = 25_000;
+
+function abortError(): DOMException {
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+function normalizeHeaders(input: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!input) return out;
+  if (input instanceof Headers) {
+    input.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(input)) {
+    for (const [key, value] of input) out[key] = value;
+    return out;
+  }
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== undefined) out[key] = String(value);
+  }
+  return out;
+}
+
+async function normalizeBody(body: BodyInit | null | undefined): Promise<string | undefined> {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === 'string') return body;
+  if (body instanceof URLSearchParams) return body.toString();
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return body.text();
+  if (body instanceof ArrayBuffer) return new TextDecoder().decode(body);
+  if (ArrayBuffer.isView(body)) return new TextDecoder().decode(body);
+  return String(body);
+}
+
+function responseBodyText(data: unknown): string {
+  if (typeof data === 'string') return data;
+  if (data === null || data === undefined) return '';
+  try {
+    return JSON.stringify(data);
+  } catch {
+    return String(data);
+  }
+}
+
+function buildResponse(response: HttpResponse): Response {
+  const headers = new Headers();
+  for (const [key, raw] of Object.entries(response.headers ?? {})) {
+    if (raw === undefined || raw === null) continue;
+    try {
+      headers.set(key, Array.isArray(raw) ? raw.join(', ') : String(raw));
+    } catch {
+      // 某些原生实现会返回非法头名称，忽略即可。
+    }
+  }
+  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');
+
+  const status = Number.isFinite(response.status) && response.status > 0 ? response.status : 502;
+  const bodyText = responseBodyText(response.data);
+  const hasNoBody = status === 204 || status === 205 || status === 304;
+  return new Response(hasNoBody ? null : bodyText, { status, headers });
+}
+
+/** 创建标准 fetch 形状的原生 HTTP 客户端（默认使用 CapacitorHttp）。 */
+export function createCapacitorFetch(
+  client: NativeHttpClient = CapacitorHttp
+): (input: string, init?: RequestInit) => Promise<Response> {
+  return async (input: string, init: RequestInit = {}): Promise<Response> => {
+    if (init.signal?.aborted) throw abortError();
+    const method = (init.method ?? 'GET').toUpperCase();
+    const headers = normalizeHeaders(init.headers);
+    const data = await normalizeBody(init.body);
+
+    const options: HttpOptions = {
+      url: input,
+      method,
+      headers,
+      responseType: 'text',
+      connectTimeout: NATIVE_TIMEOUT_MS,
+      readTimeout: NATIVE_TIMEOUT_MS
+    };
+    if (data !== undefined) options.data = data;
+
+    const pending = client.request(options);
+    const response = await raceAbort(pending, init.signal ?? null);
+    return buildResponse(response);
+  };
+}

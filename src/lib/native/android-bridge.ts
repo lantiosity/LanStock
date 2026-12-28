@@ -1,0 +1,293 @@
+/**
+ * Android 独立应用的原生 API 桥。
+ *
+ * 打包进 APK 的服务器逻辑（createGitService / createLcscService）原本运行在 Node 中；
+ * 这里在 WebView 内复用同一份实现，把 CapacitorHttp 原生请求注入成 fetchImpl，
+ * 从而在没有任何本地/远程 Node 服务的情况下，完整支持：
+ *   - /api/lcsc/search、/api/lcsc/product/:code（立创查询）
+ *   - /api/git/verify、/api/git/repo/create、/api/git/repo/get、
+ *     /api/git/file/get、/api/git/file/put（多端加密同步所依赖的 Git 私有仓库操作）
+ *
+ * 请求校验与错误映射与 server/app.ts 的路由保持一致；同步文件格式与桌面端完全相同。
+ */
+import type {
+  ApiErrorBody,
+  GitCreateRepoResponse,
+  GitGetFileResponse,
+  GitGetRepoResponse,
+  GitProviderId,
+  GitPutFileResponse,
+  GitRepoInfo,
+  GitVerifyResponse,
+  HealthResponse,
+  LcscProductResponse,
+  LcscSearchResponse
+} from '@shared/contracts';
+import { createGitService, GitServiceError, type GitFetchLike, type GitService } from '../../../server/git';
+import {
+  createLcscService,
+  LCSC_MAX_PAGE,
+  LCSC_MIN_PAGE,
+  LcscError,
+  type LcscService
+} from '../../../server/lcsc';
+import { APP_VERSION } from '@shared/version';
+import { createCapacitorFetch, type NativeHttpClient } from './native-http';
+
+const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
+
+type JsonObject = Record<string, unknown>;
+type LcscRouteService = Pick<LcscService, 'searchLcsc' | 'getLcscProduct'>;
+
+export interface AndroidBridgeDeps {
+  /** 原生 HTTP 客户端（测试可注入假实现） */
+  http?: NativeHttpClient;
+  /** 立创服务（测试可注入桩） */
+  lcsc?: LcscRouteService;
+  /** Git 服务（测试可注入桩） */
+  git?: GitService;
+  /** 可选的 Git API 根地址覆盖（仅用于跨端联调自动化测试） */
+  gitBaseUrls?: Partial<Record<GitProviderId, string>>;
+}
+
+export interface AndroidApiBridge {
+  /** 处理一个 /api 请求；非 /api 请求返回 null。 */
+  handle(input: RequestInfo | URL, init?: RequestInit): Promise<Response | null>;
+}
+
+function json(status: number, payload: unknown): Response {
+  return new Response(JSON.stringify(payload), { status, headers: JSON_HEADERS });
+}
+
+function jsonError(status: number, code: string, message: string): Response {
+  const body: ApiErrorBody = { error: { code, message } };
+  return json(status, body);
+}
+
+function toUrl(input: RequestInfo | URL): URL {
+  if (input instanceof URL) return input;
+  const base = typeof window !== 'undefined' && window.location ? window.location.href : 'https://localhost/';
+  if (typeof input === 'string') return new URL(input, base);
+  return new URL(input.url, base);
+}
+
+function parsePageQuery(values: string[]): number {
+  if (values.length === 0) return 1;
+  if (values.length > 1) throw new LcscError(400, 'BAD_REQUEST', '参数 page 只能提供一个');
+  const trimmed = values[0].trim();
+  if (trimmed === '') return 1;
+  const page = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isInteger(page) || page < LCSC_MIN_PAGE || page > LCSC_MAX_PAGE) {
+    throw new LcscError(400, 'BAD_REQUEST', `参数 page 需为 ${LCSC_MIN_PAGE}-${LCSC_MAX_PAGE} 的整数`);
+  }
+  return page;
+}
+
+function parseJsonObject(body: BodyInit | null | undefined): JsonObject {
+  if (typeof body !== 'string') {
+    throw new GitServiceError(400, 'BAD_REQUEST', '请求体必须为 JSON 对象（请设置 Content-Type: application/json）');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    throw new GitServiceError(400, 'BAD_REQUEST', '请求体不是有效的 JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new GitServiceError(400, 'BAD_REQUEST', '请求体必须为 JSON 对象（请设置 Content-Type: application/json）');
+  }
+  return parsed as JsonObject;
+}
+
+function requireProviderField(body: JsonObject): GitProviderId {
+  const value = body.provider;
+  if (value === 'github' || value === 'gitee' || value === 'gitlab') return value;
+  if (value === undefined || value === null || value === '') {
+    throw new GitServiceError(400, 'BAD_REQUEST', '缺少 Git 平台 provider');
+  }
+  throw new GitServiceError(400, 'BAD_REQUEST', 'provider 仅支持 github、gitee 或 gitlab');
+}
+
+function requireStringField(body: JsonObject, key: string, label: string): string {
+  const value = body[key];
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new GitServiceError(400, 'BAD_REQUEST', `缺少${label}（${key}）`);
+  }
+  return value;
+}
+
+function requireRecordField(body: JsonObject, key: string, label: string): JsonObject {
+  const value = body[key];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new GitServiceError(400, 'BAD_REQUEST', `缺少${label}（${key}）`);
+  }
+  return value as JsonObject;
+}
+
+async function readRequestBody(input: RequestInfo | URL, init?: RequestInit): Promise<BodyInit | null | undefined> {
+  if (init?.body !== undefined) return init.body;
+  if (typeof Request !== 'undefined' && input instanceof Request) return input.clone().text();
+  return undefined;
+}
+
+/** 创建可独立测试的桥接处理器。 */
+export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBridge {
+  const nativeFetch: GitFetchLike = createCapacitorFetch(deps.http);
+  const lcsc = deps.lcsc ?? createLcscService({ fetchImpl: nativeFetch });
+  const git = deps.git ?? createGitService(nativeFetch, { baseUrls: deps.gitBaseUrls });
+
+  async function handleLcscGet(url: URL): Promise<Response> {
+    if (url.pathname === '/api/lcsc/search') {
+      const qValues = url.searchParams.getAll('q');
+      if (qValues.length === 0) throw new LcscError(400, 'BAD_REQUEST', '缺少搜索关键词 q');
+      if (qValues.length > 1) throw new LcscError(400, 'BAD_REQUEST', '搜索关键词 q 只能提供一个');
+      if (qValues[0].trim() === '') throw new LcscError(400, 'BAD_REQUEST', '搜索关键词 q 不能为空');
+      const page = parsePageQuery(url.searchParams.getAll('page'));
+      const result: LcscSearchResponse = await lcsc.searchLcsc(qValues[0], page);
+      return json(200, result);
+    }
+    if (url.pathname.startsWith('/api/lcsc/product/')) {
+      const rawCode = url.pathname.slice('/api/lcsc/product/'.length);
+      let code: string;
+      try {
+        code = decodeURIComponent(rawCode);
+      } catch {
+        throw new LcscError(400, 'BAD_REQUEST', '立创编号格式不正确');
+      }
+      const item = await lcsc.getLcscProduct(code);
+      if (!item) return jsonError(404, 'NOT_FOUND', '未找到该立创编号');
+      const body: LcscProductResponse = { item };
+      return json(200, body);
+    }
+    return jsonError(404, 'NOT_FOUND', '请求的接口不存在');
+  }
+
+  async function handleGitPost(pathname: string, body: JsonObject): Promise<Response> {
+    if (pathname === '/api/git/verify') {
+      const response: GitVerifyResponse = await git.verify({
+        provider: requireProviderField(body),
+        token: requireStringField(body, 'token', '访问令牌')
+      });
+      return json(200, response);
+    }
+    if (pathname === '/api/git/repo/create') {
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const name = requireStringField(body, 'name', '仓库名称');
+      if (body.description !== undefined && body.description !== null && typeof body.description !== 'string') {
+        throw new GitServiceError(400, 'BAD_REQUEST', '仓库描述 description 必须为字符串');
+      }
+      const response: GitCreateRepoResponse = await git.createRepo({
+        provider,
+        token,
+        name,
+        description: typeof body.description === 'string' ? body.description : undefined
+      });
+      return json(200, response);
+    }
+    if (pathname === '/api/git/repo/get') {
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const owner = requireStringField(body, 'owner', '仓库所有者');
+      const repo = requireStringField(body, 'repo', '仓库名称');
+      let repoId: string | null = null;
+      if (body.repoId !== undefined && body.repoId !== null) {
+        if (typeof body.repoId !== 'string' && typeof body.repoId !== 'number') {
+          throw new GitServiceError(400, 'BAD_REQUEST', '仓库 ID repoId 格式不正确');
+        }
+        repoId = String(body.repoId);
+      }
+      const response: GitGetRepoResponse = await git.getRepo({ provider, token, owner, repo, repoId });
+      return json(200, response);
+    }
+    if (pathname === '/api/git/file/get') {
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const repo = requireRecordField(body, 'repo', '仓库信息');
+      const filePath = requireStringField(body, 'path', '文件路径');
+      const response: GitGetFileResponse = await git.getFile({
+        provider,
+        token,
+        repo: repo as unknown as GitRepoInfo,
+        path: filePath
+      });
+      return json(200, response);
+    }
+    if (pathname === '/api/git/file/put') {
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const repo = requireRecordField(body, 'repo', '仓库信息');
+      const filePath = requireStringField(body, 'path', '文件路径');
+      const message = requireStringField(body, 'message', '提交说明');
+      if (typeof body.contentBase64 !== 'string') {
+        throw new GitServiceError(400, 'BAD_REQUEST', '缺少文件内容（contentBase64）');
+      }
+      const response: GitPutFileResponse = await git.putFile({
+        provider,
+        token,
+        repo: repo as unknown as GitRepoInfo,
+        path: filePath,
+        message,
+        contentBase64: body.contentBase64,
+        version: body.version as string | null | undefined,
+        revision: body.revision as string | null | undefined
+      });
+      return json(200, response);
+    }
+    return jsonError(404, 'NOT_FOUND', '请求的接口不存在');
+  }
+
+  return {
+    async handle(input, init) {
+      const url = toUrl(input);
+      if (url.pathname !== '/api' && !url.pathname.startsWith('/api/')) return null;
+      const method = (init?.method ?? (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')).toUpperCase();
+      try {
+        if (method === 'GET' && url.pathname === '/api/health') {
+          const body: HealthResponse = { ok: true, version: APP_VERSION, time: new Date().toISOString() };
+          return json(200, body);
+        }
+        if (method === 'GET' && url.pathname.startsWith('/api/lcsc/')) {
+          return await handleLcscGet(url);
+        }
+        if (method === 'POST' && url.pathname.startsWith('/api/git/')) {
+          const body = parseJsonObject(await readRequestBody(input, init));
+          return await handleGitPost(url.pathname, body);
+        }
+        return jsonError(404, 'NOT_FOUND', '请求的接口不存在');
+      } catch (error) {
+        if (error instanceof LcscError) return jsonError(error.status, error.code, error.message);
+        if (error instanceof GitServiceError) return jsonError(error.status, error.code, error.message);
+        console.error('[lanstock] 原生桥接处理请求失败：', error instanceof Error ? error.name : typeof error);
+        return jsonError(500, 'INTERNAL_ERROR', '服务器内部错误，请稍后重试');
+      }
+    }
+  };
+}
+
+/**
+ * 在 Android WebView 中安装 fetch 拦截器：仅接管同源 /api 请求，其余请求保持原样。
+ * 必须在渲染 React 应用之前调用。
+ */
+export function installAndroidBridge(deps: AndroidBridgeDeps = {}): void {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  const gitBaseUrls: Partial<Record<GitProviderId, string>> = {
+    ...(import.meta.env.VITE_GIT_API_BASE_GITHUB ? { github: import.meta.env.VITE_GIT_API_BASE_GITHUB } : {}),
+    ...(import.meta.env.VITE_GIT_API_BASE_GITEE ? { gitee: import.meta.env.VITE_GIT_API_BASE_GITEE } : {}),
+    ...(import.meta.env.VITE_GIT_API_BASE_GITLAB ? { gitlab: import.meta.env.VITE_GIT_API_BASE_GITLAB } : {})
+  };
+  const bridge = createAndroidBridge({ gitBaseUrls, ...deps });
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    let url: URL;
+    try {
+      url = toUrl(input);
+    } catch {
+      return originalFetch(input, init);
+    }
+    if (url.origin === window.location.origin && (url.pathname === '/api' || url.pathname.startsWith('/api/'))) {
+      return bridge.handle(input, init).then((response) => response ?? originalFetch(input, init));
+    }
+    return originalFetch(input, init);
+  };
+}
