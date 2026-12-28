@@ -266,7 +266,7 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://api.github.com/user');
     expect(calls[0].headers?.Authorization).toBe('Bearer ghp_e2e_valid_token_123456');
-    expect(calls[0].headers?.['User-Agent']).toBe('LanStock/0.1.2');
+    expect(calls[0].headers?.['User-Agent']).toBe('LanStock/0.1.2.1');
   });
 
   it('读取私有仓库同步文件：路径编码、Base64 UTF-8 解码（含中文与换行）与 sha 版本', async () => {
@@ -344,7 +344,7 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
 
     const health = await bridge.handle('https://localhost/api/health');
     expect(health?.status).toBe(200);
-    await expect(health!.json()).resolves.toMatchObject({ ok: true, version: '0.1.2' });
+    await expect(health!.json()).resolves.toMatchObject({ ok: true, version: '0.1.2.1' });
   });
 });
 

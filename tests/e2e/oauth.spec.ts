@@ -81,6 +81,15 @@ test.describe('同步中心：直接登录授权（OAuth 设备授权）', () =>
     await expect(page.locator('.oauth-install-guide a')).toHaveAttribute('href', INSTALL_URL);
     expect(await page.content()).not.toContain(GITHUB_APP_ID);
     expect(await page.content()).not.toContain(GITLAB_APP_ID);
+
+    // 安装入口通过外部浏览器打开，不在当前应用/页面内导航。
+    await page.locator('.oauth-install-guide a').click();
+    await expect(page).toHaveURL(/\/sync$/);
+    const openedAfterInstall = await page.evaluate(
+      () => (window as unknown as { __oauthOpened: string[] }).__oauthOpened
+    );
+    expect(openedAfterInstall).toContain(INSTALL_URL);
+
     await loginButton.click();
 
     await expect(page.getByTestId('oauth-user-code')).toHaveText('ABCD-EFGH');

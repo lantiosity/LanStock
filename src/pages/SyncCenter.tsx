@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -38,6 +38,7 @@ import type { SyncConfig, SyncLogEntry } from '@/types';
 import { repo } from '@/db/repository';
 import { gitClient, GIT_PROVIDERS } from '@/lib/sync/client';
 import { isMobileOAuthClient, shouldAutoOpenOAuthPage } from '@/lib/oauth-browser';
+import { openExternalPage } from '@/lib/external-browser';
 import { useApp } from '@/context/AppContext';
 import { useSync } from '@/context/SyncContext';
 import { useConfirm } from '@/context/ConfirmContext';
@@ -93,15 +94,6 @@ function storeOAuthClientId(provider: GitOAuthProviderId, value: string): void {
   } catch {
     // 隐私模式禁用 localStorage 时忽略；本次会话仍可继续使用。
   }
-}
-
-async function openAuthPage(url: string): Promise<void> {
-  if (import.meta.env.VITE_TARGET === 'android') {
-    const { Browser } = await import('@capacitor/browser');
-    await Browser.open({ url });
-    return;
-  }
-  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 function formatCountdown(seconds: number): string {
@@ -166,6 +158,10 @@ function SetupWizard() {
     provider === 'github' && oauthSupported && oauthStatus?.github?.installUrl && !oauthCustomActive
       ? oauthStatus.github.installUrl
       : null;
+  const oauthHelpUrl =
+    provider === 'github'
+      ? 'https://github.com/settings/apps/new'
+      : 'https://gitlab.com/-/user_settings/applications';
   const oauthRemaining = oauthFlow ? Math.max(0, Math.ceil((oauthFlow.expiresAt - oauthNow) / 1000)) : 0;
 
   const verifyGitToken = async (providerId: GitProviderId, rawToken: string, viaOAuth: boolean): Promise<boolean> => {
@@ -332,7 +328,7 @@ function SetupWizard() {
       setOAuthFlow(flow);
       if (shouldAutoOpenOAuthPage(import.meta.env.VITE_TARGET, navigator.userAgent)) {
         try {
-          await openAuthPage(started.verificationUriComplete ?? started.verificationUri);
+          await openExternalPage(started.verificationUriComplete ?? started.verificationUri);
         } catch {
           // 浏览器未能自动打开时，授权面板仍提供可点击的授权页面链接。
         }
@@ -347,10 +343,17 @@ function SetupWizard() {
   const handleOpenAuthPage = async () => {
     if (!oauthFlow) return;
     try {
-      await openAuthPage(oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri);
+      await openExternalPage(oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri);
     } catch {
       setOAuthError('无法打开授权页面，请复制授权页面链接后在浏览器中手动打开');
     }
+  };
+
+  const handleOpenExternalLink = (event: ReactMouseEvent<HTMLAnchorElement>, url: string) => {
+    event.preventDefault();
+    void openExternalPage(url).catch(() => {
+      toast.error('无法打开系统浏览器', '请复制链接后在浏览器中手动打开');
+    });
   };
 
   const handleCopyOAuthCode = async () => {
@@ -575,7 +578,12 @@ function SetupWizard() {
                     <div className="oauth-install-guide">
                       <span>
                         首次使用请先
-                        <a href={oauthInstallUrl} target="_blank" rel="noreferrer noopener">
+                        <a
+                          href={oauthInstallUrl}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          onClick={(event) => handleOpenExternalLink(event, oauthInstallUrl)}
+                        >
                           安装 LanStock Sync GitHub App <ExternalLink size={12} />
                         </a>
                       </span>
@@ -607,10 +615,11 @@ function SetupWizard() {
                           </Button>
                         </div>
                         <a
-                          href={provider === 'github' ? 'https://github.com/settings/apps/new' : 'https://gitlab.com/-/user_settings/applications'}
+                          href={oauthHelpUrl}
                           target="_blank"
                           rel="noreferrer noopener"
                           className="oauth-help-link"
+                          onClick={(event) => handleOpenExternalLink(event, oauthHelpUrl)}
                         >
                           {provider === 'github' ? '前往 GitHub 创建 GitHub App' : '前往 GitLab 创建 OAuth 应用'} <ExternalLink size={12} />
                         </a>
@@ -654,7 +663,19 @@ function SetupWizard() {
                             <Button variant="ghost" size="sm" onClick={handleCancelOAuth}>取消</Button>
                           </div>
                           <p className="oauth-url">
-                            授权页面：<a href={oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri} target="_blank" rel="noreferrer noopener">{oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri}</a>
+                            授权页面：<a
+                              href={oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri}
+                              target="_blank"
+                              rel="noreferrer noopener"
+                              onClick={(event) =>
+                                handleOpenExternalLink(
+                                  event,
+                                  oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri
+                                )
+                              }
+                            >
+                              {oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri}
+                            </a>
                           </p>
                           <div className="oauth-waiting">
                             <Loader2 size={14} className="spin" />
@@ -688,7 +709,13 @@ function SetupWizard() {
                   <strong><KeyRound size={15} /> 如何获取访问令牌？</strong>
                   <p>{providerInfo.tokenHint}</p>
                 </div>
-                <a href={providerInfo.tokenUrl} target="_blank" rel="noreferrer noopener" className={buttonClass('secondary', 'sm')}>
+                <a
+                  href={providerInfo.tokenUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className={buttonClass('secondary', 'sm')}
+                  onClick={(event) => handleOpenExternalLink(event, providerInfo.tokenUrl)}
+                >
                   前往 {providerInfo.host} 创建 <ExternalLink size={13} />
                 </a>
               </div>
@@ -938,6 +965,13 @@ function ConnectedSync() {
   const activeItemCount = items.filter((i) => !i.deletedAt).length;
   const lastLogs: SyncLogEntry[] = syncLogs;
 
+  const handleOpenExternalLink = (event: ReactMouseEvent<HTMLAnchorElement>, url: string) => {
+    event.preventDefault();
+    void openExternalPage(url).catch(() => {
+      toast.error('无法打开系统浏览器', '请复制链接后在浏览器中手动打开');
+    });
+  };
+
   let statusTitle = '等待首次同步';
   let statusTone: 'success' | 'error' | 'syncing' | 'idle' = 'idle';
   if (syncing) {
@@ -1108,7 +1142,14 @@ function ConnectedSync() {
             <div className="connected-repo-sub">
               <span>分支 <code>{config.branch || 'main'}</code></span>
               <span>账号 <strong>@{config.accountLogin}</strong></span>
-              <a href={config.repoUrl} target="_blank" rel="noreferrer noopener">在 {providerInfo.host} 打开 <ExternalLink size={13} /></a>
+              <a
+                href={config.repoUrl}
+                target="_blank"
+                rel="noreferrer noopener"
+                onClick={(event) => handleOpenExternalLink(event, config.repoUrl)}
+              >
+                在 {providerInfo.host} 打开 <ExternalLink size={13} />
+              </a>
               <button type="button" className="copy-inline" onClick={() => void handleCopyRepo()}>
                 <Copy size={13} /> 复制地址
               </button>
