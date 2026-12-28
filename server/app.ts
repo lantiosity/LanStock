@@ -1,0 +1,454 @@
+/**
+ * LanStock 后端 Express 5 应用工厂。
+ *
+ * createApp({ lcsc?, git?, fetchImpl?, staticDir? }) 返回配置好的 Express 实例：
+ * - /api/health、/api/lcsc/*、/api/git/* 路由；
+ * - 统一的中文 JSON 错误体 { error: { code, message } }；
+ * - 生产环境静态托管（dist）：assets 长缓存，index / sw / manifest 不缓存，
+ *   HTML 导航请求回落 index.html（/api 与带扩展名的缺失文件除外）。
+ */
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import { timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  ApiErrorBody,
+  GitCreateRepoResponse,
+  GitGetFileResponse,
+  GitGetRepoResponse,
+  GitProviderId,
+  GitPutFileResponse,
+  GitRepoInfo,
+  GitVerifyResponse,
+  HealthResponse,
+  LcscProductResponse,
+  LcscSearchResponse
+} from '../shared/contracts';
+import { LCSC_MAX_PAGE, LCSC_MIN_PAGE, LcscError, createLcscService, type LcscService } from './lcsc';
+import { GitServiceError, createGitService, type GitFetchLike, type GitService } from './git';
+import { APP_VERSION } from '../shared/version';
+
+export { APP_VERSION };
+export const JSON_BODY_LIMIT = '25mb';
+export const DEFAULT_STATIC_DIR = 'dist';
+
+/** 仅对非 /api 路径下发的 CSP（不含 unsafe-eval；ZXing 扫码所需的 worker/blob 与摄像头由 worker-src / Permissions-Policy 放行）。 */
+export const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "img-src 'self' data: blob: https:",
+  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self'",
+  "connect-src 'self'",
+  "worker-src 'self' blob:",
+  "font-src 'self' data:",
+  "frame-ancestors 'none'",
+  "base-uri 'self'"
+].join('; ');
+
+/** 路由实际依赖的立创服务能力（可注入真实服务或测试桩）。 */
+export type LcscRouteService = Pick<LcscService, 'searchLcsc' | 'getLcscProduct'>;
+
+export interface CreateAppOptions {
+  /** 立创服务；缺省时用 fetchImpl 创建带独立缓存的新实例 */
+  lcsc?: LcscRouteService;
+  /** Git 同步服务；缺省时用 fetchImpl 创建新实例 */
+  git?: GitService;
+  /** 注入给默认 lcsc / git 服务的 fetch 实现（测试用） */
+  fetchImpl?: GitFetchLike;
+  /** 生产静态目录，默认 path.resolve(process.cwd(), 'dist') */
+  staticDir?: string;
+  /**
+   * 可选的本地客户端访问令牌（桌面 Electron 壳使用）：配置后所有请求都必须携带
+   * `X-LanStock-Client` 请求头，防止本机其他进程直接访问内嵌的本地服务端口。
+   * 令牌仅存在于进程内存中，不写入磁盘或响应体。
+   */
+  apiToken?: string;
+}
+
+type JsonObject = Record<string, unknown>;
+
+/* ------------------------------ 通用小工具 ------------------------------ */
+
+function isApiPath(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
+  return lower === '/api' || lower.startsWith('/api/');
+}
+
+function sendError(res: Response, status: number, code: string, message: string): void {
+  const body: ApiErrorBody = { error: { code, message } };
+  res.status(status).json(body);
+}
+
+type RouteHandler = (req: Request, res: Response) => Promise<void> | void;
+
+/** 把异步路由处理器的异常交给统一错误中间件。 */
+function wrap(handler: RouteHandler) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve()
+      .then(() => handler(req, res))
+      .catch(next);
+  };
+}
+
+/* ------------------------------ 请求校验 ------------------------------ */
+
+function parsePageQuery(raw: unknown): number {
+  if (raw === undefined) return 1;
+  if (typeof raw !== 'string') throw new LcscError(400, 'BAD_REQUEST', '参数 page 只能提供一个');
+  const trimmed = raw.trim();
+  if (trimmed === '') return 1;
+  const page = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isInteger(page) || page < LCSC_MIN_PAGE || page > LCSC_MAX_PAGE) {
+    throw new LcscError(400, 'BAD_REQUEST', `参数 page 需为 ${LCSC_MIN_PAGE}-${LCSC_MAX_PAGE} 的整数`);
+  }
+  return page;
+}
+
+function readJsonObject(req: Request): JsonObject {
+  const body: unknown = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new GitServiceError(400, 'BAD_REQUEST', '请求体必须为 JSON 对象（请设置 Content-Type: application/json）');
+  }
+  return body as JsonObject;
+}
+
+function requireProviderField(body: JsonObject): GitProviderId {
+  const value = body.provider;
+  if (value === 'github' || value === 'gitee' || value === 'gitlab') return value;
+  if (value === undefined || value === null || value === '') {
+    throw new GitServiceError(400, 'BAD_REQUEST', '缺少 Git 平台 provider');
+  }
+  throw new GitServiceError(400, 'BAD_REQUEST', 'provider 仅支持 github、gitee 或 gitlab');
+}
+
+function requireStringField(body: JsonObject, key: string, label: string): string {
+  const value = body[key];
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new GitServiceError(400, 'BAD_REQUEST', `缺少${label}（${key}）`);
+  }
+  return value;
+}
+
+function requireRecordField(body: JsonObject, key: string, label: string): JsonObject {
+  const value = body[key];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new GitServiceError(400, 'BAD_REQUEST', `缺少${label}（${key}）`);
+  }
+  return value as JsonObject;
+}
+
+/* ------------------------------ 静态资源缓存策略 ------------------------------ */
+
+const NO_CACHE_FILES = new Set(['sw.js', 'registerSW.js', 'manifest.webmanifest', 'manifest.json']);
+
+/** assets/* 长缓存；index / sw / manifest 不缓存；其它公共资源短缓存。 */
+export function staticCacheControl(relativePath: string): string {
+  const rel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (rel.startsWith('assets/')) return 'public, max-age=31536000, immutable';
+  const base = rel.split('/').pop() ?? '';
+  if (
+    rel === 'index.html' ||
+    base.endsWith('.html') ||
+    NO_CACHE_FILES.has(base) ||
+    base.endsWith('.webmanifest') ||
+    /^workbox-[^/]+\.js$/.test(base)
+  ) {
+    return 'no-cache';
+  }
+  return 'public, max-age=3600';
+}
+
+/* ------------------------------ 错误中间件辅助 ------------------------------ */
+
+type BodyParserError = { status?: number; statusCode?: number; type?: string; expose?: boolean };
+
+function isBodyParserError(err: unknown): err is BodyParserError {
+  if (!err || typeof err !== 'object') return false;
+  const type = (err as { type?: unknown }).type;
+  return (
+    typeof type === 'string' &&
+    (type.startsWith('entity.') ||
+      type.startsWith('charset.') ||
+      type.startsWith('encoding.') ||
+      type.startsWith('request.') ||
+      type.startsWith('stream.'))
+  );
+}
+
+/* ------------------------------ 应用工厂 ------------------------------ */
+
+export function createApp(options: CreateAppOptions = {}): Express {
+  const app = express();
+
+  const lcsc: LcscRouteService = options.lcsc ?? createLcscService({ fetchImpl: options.fetchImpl });
+  const git: GitService = options.git ?? createGitService(options.fetchImpl);
+
+  const staticDir = path.resolve(options.staticDir ?? path.resolve(process.cwd(), DEFAULT_STATIC_DIR));
+  const indexHtmlPath = path.join(staticDir, 'index.html');
+  let hasIndexHtml = false;
+  try {
+    hasIndexHtml = fs.statSync(indexHtmlPath).isFile();
+  } catch {
+    hasIndexHtml = false;
+  }
+
+  app.disable('x-powered-by');
+
+  // 桌面内嵌服务的进程级访问令牌：在安全响应头之后、路由与静态资源之前校验。
+  const apiToken = typeof options.apiToken === 'string' && options.apiToken.length > 0 ? options.apiToken : null;
+
+  // 安全响应头（所有响应）；API 不缓存，非 API 才下发 CSP。
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    if (isApiPath(req.path)) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+    }
+    next();
+  });
+
+  if (apiToken) {
+    const expected = Buffer.from(apiToken, 'utf8');
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const supplied = req.get('x-lanstock-client') ?? '';
+      const actual = Buffer.from(supplied, 'utf8');
+      if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+        sendError(res, 403, 'FORBIDDEN', '仅允许 LanStock 桌面客户端访问本地服务');
+        return;
+      }
+      next();
+    });
+  }
+
+  app.use(express.json({ limit: JSON_BODY_LIMIT }));
+
+  /* ------------------------------ 健康检查 ------------------------------ */
+
+  app.get(
+    '/api/health',
+    wrap((_req, res) => {
+      const body: HealthResponse = { ok: true, version: APP_VERSION, time: new Date().toISOString() };
+      res.json(body);
+    })
+  );
+
+  /* ------------------------------ 立创商城代理 ------------------------------ */
+
+  app.get(
+    '/api/lcsc/search',
+    wrap(async (req, res) => {
+      const rawQ = req.query.q;
+      if (rawQ === undefined) throw new LcscError(400, 'BAD_REQUEST', '缺少搜索关键词 q');
+      if (typeof rawQ !== 'string') throw new LcscError(400, 'BAD_REQUEST', '搜索关键词 q 只能提供一个');
+      if (rawQ.trim() === '') throw new LcscError(400, 'BAD_REQUEST', '搜索关键词 q 不能为空');
+
+      const page = parsePageQuery(req.query.page);
+      const result: LcscSearchResponse = await lcsc.searchLcsc(rawQ, page);
+      res.json(result);
+    })
+  );
+
+  app.get(
+    '/api/lcsc/product/:code',
+    wrap(async (req, res) => {
+      const rawCode = req.params.code;
+      const code = Array.isArray(rawCode) ? (rawCode[0] ?? '') : rawCode;
+      const item = await lcsc.getLcscProduct(code);
+      if (!item) {
+        sendError(res, 404, 'NOT_FOUND', '未找到该立创编号');
+        return;
+      }
+      const body: LcscProductResponse = { item };
+      res.json(body);
+    })
+  );
+
+  /* ------------------------------ Git 同步代理 ------------------------------ */
+
+  app.post(
+    '/api/git/verify',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const response: GitVerifyResponse = await git.verify({ provider, token });
+      res.json(response);
+    })
+  );
+
+  app.post(
+    '/api/git/repo/create',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const name = requireStringField(body, 'name', '仓库名称');
+      if (body.description !== undefined && body.description !== null && typeof body.description !== 'string') {
+        throw new GitServiceError(400, 'BAD_REQUEST', '仓库描述 description 必须为字符串');
+      }
+      const response: GitCreateRepoResponse = await git.createRepo({
+        provider,
+        token,
+        name,
+        description: typeof body.description === 'string' ? body.description : undefined
+      });
+      res.json(response);
+    })
+  );
+
+  app.post(
+    '/api/git/repo/get',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const owner = requireStringField(body, 'owner', '仓库所有者');
+      const repo = requireStringField(body, 'repo', '仓库名称');
+      let repoId: string | null = null;
+      if (body.repoId !== undefined && body.repoId !== null) {
+        if (typeof body.repoId !== 'string' && typeof body.repoId !== 'number') {
+          throw new GitServiceError(400, 'BAD_REQUEST', '仓库 ID repoId 格式不正确');
+        }
+        repoId = String(body.repoId);
+      }
+      const response: GitGetRepoResponse = await git.getRepo({ provider, token, owner, repo, repoId });
+      res.json(response);
+    })
+  );
+
+  app.post(
+    '/api/git/file/get',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const repo = requireRecordField(body, 'repo', '仓库信息') as unknown as GitRepoInfo;
+      const filePath = requireStringField(body, 'path', '文件路径');
+      const response: GitGetFileResponse = await git.getFile({ provider, token, repo, path: filePath });
+      res.json(response);
+    })
+  );
+
+  app.post(
+    '/api/git/file/put',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const repo = requireRecordField(body, 'repo', '仓库信息') as unknown as GitRepoInfo;
+      const filePath = requireStringField(body, 'path', '文件路径');
+      const message = requireStringField(body, 'message', '提交说明');
+      if (typeof body.contentBase64 !== 'string') {
+        throw new GitServiceError(400, 'BAD_REQUEST', '缺少文件内容（contentBase64）');
+      }
+      const response: GitPutFileResponse = await git.putFile({
+        provider,
+        token,
+        repo,
+        path: filePath,
+        message,
+        contentBase64: body.contentBase64,
+        version: body.version as string | null | undefined,
+        revision: body.revision as string | null | undefined
+      });
+      res.json(response);
+    })
+  );
+
+  /* ------------------------------ API 404 ------------------------------ */
+
+  app.use('/api', (_req: Request, res: Response) => {
+    sendError(res, 404, 'NOT_FOUND', '请求的接口不存在');
+  });
+
+  /* ------------------------------ 生产静态托管 ------------------------------ */
+
+  if (hasIndexHtml) {
+    app.use(
+      express.static(staticDir, {
+        index: false,
+        etag: true,
+        lastModified: true,
+        fallthrough: true,
+        setHeaders(res, filePath) {
+          res.setHeader('Cache-Control', staticCacheControl(path.relative(staticDir, filePath)));
+        }
+      })
+    );
+
+    // HTML 导航回落 index.html：只接受 GET/HEAD 且 Accept 含 text/html 的请求；
+    // 带扩展名的路径视为缺失静态文件，不回落。
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      if (isApiPath(req.path)) {
+        next();
+        return;
+      }
+      const accept = req.headers.accept ?? '';
+      if (!accept.includes('text/html')) {
+        next();
+        return;
+      }
+      const lastSegment = req.path.split('/').pop() ?? '';
+      if (lastSegment.includes('.')) {
+        next();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      // cacheControl: false —— 不让 sendFile 的默认值覆盖上面设置的 no-cache。
+      res.sendFile(indexHtmlPath, { cacheControl: false }, (error) => {
+        if (error) next(error);
+      });
+    });
+  }
+
+  // 未匹配的非 API 请求（含带扩展名的缺失静态文件）：404。
+  app.use((_req: Request, res: Response) => {
+    sendError(res, 404, 'NOT_FOUND', '请求的资源不存在');
+  });
+
+  // 统一错误处理：只返回中文错误体，不泄露堆栈 / 令牌。
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err instanceof LcscError) {
+      sendError(res, err.status, err.code, err.message);
+      return;
+    }
+    if (err instanceof GitServiceError) {
+      sendError(res, err.status, err.code, err.message);
+      return;
+    }
+    if (isBodyParserError(err)) {
+      if (err.type === 'entity.too.large' || err.status === 413) {
+        sendError(res, 413, 'PAYLOAD_TOO_LARGE', '请求体过大，超过 25MB 限制');
+        return;
+      }
+      if (err.type === 'entity.parse.failed') {
+        sendError(res, 400, 'BAD_REQUEST', '请求体不是有效的 JSON');
+        return;
+      }
+      const rawStatus = typeof err.status === 'number' ? err.status : 400;
+      const status = rawStatus >= 400 && rawStatus < 500 ? rawStatus : 400;
+      sendError(res, status, 'BAD_REQUEST', '请求体无法解析，请检查请求内容');
+      return;
+    }
+    // 未知错误：日志只记录错误类型与路由路径（不含查询串），响应给通用提示。
+    const errorName = err instanceof Error ? err.name : typeof err;
+    console.error(`[lanstock] 未预期的服务端错误 (${req.method} ${req.path}): ${errorName}`);
+    sendError(res, 500, 'INTERNAL_ERROR', '服务器内部错误，请稍后重试');
+  });
+
+  return app;
+}
+
+export default createApp;
