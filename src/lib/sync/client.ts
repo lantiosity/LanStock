@@ -1,0 +1,170 @@
+import type {
+  ApiErrorBody,
+  GitAccount,
+  GitCreateRepoRequest,
+  GitCreateRepoResponse,
+  GitFileInfo,
+  GitGetFileRequest,
+  GitGetFileResponse,
+  GitGetRepoRequest,
+  GitGetRepoResponse,
+  GitProviderId,
+  GitPutFileRequest,
+  GitPutFileResponse,
+  GitRepoInfo,
+  GitVerifyRequest,
+  GitVerifyResponse
+} from '@shared/contracts';
+import type { SyncConfig } from '@/types';
+
+export class ApiClientError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 0) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export class GitProxyError extends ApiClientError {
+  constructor(code: string, message: string, status = 0) {
+    super(code, message, status);
+    this.name = 'GitProxyError';
+  }
+}
+
+async function postJson<T>(path: string, body: unknown, timeoutMs = 60_000): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (err) {
+    const aborted = err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    throw new GitProxyError(
+      aborted ? 'TIMEOUT' : 'NETWORK',
+      aborted ? '请求超时，请检查网络后重试' : '无法连接 LanStock 服务，请确认服务正在运行',
+      0
+    );
+  }
+  let payload: unknown = null;
+  try {
+    payload = await res.json();
+  } catch {
+    // 保留 null
+  }
+  if (!res.ok) {
+    const apiErr = (payload as ApiErrorBody | null)?.error;
+    throw new GitProxyError(
+      apiErr?.code || 'UPSTREAM',
+      apiErr?.message || `请求失败（HTTP ${res.status}）`,
+      res.status
+    );
+  }
+  return payload as T;
+}
+
+/** 浏览器端 Git 代理客户端：所有令牌只经本地服务转发，不写入服务端存储。 */
+export const gitClient = {
+  async verify(provider: GitProviderId, token: string): Promise<GitAccount> {
+    const body: GitVerifyRequest = { provider, token };
+    const res = await postJson<GitVerifyResponse>('/api/git/verify', body);
+    return res.account;
+  },
+  async createRepo(provider: GitProviderId, token: string, name: string, description = ''): Promise<GitRepoInfo> {
+    const body: GitCreateRepoRequest = { provider, token, name, description };
+    const res = await postJson<GitCreateRepoResponse>('/api/git/repo/create', body);
+    return res.repo;
+  },
+  async getRepo(provider: GitProviderId, token: string, owner: string, repo: string, repoId?: string | null): Promise<GitRepoInfo> {
+    const body: GitGetRepoRequest = { provider, token, owner, repo, repoId: repoId ?? null };
+    const res = await postJson<GitGetRepoResponse>('/api/git/repo/get', body);
+    return res.repo;
+  },
+  async getFile(args: { provider: GitProviderId; token: string; repo: GitRepoInfo; path: string }): Promise<GitFileInfo> {
+    const body: GitGetFileRequest = args;
+    const res = await postJson<GitGetFileResponse>('/api/git/file/get', body);
+    return res.file;
+  },
+  async putFile(args: {
+    provider: GitProviderId;
+    token: string;
+    repo: GitRepoInfo;
+    path: string;
+    message: string;
+    contentBase64: string;
+    version?: string | null;
+    revision?: string | null;
+  }): Promise<GitPutFileResponse> {
+    const body: GitPutFileRequest = args;
+    return postJson<GitPutFileResponse>('/api/git/file/put', body);
+  }
+};
+
+/** 从本地同步配置构造代理接口所需的仓库描述。 */
+export function repoInfoFromConfig(config: Pick<SyncConfig, 'provider' | 'owner' | 'repo' | 'repoId' | 'branch' | 'repoUrl'>): GitRepoInfo {
+  return {
+    provider: config.provider,
+    id: config.repoId || '',
+    owner: config.owner,
+    name: config.repo,
+    fullName: config.provider === 'gitlab' ? `${config.owner}/${config.repo}` : `${config.owner}/${config.repo}`,
+    branch: config.branch || defaultBranch(config.provider),
+    url: config.repoUrl,
+    private: true,
+    description: ''
+  };
+}
+
+export function defaultBranch(provider: GitProviderId): string {
+  if (provider === 'gitee') return 'master';
+  if (provider === 'gitlab') return 'main';
+  return 'main';
+}
+
+export const GIT_PROVIDERS: Array<{
+  id: GitProviderId;
+  name: string;
+  shortName: string;
+  host: string;
+  color: string;
+  tokenUrl: string;
+  tokenHint: string;
+  scopes: string;
+}> = [
+  {
+    id: 'github',
+    name: 'GitHub',
+    shortName: 'GH',
+    host: 'github.com',
+    color: '#1f2328',
+    tokenUrl: 'https://github.com/settings/tokens/new?scopes=repo&description=LanStock%20Sync',
+    tokenHint: '推荐创建 Classic Personal Access Token，并勾选 repo 权限（用于创建私有仓库与读写同步文件）。',
+    scopes: 'repo'
+  },
+  {
+    id: 'gitee',
+    name: 'Gitee 码云',
+    shortName: 'GE',
+    host: 'gitee.com',
+    color: '#c71d23',
+    tokenUrl: 'https://gitee.com/profile/personal_access_tokens',
+    tokenHint: '创建私人令牌，并勾选 projects 权限（用于创建私有仓库与读写同步文件）。',
+    scopes: 'projects'
+  },
+  {
+    id: 'gitlab',
+    name: 'GitLab',
+    shortName: 'GL',
+    host: 'gitlab.com',
+    color: '#e2432a',
+    tokenUrl: 'https://gitlab.com/-/user_settings/personal_access_tokens',
+    tokenHint: '创建 Personal Access Token，并勾选 api 权限（用于创建私有项目与读写同步文件）。',
+    scopes: 'api'
+  }
+];
