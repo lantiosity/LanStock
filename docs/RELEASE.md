@@ -1,14 +1,26 @@
 # LanStock 独立软件发布说明
 
-应用名：**LanStock**　版本：**0.1.0**（2026-12-28，Android `versionCode=1`）
+> 应用名：**LanStock**　发布版本：**0.1.0**（2026-12-28，Android `versionCode=1`）
 
 本说明对应 `release/<version>/` 下的可分发独立软件。它们是同一套 LanStock 源码的原生封装：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接。各端数据仍保存在本地（IndexedDB），通过同一个 Git 私有仓库中的 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密同步。
 
-> 本说明与验证记录对应 **v0.1.0 发布构建**（tag `v0.1.0` 及其 `release/0.1.0/` 产物）。主分支后续新增的功能（例如 GitHub/GitLab OAuth 直接登录授权）不包含在这些 0.1.0 二进制中；从源码运行或重新构建后可用，当前主分支测试覆盖情况见 [README](../README.md#测试与质量)。
+> **文档范围（重要）**：本说明及第 5 节验证记录对应 **v0.1.0 发布构建**（tag `v0.1.0`、`release/0.1.0/` 中的 6 个产物）。该构建**不包含**主分支后续加入的 GitHub / GitLab OAuth 直接登录授权与相关文案更新。当前 `main` 的能力与测试状态见[文档中心](README.md)与[验证证据索引](verification/README.md)；从当前 `main` 构建会得到包含 OAuth 直登的新构建，版本号仍为 `0.1.0`，但与已发布的 0.1.0 包内容不同。
+
+## 目录
+
+- [1. 交付物](#1-交付物)
+- [2. 安装与启动](#2-安装与启动)
+- [3. 多端同步互通](#3-多端同步互通)
+- [4. 从源码复现（v0.1.0）](#4-从源码复现v010)
+- [5. 验证记录（v0.1.0，2026-12-28）](#5-验证记录v0102026-12-28)
+- [6. 未覆盖项与已知边界](#6-未覆盖项与已知边界)
+- [7. 相关文档](#7-相关文档)
 
 ## 1. 交付物
 
 发布目录按版本归档：顶层 [release/README.md](../release/README.md) 是版本索引，`release/LATEST` 标记最新版本；当前 `0.1.0` 的入口是 [release/0.1.0/README.md](../release/0.1.0/README.md)，机器可读清单见 [release/0.1.0/manifest.json](../release/0.1.0/manifest.json)，校验值汇总见 [release/0.1.0/SHA256SUMS.txt](../release/0.1.0/SHA256SUMS.txt)。
+
+> `release/` 不纳入 Git，仅存在于包含发布产物的本地工作区；在仓库网页上无法访问这些文件时，请按第 4 节在本地构建。
 
 ```text
 release/
@@ -75,6 +87,8 @@ Windows、Linux、Android 与 Web/PWA 使用**同一份同步协议、同一 `la
 3. 其他桌面端或 Android 端在「多端同步」中选择“绑定已有仓库”，填入 `所有者/仓库名` 与完全相同的同步口令，首次同步会拉取已有库存。
 4. 之后各端可关闭自动同步离线使用，再点击“立即同步”做双向合并。
 
+> 0.1.0 发布包使用访问令牌登录，不含 OAuth 直登；当前 `main` 已支持 GitHub / GitLab 直接登录授权，见[用户指南 §7.2](USER_GUIDE.md#72-直接登录授权github--gitlab推荐)。
+
 **连接方式差异**：
 
 - 桌面端：内嵌 Express 服务只监听 `127.0.0.1` 随机端口；界面使用稳定来源 `lanstock://app/`，协议处理器把 `/api/*` 转发给内嵌服务并附加仅存在于主进程内存的随机访问令牌。数据来源稳定，所以 IndexedDB 跨重启持久；本机其他进程无法直接调用内嵌 API。关闭窗口即退出，不常驻后台服务。
@@ -86,7 +100,9 @@ Windows、Linux、Android 与 Web/PWA 使用**同一份同步协议、同一 `la
 - 步骤：Windows 载入演示数据 13 条 → 登录模拟 GitHub 并创建私有仓库 `lanstock-cross-sync` → 加密上传（远端 34,396 字节，含 `"encrypted":true`，不含 `STM32F103C8T6` 或口令）→ Android 全新设备绑定并拉取 13 条 → 两端关闭自动同步后分别新增 `OFFLINE-A-01`（5 件）与 `OFFLINE-B-02`（7 件）→ Android 先拉取 Windows 新增并上传自己的新增 → Windows 再拉取 Android 新增 → 两端均达到 15 条且库存/库位一致 → 远端始终为密文（最终 37,532 字节；加密每次随机盐/IV，最新一轮密文 SHA-256 为 `e80f10375719d8cc632b6f362700a4fa798194b87e4920e922aaeb43280d07ea`，每轮会变化）→ Android 强制停止并重启后仍为 15 条库存且同步配置保留。
 - 模拟 GitHub 上游只实现 `/user`、`/user/repos`、`/repos/{owner}/{repo}`、`contents/{path}` 读写接口，共处理 14 个请求。真实平台侧的请求形状/错误映射/权限边界由 `tests/server/git.test.ts`（120 个用例）覆盖；GitHub 无效令牌在 Android 原生桥接中实测返回 401 并映射为中文 `AUTH` 错误。**未使用真实 GitHub/Gitee/GitLab 令牌做在线写入实测。**
 
-## 4. 从源码复现
+## 4. 从源码复现（v0.1.0）
+
+> 本节用于复现或重建发布产物。若要与 `v0.1.0` 发布包保持同一源码基线，请先检出 tag `v0.1.0`（`git checkout v0.1.0`）。在当前 `main` 上执行会包含 OAuth 直登等后续更新，产物与已发布的 0.1.0 包不一致。
 
 ### 4.1 工具链
 
@@ -137,7 +153,9 @@ pnpm run test:cross-device
 
 `build:android:e2e` 临时改动 `capacitor.config.json`（开启 WebView 调试）、`AndroidManifest.xml`（允许明文流量以访问 `adb reverse` 的 `http://127.0.0.1:19555`）并写入 `.env.android.local`（仅把 GitHub API 基址指向本机模拟服务）；构建完成后自动恢复三处文件。该测试 APK **不得分发**，也不会写入 `release/`。演练脚本依赖 Playwright（`@playwright/test`）与本机 Chrome/Electron；本机需有可用的 `adb`（来自 `ANDROID_HOME/platform-tools` 或 PATH，可用 `ADB_PATH` 覆盖路径），并通过 `ANDROID_HOME` 或 `ADB_PATH` 指定 Android SDK 工具。
 
-## 5. 验证记录（2026-12-28）
+## 5. 验证记录（v0.1.0，2026-12-28）
+
+> 下表是 **v0.1.0 发布构建**的历史验证记录，不代表当前 `main` 的最新测试计数。`main` 当前基线（15 个文件 / 352 个用例、17 个 Web E2E 场景）见[文档中心](README.md#版本与验证口径)。
 
 | 检查 | 结果 | 说明 |
 | --- | --- | --- |
@@ -171,11 +189,13 @@ pnpm run test:cross-device
 - **未构建 macOS / iOS**：本次交付范围为 Windows、Linux、Android 与 Web/PWA。
 - **签名与商店**：桌面未做商业代码签名；Android 为本地自签名，未上架 Google Play 等商店；不包含自动更新、静默升级或崩溃上报。
 - **数据备份责任**：数据为本地存储，不提供云端备份（除用户自选的 Git 私有仓库同步外）；同步为并集合并，清空/删除不会作为删除传播；切换端或重新安装前请导出完整备份。
-- **立创数据**：来自公开商品接口与详情页，不是官方开放 API；价格/库存/字段可能变化或限流。详见 README“已知边界与注意事项”。
+- **立创数据**：来自公开商品接口与详情页，不是官方开放 API；价格 / 库存 / 字段可能变化或限流。详见 [README 已知边界与注意事项](../README.md#已知边界与注意事项)。
 - **Docker**：仓库提供的 Docker 配置未在本机执行；与本发布包无关。
 
 ## 7. 相关文档
 
-- [项目 README](../README.md)
-- [用户指南](USER_GUIDE.md)
-- [架构与同步协议](ARCHITECTURE.md)
+- [文档中心](README.md) — 阅读路径、版本与验证口径、文档维护约定
+- [项目 README](../README.md) — 项目概览、快速开始、环境变量与文档导航
+- [用户指南](USER_GUIDE.md) — 从入库到多端同步的完整操作与常见问题
+- [架构与同步协议](ARCHITECTURE.md) — 实现、协议、API 与安全模型
+- [验证证据索引](verification/README.md) — 当前 `main` 与 `v0.1.0` 发布构建的本地验证日志索引

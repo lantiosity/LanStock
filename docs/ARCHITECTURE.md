@@ -1,11 +1,23 @@
 # LanStock 架构与同步协议
 
+本文档面向开发与维护者，说明 LanStock 的总体架构、数据模型、库存规则、同步协议、服务端 API、安全模型、独立软件封装与测试分层。使用步骤见[用户指南](USER_GUIDE.md)，发布产物与从源码构建见[发布说明](RELEASE.md)，完整文档导航见[文档中心](README.md)。除特别说明外，本文描述当前 `main` 的实现；`v0.1.0` 发布二进制的范围见发布说明。
+
+## 目录
+
+- [1. 总体架构](#1-总体架构)
+- [2. 前端工程](#2-前端工程)
+- [3. 同步协议](#3-同步协议)
+- [4. 服务端 API](#4-服务端-api)
+- [5. 安全与威胁模型](#5-安全与威胁模型)
+- [6. 独立软件封装](#6-独立软件封装)
+- [7. 测试分层](#7-测试分层)
+
 ## 1. 总体架构
 
 LanStock 是**本地优先（local-first）**应用：库存数据只存在当前运行时的 IndexedDB，Node 逻辑只做静态资源托管与外部 API 代理。同一套前端与服务逻辑可运行在 Web 服务、Electron 桌面壳（Windows / Linux）与 Capacitor Android WebView 中；桌面内嵌 Node 服务，Android 通过原生 HTTP 桥接直连上游。
 
 ```text
-Browser / installed PWA
+Web / PWA / 桌面 / Android（共用 React 前端与领域层）
   React UI  ──►  Contexts (App / Sync / Toast / Confirm)
        │
        ▼
@@ -88,10 +100,10 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - 移动加权平均：`applyStockCost(stock, avg, delta, cost)`；冲减时按原成本扣减并修正剩余均价；清零后保留最后均价。实现位于 `src/lib/cost.ts`。
 - 入库元数据：只补空字段，不覆盖用户已填写的信息；只有元数据真正变化时才推进 `lww` 与 `updatedAt`。库存 / 成本变化不推进 `lww`（由流水重算）。
 - 出库规划：`planOutbound(items, requirements)`（`src/lib/inventory.ts`）
-1. 对需求行确定候选：首选手动 `preferredItemId`；否则立创编号；编号无有货条目时回退型号（需求行没有编号时直接用型号）。
-2. 候选按 `createdAt`（再按 id）FIFO 排序；同一批需求顺序占用库存，不会重复分配。
-3. 每条需求生成 `allocations[]`、`available`、`fulfilled`、`shortage`、`status`（`full` / `partial` / `shortage` / `unmatched`）。
-4. 提交时校验：全部无货 / 有缺料且未开启部分出库时抛错，不写入任何数据。
+  1. 对需求行确定候选：首选手动 `preferredItemId`；否则立创编号；编号无有货条目时回退型号（需求行没有编号时直接用型号）。
+  2. 候选按 `createdAt`（再按 id）FIFO 排序；同一批需求顺序占用库存，不会重复分配。
+  3. 每条需求生成 `allocations[]`、`available`、`fulfilled`、`shortage`、`status`（`full` / `partial` / `shortage` / `unmatched`）。
+  4. 提交时校验：全部无货 / 有缺料且未开启部分出库时抛错，不写入任何数据。
 - 撤销：`undoOperation` 校验是否已冲正、是否冲正单、逐条反向应用 `applyStockCost`；入库冲正需库存足够扣回，归档物料不可冲正；生成新冲正单与反向流水，原单和原流水不变。
 - 盘点：`adjustStock` 计算差额并写入 `adjust` 流水；盘点导入（`stocktakeRows`）对已有条目写差额、新条目按表格数量建账并写 `in` 流水，汇总为一张调整单，可整体撤销。
 
@@ -108,6 +120,24 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - 库存导入：支持 raw table（自动 / 手动列映射）与 JSON；三种模式（`merge` / `stocktake` / `metadata`）。合并模式数量 >0 走统一 `inbound`，=0 只更新物料档案；盘点模式写调整流水；元数据模式不改库存。
 - 导出：所有导出复用列定义 `ExportColumn<T>`；CSV 带 BOM；Excel 带表头样式、冻结首行、自动筛选、列宽与数字格式；JSON 为可再导入结构。
 - 完整备份：`{format:'lanstock-backup', version:1, data:{items, movements, operations}}`，不包含本地配置与凭据；恢复先校验结构，再调用合并引擎重算库存 / 成本并替换当前数据。
+
+### 2.5 仓库目录
+
+```text
+.
+├─ src/                        React 前端（pages、components、context、db、lib、styles、native）
+├─ server/                     Express 应用、立创代理、Git 平台代理、OAuth 设备授权
+├─ desktop/main.ts             Electron 主进程（自定义协议、内嵌服务、安全策略）
+├─ android/                    Capacitor Android 工程（图标、Manifest、Gradle）
+├─ shared/contracts.ts         前后端共享契约与类型
+├─ tests/                      unit / server / e2e 测试与夹具
+├─ scripts/                    构建、模拟 Git 上游、跨端演练、发布校验与 API 冒烟
+├─ docs/                       文档中心、用户指南、架构、发布说明、验证索引与截图
+├─ release/                    本地按版本归档的发布产物（Git 忽略）
+├─ public/、build-resources/   PWA 静态资源与生成的桌面图标
+├─ start-lanstock.*            一键启动脚本（Windows / PowerShell / Shell）
+└─ Dockerfile、docker-compose.yml
+```
 
 ## 3. 同步协议
 
@@ -276,9 +306,9 @@ for attempt in 1..3:
 
 | 资产 | 存储位置 | 保护 |
 | --- | --- | --- |
-| 库存、流水、单据、设置 | 浏览器 IndexedDB | 同源策略；本地设备安全 |
-| 同步口令 | 浏览器 IndexedDB `meta.syncConfig` | 不上传；仅用于本地派生密钥；遗失不可恢复 |
-| Git 访问令牌 | 浏览器 IndexedDB `meta.syncConfig` | 不上传至 LanStock 服务端存储；经本地代理转发给对应 Git 平台；错误与日志脱敏 |
+| 库存、流水、单据、设置 | 当前设备本地 IndexedDB（Web 为浏览器站点存储，桌面 / Android 为应用数据目录） | 同源策略；本地设备安全 |
+| 同步口令 | 当前设备本地 IndexedDB `meta.syncConfig` | 不上传；仅用于本地派生密钥；遗失不可恢复 |
+| Git 访问令牌 | 当前设备本地 IndexedDB `meta.syncConfig` | 不上传至 LanStock 服务端存储；经本地代理转发给对应 Git 平台；错误与日志脱敏 |
 | OAuth 授权访问令牌 / 一次性设备码 | 设备码仅在当前页面内存与本地请求中短期存在；换取后的访问令牌写入 IndexedDB `meta.syncConfig` | 设备流不发送 Client Secret；授权页仅允许对应平台 HTTPS 域名；上游错误体不回传；令牌保存方式与手动令牌相同 |
 | 远端同步快照 | Git 私有仓库 `lanstock-sync.json` | 私有仓库 + 可选（默认）AES-256-GCM 加密；密文含完整性校验 |
 | 桌面端运行时 | Electron 用户数据目录（Windows `%APPDATA%\LanStock` / Linux `~/.config/LanStock`） | 稳定 `lanstock://app` 来源的 IndexedDB；渲染进程关闭 Node 集成、开启 `contextIsolation` 与沙箱；`nodeIntegration: false`、`webSecurity: true` |
@@ -335,4 +365,16 @@ for attempt in 1..3:
 | 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化 |
 | 发布产物 | Node（yauzl / tar-stream）+ `apksigner` | `scripts/verify-release.mjs`、`scripts/build-android.mjs` | SHA-256/大小、PE/ELF 架构、Linux 权限位、APK 签名与正式配置、桥接路由完整性 |
 
-最近一次结果（2026-12-28，当前 `main`）：`pnpm test` 15 个文件、352 个用例全部通过；Web E2E 17 个场景通过。`release/0.1.0/` 发布产物及其 6 项发布校验、跨端演练 9 个步骤仍在 0.1.0 发布构建上有效；OAuth 直登为后续主分支功能，尚未重建发布二进制。测试总数与后续运行结果以实际命令输出为准；在线立创与跨端演练依赖外网/模拟器/本地工具链。
+### 7.1 验证基线
+
+截至 **2026-12-28**（当前 `main`）：
+
+- `pnpm test`：15 个文件、352 个用例通过（含 OAuth 服务、路由、Android 桥接与既有套件）；
+- 端到端：17 个 Playwright 场景通过；`pnpm run typecheck`、`pnpm run build`、`pnpm run smoke:api` 通过；
+- 发布产物：`release/0.1.0/` 对应 `v0.1.0` 发布构建，不含 OAuth 直登；其历史验证记录为 13 个文件 / 329 个单元用例、15 个 E2E 场景、9 步跨端演练与 6 个产物校验。
+
+测试计数以实际命令输出为准；在线立创与跨端演练依赖外网、模拟器或本地工具链。`main` 在加入 OAuth 直登后尚未重新打包发布二进制；两套基线的详细对照见[文档中心](README.md#版本与验证口径)与[验证证据索引](verification/README.md)。
+
+---
+
+相关文档：[项目 README](../README.md) · [用户指南](USER_GUIDE.md) · [独立软件发布说明](RELEASE.md) · [文档中心](README.md)
