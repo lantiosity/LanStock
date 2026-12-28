@@ -1,0 +1,9 @@
+{
+  "appId": "cn.lanstock.app",
+  "appName": "LanStock",
+  "webDir": "dist-android",
+  "android": {
+    "backgroundColor": "#f4f1ea",
+    "allowMixedContent": false
+  }
+}
