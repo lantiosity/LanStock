@@ -116,8 +116,10 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 
 ### 2.4 导入 / 导出
 
-- 表格读取：`papaparse` 解析 CSV / TSV（UTF-8 / UTF-16 BOM / GB18030 自动解码）；`exceljs` 动态加载读取与生成 `.xlsx`。
-- 库存导入：支持 raw table（自动 / 手动列映射）与 JSON；三种模式（`merge` / `stocktake` / `metadata`）。合并模式数量 >0 走统一 `inbound`，=0 只更新物料档案；盘点模式写调整流水；元数据模式不改库存。
+- 表格读取：`papaparse` 解析 CSV / TSV（UTF-8 / UTF-16 BOM / GB18030 自动解码）；`exceljs` 动态加载读取与生成 `.xlsx`。`readXlsxSheets` 保留每个非空工作表名与清洗后的矩阵，供多表格式识别；通用导入仍使用首个非空工作表。
+- 多表库存备份：`inventory-backup.ts` 在 `components`（物料）、`inventory_items`（库存明细）与 `storage_locations`（库位）等关联工作表之间按物料 ID、库位 ID 建立映射并展平为标准 16 列库存导入表；`meta` 等工作表忽略。支持工作表/列名中英文变体、表头前标题行、一个物料对应多条库存记录、缺少库存明细（数量按 0）或库位表（使用导入默认库位）、可选单价/安全库存/MOQ/供应商/批次/数据手册/备注字段。`specJson` 转为“规格参数：键: 值；…”写入备注，`sourceUrl` 写入商品链接。缺少单价的来源会提示按 0 成本处理及对合并加权均价的影响；不存在的物料引用跳过并提示，重复物料 ID 保留首条，缺失库位 ID 落到默认库位。
+- 已展平衍生格式：CSV / TSV 与单工作表 Excel 若含 `partNumber`、`packageName`、`specJson`、`sourceUrl`、`componentId`、`locationId`、`displayName` 等备份特征列，同样走备份解析并自动映射 16 列；普通中文库存表仍走通用解析。
+- 库存导入：支持 raw table（自动 / 手动列映射）、JSON 与库存备份格式（`sourceKind` 为 `table` / `json` / `backup`）；三种模式（`merge` / `stocktake` / `metadata`）。合并模式数量 >0 走统一 `inbound`，=0 只更新物料档案；盘点模式写调整流水；元数据模式不改库存。
 - 导出：所有导出复用列定义 `ExportColumn<T>`；CSV 带 BOM；Excel 带表头样式、冻结首行、自动筛选、列宽与数字格式；JSON 为可再导入结构。
 - 完整备份：`{format:'lanstock-backup', version:1, data:{items, movements, operations}}`，不包含本地配置与凭据；恢复先校验结构，再调用合并引擎重算库存 / 成本并替换当前数据。
 

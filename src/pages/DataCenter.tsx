@@ -161,7 +161,14 @@ export default function DataCenter() {
       const buffer = await file.arrayBuffer();
       const table = await readInventoryFile(buffer, file.name);
       openRaw(table, file.name);
-      toast.success('文件解析完成', `识别到 ${table.rows.length} 行数据、${table.headers.length} 列，请确认列映射与导入方式。`);
+      if (table.sourceKind === 'backup') {
+        toast.success(
+          '库存备份解析完成',
+          `已自动关联物料与库位，识别到 ${table.rows.length} 条库存记录，请确认列映射与导入方式。`
+        );
+      } else {
+        toast.success('文件解析完成', `识别到 ${table.rows.length} 行数据、${table.headers.length} 列，请确认列映射与导入方式。`);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : '无法解析库存文件';
       setImportError(message);
@@ -354,7 +361,7 @@ export default function DataCenter() {
                   <div>
                     <span className="eyebrow">IMPORT INVENTORY</span>
                     <h2>导入库存数据</h2>
-                    <p>上传或粘贴库存清单，确认列映射后选择导入方式。支持 CSV、Excel 与 LanStock 导出的 JSON。</p>
+                    <p>上传或粘贴库存清单，确认列映射后选择导入方式。支持 CSV、Excel、LanStock JSON 与多表库存备份；兼容了更多格式的库存记录导入。</p>
                   </div>
                   <Badge tone="green"><ShieldCheck size={13} /> 导入前预览</Badge>
                 </div>
@@ -372,7 +379,7 @@ export default function DataCenter() {
                       accept=".csv,.xlsx,.xlsm,.json,.tsv,.txt"
                       onFile={(file) => void handleInventoryFile(file)}
                       title={parsing ? '正在解析文件…' : '点击选择库存文件，或将文件拖到这里'}
-                      hint="支持 .xlsx / .xlsm / .csv / .tsv / .txt / .json · 单次最多 10,000 行 · 自动识别中英文列名"
+                      hint="支持 .xlsx / .xlsm / .csv / .tsv / .txt / .json · 兼容多表库存备份与衍生格式 · 单次最多 10,000 行"
                       icon={parsing ? <Loader2 size={24} className="spin" /> : <FileSpreadsheet size={24} />}
                     />
                   </div>
@@ -411,6 +418,7 @@ export default function DataCenter() {
                 <div className="data-import-tips">
                   <div><strong>推荐表头：</strong>立创编号、型号、品牌、封装、分类、描述、库存数量、库存单价(¥)、库位、批次、安全库存、供应商、最小起订量、数据手册、商品链接、备注</div>
                   <div><strong>最小要求：</strong>至少要包含“立创编号”或“型号”之一，以及“库存数量”列（仅更新信息模式可无数量列）。</div>
+                  <div><strong>多表库存备份：</strong>包含 components / inventory_items / storage_locations 等关联工作表的 Excel，会自动按物料 ID 与库位 ID 关联并展开为库存清单；已展平的衍生格式同样支持。</div>
                 </div>
               </>
             ) : (
@@ -421,7 +429,11 @@ export default function DataCenter() {
                     <h2>确认列映射与导入方式</h2>
                     <p>
                       来源：<strong>{sourceLabel}</strong> · {raw.rows.length} 行数据 · {raw.headers.length} 列
-                      {raw.sourceKind === 'json' ? ' · JSON 已自动识别字段' : ''}
+                      {raw.sourceKind === 'json'
+                        ? ' · JSON 已自动识别字段'
+                        : raw.sourceKind === 'backup'
+                          ? ' · 库存备份格式已自动关联工作表'
+                          : ''}
                     </p>
                   </div>
                   <Button variant="secondary" size="sm" icon={<RotateCcw size={14} />} onClick={resetImport} disabled={importing}>

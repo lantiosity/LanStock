@@ -273,6 +273,15 @@
 
 **JSON 格式**：支持 `lanstock-inventory` 导出文件、纯数组、`{ items: [...] }` 或完整同步快照对象。
 
+**多表库存备份与衍生格式**（更新说明：兼容了更多格式的库存记录导入）：
+
+- 可直接导入包含 `components`（物料）、`inventory_items`（库存明细）与 `storage_locations`（库位）的库存备份工作簿，`meta` 工作表会被忽略。应用会按 `componentId` 关联物料、按 `locationId` 关联库位，把一个物料的多库位 / 多批次库存展开为多行，并自动映射到标准 16 列库存字段。
+- 字段对应：`partNumber` → 立创编号，`name` → 型号，`brand` → 品牌，`packageName` → 封装，`category` → 分类，`description` → 描述，`sourceUrl` → 商品链接，`quantity` → 库存数量，库位显示名 → 库位；`specJson` 会转为“规格参数：键: 值；…”写入备注。衍生文件中如有 `unitCost / safetyStock / moq / supplier / batch / datasheetUrl / notes` 等列，也会自动识别。
+- 兼容中文或英文工作表名 / 列名变体、表头前的标题行，以及无库存明细表（物料按 0 数量建档）或无库位表（使用导入默认库位）的情况；重复物料 ID 保留首条，引用不存在物料的库存记录会跳过，并在预览中提示。
+- 已展平的衍生格式同样支持：CSV / TSV 或单工作表 Excel 只要保留 `partNumber / name / packageName / specJson / sourceUrl / componentId / locationId / displayName` 等特征列，就会按库存备份解析；普通中文库存清单仍按常规表格导入。
+- 来源未包含库存单价时，单价按 0 处理并在预览中提示；如已有库存并选择“合并累加库存”，0 成本会参与移动加权均价计算，请按需改用“仅更新物料信息”或先补充单价。缺少单价不影响规格参数、商品链接与数量导入。
+- 单次最多 10,000 条展开后的库存记录；如果物料表本身缺少可识别的 ID / 编号 / 型号，或 `inventory_items` 缺少可识别的物料关联列，会在上传后直接给出中文错误提示。
+
 ### 6.2 导出库存
 
 - 数据中心导出全部在库条目（不含已归档）：

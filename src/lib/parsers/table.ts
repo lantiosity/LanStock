@@ -2,6 +2,7 @@ import Papa from 'papaparse';
 import { cleanLine, normHeader } from '../normalize';
 
 export type Matrix = string[][];
+export type WorkbookSheet = { name: string; matrix: Matrix };
 
 export const MAX_TABLE_ROWS = 10000;
 
@@ -114,7 +115,8 @@ export async function readTableFromBuffer(buffer: ArrayBuffer, fileName: string)
   return parseDelimitedText(text);
 }
 
-async function readXlsx(buffer: ArrayBuffer): Promise<Matrix> {
+/** 读取 Excel 工作簿中的所有非空工作表（保留工作表名及清洗后的二维文本矩阵）。 */
+export async function readXlsxSheets(buffer: ArrayBuffer): Promise<WorkbookSheet[]> {
   const mod = await import('exceljs');
   const ExcelJS = ((mod as unknown as { default?: typeof import('exceljs') }).default ?? mod) as typeof import('exceljs');
   const workbook = new ExcelJS.Workbook();
@@ -123,28 +125,26 @@ async function readXlsx(buffer: ArrayBuffer): Promise<Matrix> {
   } catch {
     throw new Error('无法读取该 Excel 文件，请确认文件未损坏且为 .xlsx 格式');
   }
-  let chosen: import('exceljs').Worksheet | null = null;
+  const sheets: WorkbookSheet[] = [];
   for (const sheet of workbook.worksheets) {
-    let nonEmpty = 0;
-    sheet.eachRow((row) => {
+    const rows: unknown[][] = [];
+    sheet.eachRow({ includeEmpty: false }, (row) => {
       const values = Array.isArray(row.values) ? row.values : [];
-      if (values.some((v) => cleanLine(excelValueToText(v)) !== '')) nonEmpty++;
+      // ExcelJS row.values 是 1 起始的稀疏数组
+      const arr: unknown[] = [];
+      for (let i = 1; i < values.length; i++) arr.push(values[i]);
+      rows.push(arr);
     });
-    if (nonEmpty > 0) {
-      chosen = sheet;
-      break;
-    }
+    const matrix = normalizeMatrix(rows);
+    if (matrix.length > 0) sheets.push({ name: sheet.name, matrix });
   }
-  if (!chosen) throw new Error('Excel 文件中没有可读取的数据');
-  const rows: unknown[][] = [];
-  chosen.eachRow({ includeEmpty: false }, (row) => {
-    const values = Array.isArray(row.values) ? row.values : [];
-    // ExcelJS row.values 是 1 起始的稀疏数组
-    const arr: unknown[] = [];
-    for (let i = 1; i < values.length; i++) arr.push(values[i]);
-    rows.push(arr);
-  });
-  return normalizeMatrix(rows);
+  if (sheets.length === 0) throw new Error('Excel 文件中没有可读取的数据');
+  return sheets;
+}
+
+async function readXlsx(buffer: ArrayBuffer): Promise<Matrix> {
+  const sheets = await readXlsxSheets(buffer);
+  return sheets[0].matrix;
 }
 
 export type AliasMap = Record<string, string[]>;

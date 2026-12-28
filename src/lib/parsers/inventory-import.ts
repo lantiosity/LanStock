@@ -1,5 +1,6 @@
 import type { Matrix } from './table';
-import { detectHeaderRow, normalizeAliasMap, parseDelimitedText, readTableFromBuffer } from './table';
+import { detectHeaderRow, normalizeAliasMap, parseDelimitedText, readTableFromBuffer, readXlsxSheets } from './table';
+import { parseInventoryBackupMatrix, parseInventoryBackupWorkbook } from './inventory-backup';
 import {
   cleanLine,
   cleanText,
@@ -82,7 +83,7 @@ export type RawInventoryTable = {
   rows: string[][];
   mapping: Array<InventoryField | null>;
   dataStartRow: number;
-  sourceKind: 'table' | 'json';
+  sourceKind: 'table' | 'json' | 'backup';
   warnings: string[];
 };
 
@@ -167,13 +168,21 @@ function uniqueHeaders(raw: string[]): string[] {
   });
 }
 
-/** 从上传文件（CSV/XLSX/JSON）读取原始库存表。 */
+/** 从上传文件（CSV/XLSX/JSON 及多表库存备份及其衍生格式）读取原始库存表。 */
 export async function readInventoryFile(buffer: ArrayBuffer, fileName: string): Promise<RawInventoryTable> {
   const lower = fileName.toLowerCase();
   if (lower.endsWith('.json')) {
     return readInventoryJson(buffer);
   }
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm')) {
+    const sheets = await readXlsxSheets(buffer);
+    const backup = parseInventoryBackupWorkbook(sheets);
+    if (backup) return backup;
+    return rawTableFromMatrix(sheets[0].matrix);
+  }
   const matrix = await readTableFromBuffer(buffer, fileName);
+  const backup = parseInventoryBackupMatrix(matrix);
+  if (backup) return backup;
   return rawTableFromMatrix(matrix);
 }
 
@@ -275,7 +284,7 @@ export function applyInventoryMapping(
 ): InventoryParseResult {
   const rows: ParsedInventoryRow[] = [];
   const errors: Array<{ rowNo: number; message: string }> = [];
-  const warnings: string[] = [];
+  const warnings: string[] = [...table.warnings];
   const mappedFields = new Set(mapping.filter(Boolean) as InventoryField[]);
   if (!mappedFields.has('lcscCode') && !mappedFields.has('mpn')) {
     return { rows, errors: [{ rowNo: 0, message: '至少需要将一列映射为“立创编号”或“型号”' }], warnings };
@@ -356,5 +365,7 @@ export function applyInventoryMapping(
 export function parseInventoryText(text: string): RawInventoryTable {
   const cleaned = cleanText(text);
   if (!cleaned) throw new Error('粘贴内容为空');
-  return rawTableFromMatrix(parseDelimitedText(cleaned));
+  const matrix = parseDelimitedText(cleaned);
+  const backup = parseInventoryBackupMatrix(matrix);
+  return backup ?? rawTableFromMatrix(matrix);
 }
