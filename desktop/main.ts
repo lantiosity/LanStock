@@ -110,6 +110,8 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     staticDir,
     apiToken: token,
     oauthClientIds: oauthClientIdsFromEnv(process.env),
+    // 桌面壳可通过团队服务器模式连接用户指定的远程 LanStock 服务器；仍只允许 HTTP(S) 网络请求。
+    cspConnectSrc: "'self' https: http:",
     ...(git ? { git } : {})
   });
   const server = http.createServer(expressApp);

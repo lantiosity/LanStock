@@ -10,6 +10,7 @@ import App from './App';
 import { ToastProvider } from '@/context/ToastContext';
 import { ConfirmProvider } from '@/context/ConfirmContext';
 import { AppProvider } from '@/context/AppContext';
+import { ServerStorageProvider } from '@/context/ServerStorageContext';
 import { SyncProvider } from '@/context/SyncContext';
 
 const target = import.meta.env.VITE_TARGET ?? 'web';
@@ -38,9 +39,11 @@ async function bootstrap(): Promise<void> {
         <ToastProvider>
           <ConfirmProvider>
             <AppProvider>
-              <SyncProvider>
-                <App />
-              </SyncProvider>
+              <ServerStorageProvider>
+                <SyncProvider>
+                  <App />
+                </SyncProvider>
+              </ServerStorageProvider>
             </AppProvider>
           </ConfirmProvider>
         </ToastProvider>

@@ -7,8 +7,18 @@ import {
   useState,
   type ReactNode
 } from 'react';
-import type { AppSettings, DeviceInfo, Item, Movement, Operation, SyncConfig, SyncLogEntry } from '@/types';
+import type {
+  AppSettings,
+  DeviceInfo,
+  Item,
+  Movement,
+  Operation,
+  ServerStorageConfig,
+  SyncConfig,
+  SyncLogEntry
+} from '@/types';
 import { repo } from '@/db/repository';
+import { syncServerStorageOnBoot } from '@/lib/storage/service';
 import { BrandMark } from '@/components/layout/Logo';
 
 export type AppData = {
@@ -19,6 +29,7 @@ export type AppData = {
   devices: DeviceInfo[];
   syncConfig: SyncConfig | null;
   syncLogs: SyncLogEntry[];
+  serverStorage: ServerStorageConfig | null;
 };
 
 type AppContextValue = AppData & {
@@ -33,7 +44,12 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 async function loadEverything(): Promise<AppData> {
   const settings = await repo.init();
-  const [all, syncConfig, syncLogs] = await Promise.all([repo.loadAll(), repo.getSyncConfig(), repo.getSyncLogs()]);
+  const [all, syncConfig, syncLogs, serverStorage] = await Promise.all([
+    repo.loadAll(),
+    repo.getSyncConfig(),
+    repo.getSyncLogs(),
+    repo.getServerStorageConfig()
+  ]);
   return {
     settings,
     items: all.items,
@@ -41,7 +57,8 @@ async function loadEverything(): Promise<AppData> {
     operations: all.operations,
     devices: all.devices,
     syncConfig,
-    syncLogs
+    syncLogs,
+    serverStorage
   };
 }
 
@@ -71,6 +88,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setBootError(null);
     (async () => {
       try {
+        await repo.init();
+        // 仅在应用启动时执行一次团队服务器同步；后续刷新直接读取本地缓存，避免递归触发同步。
+        await syncServerStorageOnBoot().catch(() => undefined);
         const next = await loadEverything();
         if (cancelled) return;
         appliedSeq.current = ++seq.current;

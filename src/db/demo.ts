@@ -9,6 +9,10 @@ import { getReversedOperationIds } from '@/lib/inventory';
 export async function seedDemoData(
   repo: InventoryRepository
 ): Promise<{ seeded: boolean; items: number; movements: number; operations: number }> {
+  const storageConfig = await repo.getServerStorageConfig();
+  if (storageConfig?.enabled) {
+    throw new Error('团队服务器模式下不能载入演示数据，请先退出团队服务器模式');
+  }
   const existing = await repo.db.items.toArray();
   if (existing.some((i) => i.isDemo)) {
     return { seeded: false, items: existing.filter((i) => i.isDemo).length, movements: 0, operations: 0 };

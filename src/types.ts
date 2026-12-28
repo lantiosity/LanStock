@@ -203,6 +203,21 @@ export type SyncLogEntry = {
   };
 };
 
+/** 团队服务器存储配置（仅保存在当前设备）。 */
+export type ServerStorageConfig = {
+  enabled: boolean;
+  /** 团队服务器根地址，例如 https://inventory.example.com（无尾随斜杠） */
+  serverUrl: string;
+  /** 团队共享访问令牌 */
+  token: string;
+  /** 服务器状态接口返回的显示名称 */
+  serverName: string;
+  lastSyncAt: string | null;
+  lastStatus: 'idle' | 'success' | 'error';
+  lastError: string;
+  lastRevision: string | null;
+};
+
 /* ------------------------------ 业务输入输出 ------------------------------ */
 
 export type InboundInput = {

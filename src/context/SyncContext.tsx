@@ -8,12 +8,13 @@ import {
   useState,
   type ReactNode
 } from 'react';
-import type { Item, Movement, Operation, SyncConfig } from '@/types';
+import type { SyncConfig } from '@/types';
 import { repo } from '@/db/repository';
 import { runSync } from '@/lib/sync/engine';
 import { gitClient, repoInfoFromConfig } from '@/lib/sync/client';
 import { SyncCryptoError } from '@/lib/sync/crypto';
-import { shortHash, uid } from '@/lib/utils';
+import { computeDataSignature } from '@/lib/sync/signature';
+import { uid } from '@/lib/utils';
 import { useApp } from './AppContext';
 import { useToast } from './ToastContext';
 
@@ -32,17 +33,7 @@ type SyncContextValue = {
 
 const SyncContext = createContext<SyncContextValue | null>(null);
 
-export function computeDataSignature(items: Item[], movements: Movement[], operations: Operation[]): string {
-  const itemSig = items
-    .map((i) => `${i.id}:${i.stock}:${i.lww}:${i.deletedAt ?? ''}:${i.updatedAt}:${i.location}:${i.batch}:${i.minStock}`)
-    .sort()
-    .join('|');
-  const opSig = operations
-    .map((o) => o.id)
-    .sort()
-    .join(',');
-  return `${items.length}:${movements.length}:${operations.length}:${shortHash(itemSig)}:${shortHash(opSig)}`;
-}
+export { computeDataSignature };
 
 function describeError(err: unknown): string {
   if (err instanceof SyncCryptoError) return err.message;
@@ -71,7 +62,7 @@ function summarize(stats: {
 }
 
 export function SyncProvider({ children }: { children: ReactNode }) {
-  const { items, movements, operations, syncConfig, refresh, ready } = useApp();
+  const { items, movements, operations, syncConfig, serverStorage, refresh, ready } = useApp();
   const toast = useToast();
   const [syncing, setSyncing] = useState(false);
   const runningRef = useRef<Promise<SyncOutcome> | null>(null);
@@ -88,6 +79,12 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       const task = (async (): Promise<SyncOutcome> => {
         let base: SyncConfig | null = null;
         try {
+          if (serverStorage?.enabled) {
+            return {
+              ok: false,
+              error: '已启用团队服务器存储，Git 多端同步已停用；请先在「团队服务器」页退出服务器模式'
+            };
+          }
           base = await repo.getSyncConfig();
           if (!base || !base.token || !base.repo) {
             return { ok: false, error: '尚未连接同步仓库，请先完成授权与仓库绑定' };
@@ -205,6 +202,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   // 启动时自动拉取一次（若已开启自动同步）
   useEffect(() => {
     if (!ready || initialAutoStartedRef.current) return;
+    if (serverStorage?.enabled) return;
     if (initialSigRef.current === null) initialSigRef.current = signature;
     if (!syncConfig?.token || !syncConfig.autoSync) return;
     initialAutoStartedRef.current = true;
@@ -212,11 +210,12 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       void syncNow(undefined, { auto: true });
     }, 1500);
     return () => clearTimeout(timer);
-  }, [ready, signature, syncConfig?.token, syncConfig?.autoSync, syncNow]);
+  }, [ready, signature, syncConfig?.token, syncConfig?.autoSync, serverStorage?.enabled, syncNow]);
 
   // 数据变化后延迟自动同步：只有签名与本机上次同步完成时不同才触发
   useEffect(() => {
     if (!ready) return;
+    if (serverStorage?.enabled) return;
     if (initialSigRef.current === null) initialSigRef.current = signature;
     if (lastSyncedSigRef.current === null) lastSyncedSigRef.current = initialSigRef.current;
     if (signature === lastSyncedSigRef.current) return;
@@ -226,7 +225,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       void syncNow(undefined, { auto: true });
     }, 8000);
     return () => clearTimeout(timer);
-  }, [signature, ready, syncConfig?.token, syncConfig?.autoSync, syncConfig?.repo, syncConfig?.provider, syncNow]);
+  }, [signature, ready, syncConfig?.token, syncConfig?.autoSync, syncConfig?.repo, syncConfig?.provider, serverStorage?.enabled, syncNow]);
 
   return <SyncContext.Provider value={{ syncing, syncNow }}>{children}</SyncContext.Provider>;
 }

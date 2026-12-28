@@ -9,6 +9,7 @@ import type {
   OutboundMethod,
   OutboundRequirement,
   OutboundResult,
+  ServerStorageConfig,
   SyncConfig,
   SyncData,
   SyncLogEntry
@@ -411,6 +412,36 @@ export class InventoryRepository {
     this.emitChange();
   }
 
+  /* ------------------------------ 团队服务器存储配置（仅本地） ------------------------------ */
+
+  async getServerStorageConfig(): Promise<ServerStorageConfig | null> {
+    const row = await this.db.meta.get(STORAGE_KEYS.serverStorage);
+    const value = row?.value;
+    if (!value || typeof value !== 'object') return null;
+    const config = value as Partial<ServerStorageConfig>;
+    if (typeof config.enabled !== 'boolean' || typeof config.serverUrl !== 'string' || typeof config.token !== 'string') {
+      return null;
+    }
+    return {
+      enabled: config.enabled,
+      serverUrl: config.serverUrl,
+      token: config.token,
+      serverName: typeof config.serverName === 'string' ? config.serverName : '团队库存服务器',
+      lastSyncAt: typeof config.lastSyncAt === 'string' ? config.lastSyncAt : null,
+      lastStatus: config.lastStatus === 'success' || config.lastStatus === 'error' ? config.lastStatus : 'idle',
+      lastError: typeof config.lastError === 'string' ? config.lastError : '',
+      lastRevision: typeof config.lastRevision === 'string' ? config.lastRevision : null
+    };
+  }
+
+  async saveServerStorageConfig(config: ServerStorageConfig | null): Promise<void> {
+    await this.runExclusive(async () => {
+      if (config === null) await this.db.meta.delete(STORAGE_KEYS.serverStorage);
+      else await this.db.meta.put({ key: STORAGE_KEYS.serverStorage, value: config });
+    });
+    this.emitChange();
+  }
+
   /* ------------------------------ 读取与同步落库 ------------------------------ */
 
   async loadAll(): Promise<{ items: Item[]; movements: Movement[]; operations: Operation[]; devices: DeviceInfo[] }> {
@@ -455,6 +486,38 @@ export class InventoryRepository {
       for (const item of data.items) clock.observe(item.lww);
       await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
     });
+  }
+
+  /**
+   * 团队服务器模式专用：用服务器快照替换当前设备的本地缓存。
+   * 保留本机设置、同步配置与团队服务器配置，并把当前设备登记到设备列表。
+   */
+  async replaceLocalWithServerData(data: SyncData): Promise<void> {
+    await this.runExclusive(async () => {
+      const clock = await this.loadClock();
+      await this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, this.db.meta, async () => {
+        await this.db.items.clear();
+        await this.db.movements.clear();
+        await this.db.operations.clear();
+        await this.db.devices.clear();
+        if (data.items.length) await this.db.items.bulkPut(data.items);
+        if (data.movements.length) await this.db.movements.bulkPut(data.movements);
+        if (data.operations.length) await this.db.operations.bulkPut(data.operations);
+        if (data.devices.length) await this.db.devices.bulkPut(data.devices);
+        for (const item of data.items) clock.observe(item.lww);
+        const settings = await this.ensureSettingsRecord();
+        const now = new Date().toISOString();
+        const localDevice = data.devices.find((device) => device.id === settings.deviceId);
+        await this.db.devices.put({
+          id: settings.deviceId,
+          name: settings.deviceName,
+          createdAt: localDevice?.createdAt ?? now,
+          lastSeenAt: now
+        });
+        await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
+      });
+    });
+    this.emitChange();
   }
 
   /* ------------------------------ 入库 ------------------------------ */
@@ -1406,7 +1469,17 @@ export class InventoryRepository {
 
   /* ------------------------------ 清理与备份恢复 ------------------------------ */
 
+  private async assertLocalDataMutationAllowed(action: string): Promise<void> {
+    const config = await this.getServerStorageConfig();
+    if (config?.enabled) {
+      throw new Error(
+        `已启用团队服务器存储，不能在本机${action}。请先在「团队服务器」页退出服务器模式，或使用「从服务器重新载入本机缓存」。`
+      );
+    }
+  }
+
   async clearDemoData(): Promise<{ items: number; movements: number; operations: number }> {
+    await this.assertLocalDataMutationAllowed('清除演示数据');
     const result = await this.runExclusive(async () => {
       return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, async () => {
         const demoItems = (await this.db.items.toArray()).filter((i) => i.isDemo).map((i) => i.id);
@@ -1424,6 +1497,7 @@ export class InventoryRepository {
 
   /** 清空本机的库存、流水、单据与设备记录；保留设置与同步绑定。注意：已同步到云端的记录会在下次同步时被拉回。 */
   async clearAllInventory(): Promise<void> {
+    await this.assertLocalDataMutationAllowed('清空库存数据');
     await this.runExclusive(async () => {
       await this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, async () => {
         await this.db.items.clear();
@@ -1444,6 +1518,7 @@ export class InventoryRepository {
     movements: number;
     operations: number;
   }> {
+    await this.assertLocalDataMutationAllowed('恢复备份');
     if (!Array.isArray(backup.items) || !Array.isArray(backup.movements) || !Array.isArray(backup.operations)) {
       throw new Error('备份文件缺少 items / movements / operations 数据');
     }

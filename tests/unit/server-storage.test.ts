@@ -1,0 +1,430 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ServerStorageConfig, SyncData } from '@/types';
+import { createDb, type LanStockDB } from '@/db/db';
+import { createRepository, type InventoryRepository } from '@/db/repository';
+import { seedDemoData } from '@/db/demo';
+import { AsyncMutex } from '@/lib/lock';
+import { normalizeServerBaseUrl, ServerStorageClientError } from '@/lib/storage/client';
+import {
+  isServerSyncConflict,
+  runServerPull,
+  runServerSync,
+  SERVER_SYNC_RETRY_LIMIT,
+  type ServerStorageTransport
+} from '@/lib/storage/engine';
+
+const openDbs: LanStockDB[] = [];
+let seq = 0;
+
+async function makeRepo(): Promise<InventoryRepository> {
+  const db = createDb(`lanstock-server-storage-test-${Date.now()}-${++seq}`);
+  openDbs.push(db);
+  const repo = createRepository(db, new AsyncMutex());
+  await repo.init();
+  return repo;
+}
+
+afterEach(async () => {
+  while (openDbs.length) {
+    const db = openDbs.pop()!;
+    db.close();
+    await db.delete();
+  }
+});
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** 内存中的团队服务器：带修订号的整快照存储。 */
+class FakeStorageServer {
+  current: { revision: string; updatedAt: string; data: SyncData } | null = null;
+  version = 0;
+  getCalls = 0;
+  putCalls = 0;
+  conflictError = () => Object.assign(new Error('团队库存已被其他设备更新'), { code: 'CONFLICT', status: 409 });
+
+  transport(): ServerStorageTransport {
+    return {
+      getSnapshot: async () => {
+        this.getCalls += 1;
+        return this.current
+          ? { exists: true, revision: this.current.revision, updatedAt: this.current.updatedAt, data: clone(this.current.data) }
+          : { exists: false, revision: null, updatedAt: null, data: null };
+      },
+      putSnapshot: async (baseRevision, data) => {
+        this.putCalls += 1;
+        if ((this.current?.revision ?? null) !== baseRevision) throw this.conflictError();
+        const revision = `rev-${++this.version}`;
+        const updatedAt = new Date(2026, 0, 2, 3, 4, this.version).toISOString();
+        this.current = { revision, updatedAt, data: clone(data) };
+        return { revision, updatedAt };
+      }
+    };
+  }
+
+  async injectUpdate(data: SyncData): Promise<string> {
+    const revision = `rev-${++this.version}`;
+    const updatedAt = new Date(2026, 0, 2, 4, 0, this.version).toISOString();
+    this.current = { revision, updatedAt, data: clone(data) };
+    return revision;
+  }
+}
+
+function addItem(repo: InventoryRepository, model: string, qty = 5) {
+  return repo.inbound(
+    [{ mpn: model, lcscCode: `C-${model}`, location: 'A-01', batch: 'B1', qty, unitCost: 5, minStock: 2 }],
+    { method: 'manual', actor: '测试员', title: `入库 ${model}` }
+  );
+}
+
+async function syncRepo(repo: InventoryRepository, server: FakeStorageServer, transport = server.transport()) {
+  const device = await repo.getDeviceInfo();
+  return runServerSync({
+    transport,
+    withLock: (fn) => repo.runExclusive(fn),
+    loadLocal: () => repo.loadSyncData(),
+    applyMerged: (data) => repo.applyMergedUnlocked(data),
+    device
+  });
+}
+
+async function pullRepo(repo: InventoryRepository, server: FakeStorageServer, transport = server.transport()) {
+  const device = await repo.getDeviceInfo();
+  return runServerPull({
+    transport,
+    withLock: (fn) => repo.runExclusive(fn),
+    loadLocal: () => repo.loadSyncData(),
+    applyMerged: (data) => repo.applyMergedUnlocked(data),
+    device
+  });
+}
+
+function modelsOf(data: SyncData): string[] {
+  return data.items.map((item) => item.mpn).sort();
+}
+
+describe('团队服务器存储：客户端引擎', () => {
+  it('首次同步创建服务器快照；本地缓存被清空后可从服务器完整恢复', async () => {
+    const server = new FakeStorageServer();
+    const repoA = await makeRepo();
+    await addItem(repoA, 'STM32F103C8T6', 15);
+    const first = await syncRepo(repoA, server);
+    expect(first.pushed).toBe(true);
+    expect(first.remoteExisted).toBe(false);
+    expect(server.current).not.toBeNull();
+    expect(server.current!.revision).toBe(first.revision);
+    expect(modelsOf(server.current!.data)).toEqual(['STM32F103C8T6']);
+    expect(server.current!.data.items[0].stock).toBe(15);
+    expect(server.current!.data.movements).toHaveLength(1);
+    expect(server.current!.data.operations).toHaveLength(1);
+    expect(server.current!.data.devices[0].name).toBeTruthy();
+
+    // 另一台空设备（等价于本地数据被清除后重新载入）从服务器拉取并合并
+    const repoB = await makeRepo();
+    const joined = await syncRepo(repoB, server);
+    expect(joined.remoteExisted).toBe(true);
+    const restored = await repoB.loadAll();
+    expect(restored.items.map((item) => item.mpn)).toEqual(['STM32F103C8T6']);
+    expect(restored.items[0].stock).toBe(15);
+    expect(restored.movements).toHaveLength(1);
+    expect(restored.devices).toHaveLength(2);
+
+    // 清空本机数据后再次同步，仍能从服务器恢复全部库存
+    await repoB.clearAllInventory();
+    expect((await repoB.loadAll()).items).toHaveLength(0);
+    const recovered = await syncRepo(repoB, server);
+    expect(recovered.remoteExisted).toBe(true);
+    const afterClear = await repoB.loadAll();
+    expect(afterClear.items.map((item) => item.mpn)).toEqual(['STM32F103C8T6']);
+    expect(afterClear.items[0].stock).toBe(15);
+    expect(afterClear.movements).toHaveLength(1);
+    expect(afterClear.operations).toHaveLength(1);
+  });
+
+  it('并发写入产生修订号冲突时自动重读、合并并重试', async () => {
+    const server = new FakeStorageServer();
+    const repoA = await makeRepo();
+    await addItem(repoA, 'BASE-A');
+    await syncRepo(repoA, server);
+
+    const repoB = await makeRepo();
+    const repoC = await makeRepo();
+    await syncRepo(repoB, server); // B pulls BASE-A
+    await syncRepo(repoC, server); // C pulls BASE-A
+    await addItem(repoB, 'LOCAL-B', 7);
+    await addItem(repoC, 'REMOTE-C', 9);
+
+    // B 第一次 GET 之后、PUT 之前，C 先完成一次同步写入，使 B 的修订号过期
+    let raceInjected = false;
+    const base = server.transport();
+    const racing: ServerStorageTransport = {
+      getSnapshot: async () => {
+        const snapshot = await base.getSnapshot();
+        if (!raceInjected) {
+          raceInjected = true;
+          const cResult = await syncRepo(repoC, server);
+          expect(cResult.pushed).toBe(true);
+        }
+        return snapshot;
+      },
+      putSnapshot: (baseRevision, data) => base.putSnapshot(baseRevision, data)
+    };
+    const result = await syncRepo(repoB, server, racing);
+    expect(raceInjected).toBe(true);
+    expect(result.pushed).toBe(true);
+    expect(server.current).not.toBeNull();
+    expect(modelsOf(server.current!.data)).toEqual(['BASE-A', 'LOCAL-B', 'REMOTE-C']);
+    expect(server.current!.data.items.find((item) => item.mpn === 'REMOTE-C')?.stock).toBe(9);
+
+    const localB = await repoB.loadAll();
+    expect(localB.items.map((item) => item.mpn).sort()).toEqual(['BASE-A', 'LOCAL-B', 'REMOTE-C']);
+    // 重试成功后修订号与服务器一致
+    expect(result.revision).toBe(server.current!.revision);
+    expect(server.putCalls).toBeGreaterThanOrEqual(4);
+  });
+
+  it('冲突重试耗尽时抛出 CONFLICT 错误', async () => {
+    const server = new FakeStorageServer();
+    const repo = await makeRepo();
+    await addItem(repo, 'RETRY-LIMIT');
+    const base = server.transport();
+    let puts = 0;
+    const alwaysConflict: ServerStorageTransport = {
+      getSnapshot: () => base.getSnapshot(),
+      putSnapshot: async (baseRevision, data) => {
+        puts += 1;
+        await base.putSnapshot(baseRevision, data);
+        // 模拟每次 PUT 之前服务器都被另一个设备抢先更新（写入后立即推进修订号）
+        if (server.current) await server.injectUpdate(server.current.data);
+        throw server.conflictError();
+      }
+    };
+    const error = await syncRepo(repo, server, alwaysConflict).catch((err) => err);
+    expect(isServerSyncConflict(error)).toBe(true);
+    expect(puts).toBe(SERVER_SYNC_RETRY_LIMIT);
+    expect(server.current).not.toBeNull();
+  });
+
+  it('拉取只合并服务器上的新数据，不提交本地未保存修改，也不丢失本地数据', async () => {
+    const server = new FakeStorageServer();
+    const repoA = await makeRepo();
+    const repoB = await makeRepo();
+    await addItem(repoA, 'FROM-A');
+    await syncRepo(repoA, server);
+    await syncRepo(repoB, server);
+
+    await addItem(repoA, 'REMOTE-NEW', 3);
+    await syncRepo(repoA, server);
+    const revisionBeforePull = server.current!.revision;
+    const putCallsBefore = server.putCalls;
+
+    await addItem(repoB, 'LOCAL-ONLY', 4);
+    const pulled = await pullRepo(repoB, server);
+    expect(pulled.remoteExisted).toBe(true);
+    expect(pulled.changed).toBe(true);
+    expect(server.putCalls).toBe(putCallsBefore);
+    expect(server.current!.revision).toBe(revisionBeforePull);
+    let localB = await repoB.loadAll();
+    expect(localB.items.map((item) => item.mpn).sort()).toEqual(['FROM-A', 'LOCAL-ONLY', 'REMOTE-NEW']);
+
+    // 推送时把本地新增与服务器合并
+    await syncRepo(repoB, server);
+    expect(modelsOf(server.current!.data)).toEqual(['FROM-A', 'LOCAL-ONLY', 'REMOTE-NEW']);
+    const localAfterPush = await repoB.loadAll();
+    expect(localAfterPush.items.map((item) => item.mpn).sort()).toEqual(['FROM-A', 'LOCAL-ONLY', 'REMOTE-NEW']);
+
+    // 没有新数据时拉取不修改本地
+    const stable = await pullRepo(repoB, server);
+    expect(stable.changed).toBe(false);
+    expect(stable.remoteExisted).toBe(true);
+  });
+
+  it('远端数据格式异常时拒绝应用并抛出错误', async () => {
+    const repo = await makeRepo();
+    const device = await repo.getDeviceInfo();
+    const bad: ServerStorageTransport = {
+      getSnapshot: async () => ({ exists: true, revision: 'rev-bad', updatedAt: new Date().toISOString(), data: { schemaVersion: 1 } }),
+      putSnapshot: async () => ({ revision: 'never', updatedAt: new Date().toISOString() })
+    };
+    await expect(
+      runServerSync({
+        transport: bad,
+        withLock: (fn) => repo.runExclusive(fn),
+        loadLocal: () => repo.loadSyncData(),
+        applyMerged: (data) => repo.applyMergedUnlocked(data),
+        device
+      })
+    ).rejects.toThrow('无法识别');
+    await expect(
+      runServerPull({
+        transport: bad,
+        withLock: (fn) => repo.runExclusive(fn),
+        loadLocal: () => repo.loadSyncData(),
+        applyMerged: (data) => repo.applyMergedUnlocked(data),
+        device
+      })
+    ).rejects.toThrow('无法识别');
+  });
+});
+
+describe('团队服务器存储：仓储配置与保护', () => {
+  function config(overrides: Partial<ServerStorageConfig> = {}): ServerStorageConfig {
+    return {
+      enabled: true,
+      serverUrl: 'https://inventory.example.com',
+      token: 'team-secret-token',
+      serverName: '团队库存服务器',
+      lastSyncAt: '2026-01-02T03:04:05.000Z',
+      lastStatus: 'success',
+      lastError: '',
+      lastRevision: 'rev-1',
+      ...overrides
+    };
+  }
+
+  it('保存与读取服务器存储配置，并可清除为本地模式', async () => {
+    const repo = await makeRepo();
+    expect(await repo.getServerStorageConfig()).toBeNull();
+    const cfg = config();
+    await repo.saveServerStorageConfig(cfg);
+    await expect(repo.getServerStorageConfig()).resolves.toEqual(cfg);
+    await repo.saveServerStorageConfig(null);
+    await expect(repo.getServerStorageConfig()).resolves.toBeNull();
+  });
+
+  it('启用团队服务器后，禁止清除演示数据、清空库存、恢复备份与载入演示数据', async () => {
+    const repo = await makeRepo();
+    await addItem(repo, 'PROTECTED');
+    await repo.saveServerStorageConfig(config());
+    const before = await repo.loadAll();
+    await expect(repo.clearDemoData()).rejects.toThrow('团队服务器');
+    await expect(repo.clearAllInventory()).rejects.toThrow('团队服务器');
+    await expect(
+      repo.restoreBackup({ items: before.items, movements: before.movements, operations: before.operations })
+    ).rejects.toThrow('团队服务器');
+    await expect(seedDemoData(repo)).rejects.toThrow('团队服务器');
+    const after = await repo.loadAll();
+    expect(after.items.map((item) => item.mpn)).toEqual(['PROTECTED']);
+    expect(after.items).toHaveLength(1);
+  });
+
+  it('用服务器快照替换本地缓存时保留本地设置与配置，并登记当前设备', async () => {
+    const repo = await makeRepo();
+    await addItem(repo, 'LOCAL-OLD');
+    const cfg = config();
+    await repo.saveServerStorageConfig(cfg);
+    const settingsBefore = await repo.getSettings();
+    const device = await repo.getDeviceInfo();
+
+    const serverData: SyncData = {
+      schemaVersion: 1,
+      generatedAt: '2026-01-02T04:00:00.000Z',
+      items: [
+        {
+          id: 'remote-item-1',
+          lcscCode: 'C1',
+          mpn: 'REMOTE-ONLY',
+          brand: '品牌',
+          pkg: '0603',
+          category: '其他',
+          description: '',
+          params: {},
+          datasheetUrl: '',
+          productUrl: '',
+          imageUrl: '',
+          supplier: '',
+          location: '仓库-A',
+          batch: 'B1',
+          stock: 3,
+          minStock: 1,
+          unitCost: 1.5,
+          moq: 1,
+          notes: '',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          deletedAt: null,
+          lww: '0000000000001:000000:other-device'
+        }
+      ],
+      movements: [
+        {
+          id: 'remote-mv-1',
+          operationId: 'remote-op-1',
+          itemId: 'remote-item-1',
+          itemLabel: 'REMOTE-ONLY',
+          itemMeta: { mpn: 'REMOTE-ONLY', lcscCode: 'C1', pkg: '0603', location: '仓库-A', batch: 'B1' },
+          type: 'in',
+          delta: 5,
+          unitCost: 1.5,
+          project: '',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          actor: '其他成员',
+          note: '',
+          source: 'manual'
+        },
+        {
+          id: 'remote-mv-2',
+          operationId: 'remote-op-2',
+          itemId: 'remote-item-1',
+          itemLabel: 'REMOTE-ONLY',
+          itemMeta: { mpn: 'REMOTE-ONLY', lcscCode: 'C1', pkg: '0603', location: '仓库-A', batch: 'B1' },
+          type: 'out',
+          delta: -2,
+          unitCost: 1.5,
+          project: '',
+          createdAt: '2026-01-01T01:00:00.000Z',
+          actor: '其他成员',
+          note: '',
+          source: 'quick'
+        }
+      ],
+      operations: [
+        {
+          id: 'remote-op-1',
+          kind: 'inbound',
+          method: 'manual',
+          title: '入库',
+          ref: '',
+          project: '',
+          actor: '其他成员',
+          note: '',
+          createdAt: '2026-01-01T00:00:00.000Z'
+        },
+        {
+          id: 'remote-op-2',
+          kind: 'outbound',
+          method: 'quick',
+          title: '出库',
+          ref: '',
+          project: '',
+          actor: '其他成员',
+          note: '',
+          createdAt: '2026-01-01T01:00:00.000Z'
+        }
+      ],
+      devices: [{ id: 'other-device', name: '同事的电脑', createdAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-01-01T02:00:00.000Z' }]
+    };
+    await repo.replaceLocalWithServerData(serverData);
+    const loaded = await repo.loadAll();
+    expect(loaded.items.map((item) => item.id)).toEqual(['remote-item-1']);
+    expect(loaded.items[0].stock).toBe(3);
+    expect(loaded.movements).toHaveLength(2);
+    expect(loaded.operations).toHaveLength(2);
+    expect(loaded.movements.map((m) => m.id).sort()).toEqual(['remote-mv-1', 'remote-mv-2']);
+    expect(loaded.devices.map((d) => d.id).sort()).toEqual([device.id, 'other-device'].sort());
+    expect(await repo.getSettings()).toEqual(settingsBefore);
+    expect(await repo.getServerStorageConfig()).toEqual(cfg);
+  });
+});
+
+describe('团队服务器地址校验', () => {
+  it('规范化根地址并拒绝非根地址、非法协议与内嵌凭据', () => {
+    expect(normalizeServerBaseUrl(' https://inventory.example.com/ ')).toBe('https://inventory.example.com');
+    expect(normalizeServerBaseUrl('http://192.168.1.20:8787')).toBe('http://192.168.1.20:8787');
+    expect(normalizeServerBaseUrl('https://team.example.com:8443')).toBe('https://team.example.com:8443');
+    for (const bad of ['', 'inventory.example.com', 'ftp://example.com', 'https://example.com/path', 'https://example.com/?a=1', 'https://example.com/#x', 'https://user:pass@example.com']) {
+      expect(() => normalizeServerBaseUrl(bad)).toThrow(ServerStorageClientError);
+    }
+  });
+});
