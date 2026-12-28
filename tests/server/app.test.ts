@@ -249,7 +249,7 @@ describe('GET /api/health 与安全响应头', () => {
 
     const body = (await res.json()) as HealthResponse;
     expect(body.ok).toBe(true);
-    expect(body.version).toBe('0.1.0');
+    expect(body.version).toBe('0.1.1');
     expect(body.version).toBe(APP_VERSION);
     expect(body.time).toBe(new Date(body.time).toISOString());
     expect(Number.isNaN(Date.parse(body.time))).toBe(false);
@@ -1160,7 +1160,7 @@ describe('createApp({ fetchImpl })：默认立创服务与 Git 服务的真实�
       if (url === 'https://gitlab.com/api/v4/user') {
         const headers = init?.headers as Record<string, string>;
         expect(headers['PRIVATE-TOKEN']).toBe('glpat-integration-token');
-    expect(headers['User-Agent']).toBe('LanStock/0.1.0');
+    expect(headers['User-Agent']).toBe('LanStock/0.1.1');
         return new Response(
           JSON.stringify({ username: 'gl-user', name: 'GL User', avatar_url: 'https://a.example/x.png', web_url: 'https://gitlab.com/gl-user' }),
           { status: 200, headers: { 'content-type': 'application/json' } }

@@ -150,8 +150,8 @@ function buildVersionReadme(manifest) {
     '',
     '## 数据、同步与边界',
     '',
-    '- 数据保持本地：Windows 桌面为 `%APPDATA%\\LanStock`，Linux 桌面为 `~/.config/LanStock`，Android 为应用私有 WebView 存储。卸载/清理应用数据前请在“数据中心”导出完整备份。',
-    '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令；GitHub / GitLab 也支持 OAuth 直接登录（需要公开的 Client ID）。远端文件 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密。',
+    '- 数据默认保存在本地：Windows 桌面为 `%APPDATA%\\LanStock`，Linux 桌面为 `~/.config/LanStock`，Android 为应用私有 WebView 存储。团队服务器模式下库存集中保存在服务器、本地仅保留缓存。卸载/清理应用数据前请在“数据中心”导出完整备份。',
+    '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令；支持 GitHub / GitLab OAuth 直接登录与 AES-256-GCM 端到端加密。也可将库存集中保存在自定义 LanStock 团队服务器（访问令牌保护，不启用端到端加密），详见源码仓库 `docs/USER_GUIDE.md`。',
     '- 分发与更新：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架、商业桌面签名或自动更新。',
     '- 完整说明、构建方法与已知限制见源码仓库 `docs/RELEASE.md`。',
     ''
