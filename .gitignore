@@ -6,6 +6,7 @@ dev-dist/
 build/
 build-resources/
 cache/
+data/
 coverage/
 playwright-report/
 test-results/

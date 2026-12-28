@@ -8,3 +8,8 @@ services:
     environment:
       PORT: "8787"
       HOST: "0.0.0.0"
+      LANSTOCK_STORAGE_TOKEN: "${LANSTOCK_STORAGE_TOKEN:-}"
+      LANSTOCK_STORAGE_DIR: "/data"
+      LANSTOCK_STORAGE_NAME: "${LANSTOCK_STORAGE_NAME:-团队库存服务器}"
+    volumes:
+      - ./data:/data

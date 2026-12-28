@@ -1,6 +1,6 @@
 # LanStock 架构与同步协议
 
-本文档面向开发与维护者，说明 LanStock 的总体架构、数据模型、库存规则、同步协议、服务端 API、安全模型、独立软件封装与测试分层。使用步骤见[用户指南](USER_GUIDE.md)，独立软件安装与构建见[发布说明](RELEASE.md)，完整文档导航见[文档中心](README.md)。
+本文档面向开发与维护者，说明 LanStock 的总体架构、数据模型、库存规则、Git 同步协议、团队服务器存储、服务端 API、安全模型、独立软件封装与测试分层。使用步骤见[用户指南](USER_GUIDE.md)，独立软件安装与构建见[发布说明](RELEASE.md)，完整文档导航见[文档中心](README.md)。
 
 ## 目录
 
@@ -125,14 +125,14 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 
 ```text
 .
-├─ src/                        React 前端（pages、components、context、db、lib、styles、native）
-├─ server/                     Express 应用、立创代理、Git 平台代理、OAuth 设备授权
+├─ src/                        React 前端（pages、components、context、db、lib、lib/storage、styles、native）
+├─ server/                     Express 应用、立创代理、Git 平台代理、OAuth 设备授权、团队服务器存储
 ├─ desktop/main.ts             Electron 主进程（自定义协议、内嵌服务、安全策略）
 ├─ android/                    Capacitor Android 工程（图标、Manifest、Gradle）
 ├─ shared/contracts.ts         前后端共享契约与类型
 ├─ tests/                      unit / server / e2e 测试与夹具
 ├─ scripts/                    构建、模拟 Git 上游、跨端演练、发布校验与 API 冒烟
-├─ docs/                       文档中心、用户指南、架构、发布说明、验证索引与截图
+├─ docs/                       文档中心、用户指南、架构、发布说明与截图
 ├─ release/                    本地按版本归档的发布产物（Git 忽略）
 ├─ public/、build-resources/   PWA 静态资源与生成的桌面图标
 ├─ start-lanstock.*            一键启动脚本（Windows / PowerShell / Shell）
@@ -264,6 +264,27 @@ for attempt in 1..3:
 - **错误处理**：未配置 Client ID → `503 OAUTH_NOT_CONFIGURED`；请求校验失败 / Gitee → `400 BAD_REQUEST`；429 → `RATE_LIMIT`；其他上游错误 → `UPSTREAM`；超时 20 秒。`GitErrorCode` 增加 `OAUTH_NOT_CONFIGURED`，由既有 `GitServiceError` 中间件统一输出 `{ error: { code, message } }`。
 - **边界**：当前不实现 refresh token 自动续期；访问令牌有效期由 GitHub/GitLab 与 OAuth App 配置决定，过期后需重新授权或改用访问令牌。Android 桥接复用同一 `server/oauth.ts`，经 `CapacitorHttp` 直接请求上游，路由与校验与桌面/Web 一致。
 
+### 3.8 团队服务器存储
+
+除本地模式（IndexedDB + 可选 Git 同步）外，LanStock 支持把库存集中保存在团队自己的 LanStock 服务器上；本地 IndexedDB 退化为缓存与离线工作副本。实现分为服务端 `server/storage.ts`、客户端协议封装 `src/lib/storage/*`、状态上下文 `src/context/ServerStorageContext.tsx` 与页面 `src/pages/ServerStorage.tsx`。
+
+**服务端（`server/storage.ts`）**
+
+- **启用与配置**：Node 入口读取 `LANSTOCK_STORAGE_TOKEN`（共享访问令牌，未设置则禁用）、`LANSTOCK_STORAGE_DIR`（默认 `process.cwd()/data`）、`LANSTOCK_STORAGE_NAME`（默认「团队库存服务器」）；`createApp({ storage })` 可注入存储服务，便于测试。桌面内嵌服务不启用团队存储（客户端直接连接远程团队服务器）。
+- **持久化**：目录下固定文件 `inventory.json`，格式 `{ format: 'lanstock-server-storage', version: 1, revision, updatedAt, data }`。写入先写同目录临时文件再原子重命名；同一进程内用 Promises 链串行化全部读写，保证修订号比较与写入的原子性。首次读取失败或文件损坏返回 `500 INTERNAL`，不会覆盖为空快照。要求单进程运行；一个存储目录对应一个团队工作区。
+- **认证**：`GET /api/storage/status` 公开返回 `{ enabled, name }`；`GET / PUT /api/storage/data` 需要 `Authorization: Bearer <token>`，用 `timingSafeEqual` 做恒定时间比较。未启用返回 `503 STORAGE_NOT_CONFIGURED`，令牌缺失或错误返回 `401 UNAUTHORIZED`。
+- **乐观并发**：`PUT` 请求携带 `baseRevision`（首次为 `null`），必须与服务器当前修订号相同才接受；成功后生成新的 `randomUUID()` 修订号与 `updatedAt`。不匹配返回 `409 CONFLICT`，由客户端重新读取、合并后再提交。
+- **数据校验**：校验 `SyncData` 的最小结构（`schemaVersion === 1`、四个数组以及各记录合并规则所依赖的字段），拒绝包含 `isDemo: true` 的条目 / 流水 / 单据（`400 DEMO_NOT_ALLOWED`），防止演示数据进入团队库存。
+- **CORS 与 CSP**：`/api/storage/*` 返回 `Access-Control-Allow-Origin: *` 与允许 `Authorization, Content-Type` 的预检响应，供桌面 / Android 独立客户端跨源访问（Bearer 令牌认证、不使用 Cookie）。默认 Web 页面仍为 `connect-src 'self'`，因此 Web 版要求由团队服务器自身同时提供页面与存储接口；桌面壳通过 `createApp({ cspConnectSrc: "'self' https: http:" })` 允许连接远程 HTTPS / HTTP 团队服务器；Android 正式包禁止明文 HTTP，客户端校验为仅允许 HTTPS。
+
+**客户端（`src/lib/storage/*`）**
+
+- **地址与请求**（`client.ts`）：规范化团队服务器根地址（仅 http/https 的 origin，不允许路径、查询或内嵌凭据）；`GET /status`、`GET /data`、`PUT /data` 统一超时、错误映射与中文提示；网络错误、超时、401、409、503 与非法响应分别映射为可读错误。`assertRuntimeAllowsServerUrl` 限制 Web 必须同源、HTTPS 页面不得连接 HTTP 团队服务器、Android 必须 HTTPS。
+- **合并与冲突重试**（`engine.ts`）：`runServerSync` 先 `GET` 当前快照，在本地写锁内 `loadLocal → touchDevice → mergeSyncData(local, remote) → applyMerged`，再以读取到的修订号 `PUT` 合并结果；修订号冲突时重读并重试，最多 3 次。合并复用与 Git 同步相同的并集 / HLC / 负库存校正 / 重放库存成本规则，因此多人并发修改保持确定性一致。`runServerPull` 只读取并合并远端新增内容，不 `PUT`，且不会丢弃本地未推送的修改。
+- **启动、自动保存与拉取**（`ServerStorageContext.tsx`）：应用启动在首次加载数据前执行一次 `syncServerStorageOnBoot`（失败只记录错误，不阻断使用本地缓存）；之后通过数据签名监听本地变化，约 250 ms 防抖后自动执行完整同步。页面打开且本地干净时每 20 秒执行一次拉取，窗口获得焦点、网络恢复（`online`）或手动「立即同步」时也触发。失败状态记录在本地配置中，按 5s / 15s / 30s 退避重试；顶部横幅显示失败与重试按钮。
+- **配置与保护**：团队服务器配置保存在 IndexedDB `meta.serverStorage`（`enabled/serverUrl/token/serverName/lastSyncAt/lastStatus/lastError/lastRevision`），仅存在当前设备。`ServerStorageProvider` 负责连接（先校验状态与令牌，再合并当前设备数据到服务器）、退出（移除地址与令牌，本地缓存保留为本地库存）、手动同步与「从服务器重新载入本机缓存」（`replaceLocalWithServerData` 清空本地库存表并写入服务器快照，保留本地设置与配置）。
+- **模式互斥与保护**：团队服务器与 Git 多端同步不能同时启用——连接前检查 `syncConfig`，Git 侧 `SyncContext` 在团队模式下停用并阻止自动同步；`SyncCenter` 显示提示而非配置向导。启用团队模式后，`clearDemoData` / `clearAllInventory` / `restoreBackup` 在仓储层拒绝执行，`seedDemoData` 拒绝载入演示数据；设置页、工作台与数据中心对应按钮禁用。页眉同步徽标、侧栏卡片、移动端「更多」与命令面板均增加团队服务器入口。
+
 ## 4. 服务端 API
 
 所有 API 返回 JSON；错误统一为 `{ "error": { "code": "...", "message": "中文消息" } }`。
@@ -271,6 +292,9 @@ for attempt in 1..3:
 | 方法 | 路径 | 请求 / 参数 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/api/health` | — | `{ ok, version, time }` |
+| GET | `/api/storage/status` | — | `{ enabled: boolean, name: string }`（不返回令牌；未配置时为 `enabled:false`） |
+| GET | `/api/storage/data` | `Authorization: Bearer <token>` | `{ exists, revision, updatedAt, data }`；不存在时 `{ exists:false, revision:null, updatedAt:null, data:null }`；401 / 503 |
+| PUT | `/api/storage/data` | `Authorization: Bearer <token>`；`{ baseRevision: string \| null, data: SyncData }` | `{ revision, updatedAt }`；修订号不匹配 409 `CONFLICT`；格式错误 400；含演示数据 400 `DEMO_NOT_ALLOWED` |
 | GET | `/api/lcsc/search` | `q`（1–80 字符）、`page`（1–50，默认 1） | `LcscSearchResponse`（`items/page/pageSize/total/totalPages/fetchedAt/source`） |
 | GET | `/api/lcsc/product/:code` | C 编号 | `{ item: LcscProduct }`；无匹配 404；非法编号 400 |
 | POST | `/api/git/verify` | `{ provider, token }` | `{ account }` |
@@ -295,7 +319,8 @@ for attempt in 1..3:
 
 ### 4.2 静态资源与安全
 
-- Express 5 `createApp({ lcsc?, git?, fetchImpl?, staticDir?, apiToken? })` 可注入服务与 fetch，用于测试；`apiToken` 仅桌面壳使用，非空时所有请求必须携带匹配的 `X-LanStock-Client` 才能通过（恒定时间比较，不匹配返回 403）。
+- Express 5 `createApp({ lcsc?, git?, oauth?, storage?, fetchImpl?, staticDir?, apiToken?, cspConnectSrc?, oauthClientIds? })` 可注入服务与 fetch，用于测试；`apiToken` 仅桌面壳使用，非空时所有请求必须携带匹配的 `X-LanStock-Client` 才能通过（恒定时间比较，不匹配返回 403）；`cspConnectSrc` 缺省为 `'self'`，桌面壳设为 `'self' https: http:` 以允许连接远程团队服务器。
+- `/api/storage/*` 设置跨源响应头（`Access-Control-Allow-Origin: *`、允许 `GET, PUT, OPTIONS` 与 `Authorization, Content-Type`，`OPTIONS` 返回 204），只依赖 Bearer 令牌而不使用 Cookie；服务端存储未启用时数据接口返回 503。
 - JSON 请求体限制 25 MB；禁用 `x-powered-by`；
 - 安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy: camera=(self), microphone=(), geolocation=()`；
 - 仅静态资源响应设置 CSP：`default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; worker-src 'self' blob:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'`；
@@ -311,14 +336,16 @@ for attempt in 1..3:
 | Git 访问令牌 | 当前设备本地 IndexedDB `meta.syncConfig` | 不上传至 LanStock 服务端存储；经本地代理转发给对应 Git 平台；错误与日志脱敏 |
 | OAuth 授权访问令牌 / 一次性设备码 | 设备码仅在当前页面内存与本地请求中短期存在；换取后的访问令牌写入 IndexedDB `meta.syncConfig` | 设备流不发送 Client Secret；授权页仅允许对应平台 HTTPS 域名；上游错误体不回传；令牌保存方式与手动令牌相同 |
 | 远端同步快照 | Git 私有仓库 `lanstock-sync.json` | 私有仓库 + 可选（默认）AES-256-GCM 加密；密文含完整性校验 |
+| 团队服务器库存快照 | 服务器 `LANSTOCK_STORAGE_DIR/inventory.json`（单进程、原子写） | `LANSTOCK_STORAGE_TOKEN` Bearer 认证（恒定时间比较）；CORS 供独立客户端访问；**不提供端到端加密**，依赖 HTTPS / VPN、服务器与备份目录访问控制 |
+| 团队服务器访问令牌 | 当前设备本地 IndexedDB `meta.serverStorage` | 与服务器地址一起仅保存在当前设备；退出团队服务器时移除；不写入同步仓库或日志 |
 | 桌面端运行时 | Electron 用户数据目录（Windows `%APPDATA%\LanStock` / Linux `~/.config/LanStock`） | 稳定 `lanstock://app` 来源的 IndexedDB；渲染进程关闭 Node 集成、开启 `contextIsolation` 与沙箱；`nodeIntegration: false`、`webSecurity: true` |
 | Android 端运行时 | 应用私有 WebView 存储（`allowBackup=false`） | `https://localhost` 安全来源；正式包关闭 WebView 调试、不允许明文 HTTP；仅申请 INTERNET 与 CAMERA（`required=false`）；APK 使用本地自签名发布密钥 |
 
 注意：
 
-- 本地优先意味着**设备本身的安全决定数据安全**；任何能使用当前设备上的浏览器配置文件或桌面 / Android 应用数据目录的人都能读取本地库存。
+- 本地模式意味着**设备本身的安全决定数据安全**；任何能使用当前设备上的浏览器配置文件或桌面 / Android 应用数据目录的人都能读取本地库存。团队服务器模式下，服务器与访问令牌的安全决定团队库存安全；服务器管理员可直接读取快照文件。
 - 明文模式仅依赖 Git 私有仓库权限，不建议在真实工作区使用。
-- 服务端是自托管单用户代理；若部署到公网，请置于 HTTPS 反向代理与访问控制之后（尤其当允许任意人访问代理接口时）。
+- 未启用团队服务器存储时，服务端只是自托管代理；启用后还提供团队库存快照接口。无论哪种部署，都应置于 HTTPS 反向代理与访问控制之后，并妥善保护 `LANSTOCK_STORAGE_TOKEN`；团队服务器模式不提供端到端加密。
 - 应用不收集遥测，不向任何第三方发送库存内容（立创搜索请求只包含查询关键词；同步请求只发给用户选定平台）。
 - OAuth Client ID 为公开信息，可在部署环境或设备本地配置；不要配置 Client Secret。设备码与访问令牌只在授权/登录请求中使用，不写入日志或同步仓库。
 
@@ -360,6 +387,7 @@ for attempt in 1..3:
 | 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据 |
 | 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、OAuth 设备授权开始/轮询/错误映射/配置优先级/超时、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
 | 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（一次性代码、轮询、登录、Client ID 配置）、PWA 离线、移动端、在线立创搜索 |
+| 团队服务器存储 | Vitest（临时文件目录 / 内存传输）与 Playwright（独立临时服务器） | `tests/server/storage.test.ts`、`tests/unit/server-storage.test.ts`、`tests/e2e/serverStorage.spec.ts` | 服务端持久化、令牌认证、乐观锁并发冲突、原子写与损坏保护、格式 / 演示数据校验、路由与 CORS；客户端合并重试、拉取不丢失本地改动、清除本地数据后从服务器恢复、本地破坏性操作保护、与 Git 同步互斥、退出回本地模式 |
 | 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、立创搜索/详情参数、Git 验证与文件读取、OAuth 状态/开始/轮询与原生 HTTP 请求形状、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
 | 桌面打包后运行 | Electron 打包应用 / 解压产物运行 | 人工与脚本检查（流程见 `docs/RELEASE.md`） | 打包应用启动、在线立创搜索、演示数据写入与重启持久化；其他架构检查二进制与归档结构 |
 | 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化 |

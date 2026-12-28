@@ -1,16 +1,17 @@
 # LanStock 独立软件发布说明
 
-本说明介绍 LanStock 独立软件的安装、运行、签名与从源码构建发布的方法。独立软件与 Web/PWA 共用同一套界面和本地优先引擎：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接；各端数据保存在当前设备本地，多端之间通过专用 Git 私有仓库交换 `lanstock-sync.json`，启用端到端加密时使用 AES-256-GCM 加密。
+本说明介绍 LanStock 独立软件的安装、运行、签名与从源码构建发布的方法。独立软件与 Web/PWA 共用同一套界面和本地优先引擎：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接；各端可在本地模式通过专用 Git 私有仓库交换 `lanstock-sync.json`（启用端到端加密时使用 AES-256-GCM），也可以连接团队自己的 LanStock 服务器集中保存库存。
 
 ## 目录
 
 - [1. 平台与运行时](#1-平台与运行时)
 - [2. 安装与启动](#2-安装与启动)
 - [3. 多端同步互通](#3-多端同步互通)
-- [4. 从源码构建](#4-从源码构建)
-- [5. 发布目录与校验](#5-发布目录与校验)
-- [6. 已知限制与注意事项](#6-已知限制与注意事项)
-- [7. 相关文档](#7-相关文档)
+- [4. 团队服务器部署（可选）](#4-团队服务器部署可选)
+- [5. 从源码构建](#5-从源码构建)
+- [6. 发布目录与校验](#6-发布目录与校验)
+- [7. 已知限制与注意事项](#7-已知限制与注意事项)
+- [8. 相关文档](#8-相关文档)
 
 ## 1. 平台与运行时
 
@@ -19,11 +20,12 @@
 | Windows 桌面 | x64 / arm64 | Electron 便携 ZIP | 自带运行时，解压后运行 `LanStock.exe` |
 | Linux 桌面 | x64 / arm64 / armv7l | Electron 便携 `tar.gz` | 自带运行时，解压后运行 `./LanStock`；armv7l 使用仍提供 32 位 ARM 预编译包的 Electron 40 分支 |
 | Android | universal（arm64-v8a / armeabi-v7a / x86 / x86_64） | Capacitor 9 / Android WebView | Android 8.0+，安装通用 APK |
-| Web / PWA | 现代浏览器 | Vite 静态资源 + Node/Express 代理 | 需运行 `pnpm start` 或使用 Docker |
+| Web / PWA | 现代浏览器 | Vite 静态资源 + Node/Express 代理 | 需运行 `pnpm start` 或使用 Docker；可启用团队服务器存储 |
 
 - **桌面端**：应用内嵌 Express 代理与静态资源，无需目标机器预装 Node.js。渲染进程关闭 Node 集成，启用 `contextIsolation`、沙箱与 `webSecurity`；外部链接由系统浏览器打开。
 - **Android 端**：WebView 内直接复用服务端的 Git / OAuth / 立创服务逻辑，通过 Capacitor 原生 HTTP 请求访问上游，不依赖 Node 服务或中心代理。正式构建关闭 WebView 调试并禁止明文 HTTP 流量。
 - **Web/PWA**：与独立软件共用前端代码；生产模式下由 Node 服务托管静态资源并代理外部 API，也提供 Docker 配置。
+- **独立软件与团队服务器**：Windows / Linux / Android 独立软件可在「团队服务器」页连接远程团队服务器（Android 正式版仅支持 HTTPS）；Web 版需由团队服务器自身同时提供页面与存储接口。
 
 ## 2. 安装与启动
 
@@ -75,7 +77,27 @@ Windows、Linux、Android 与 Web/PWA 使用同一份同步协议、同一个 `l
 - **Android 端**：不运行 Node 服务。WebView 内直接复用 `server/git.ts`、`server/oauth.ts`、`server/lcsc.ts` 的服务逻辑，将 `fetch` 换成 Capacitor 原生 HTTP 请求并拦截同源 `/api/*`；立创与 Git 请求由 Android 原生网络栈直接发往上游。
 - **Web/PWA**：由运行的 Node 服务托管静态资源并代理同源 `/api/*`；数据保存在浏览器站点存储中。
 
-## 4. 从源码构建
+## 4. 团队服务器部署（可选）
+
+LanStock 的 Web 服务默认仅作为静态托管与 API 代理；配置共享访问令牌后，可同时作为小型团队的集中库存服务器，把库存、流水、单据与设备列表保存在服务器上，成员共享同一套库存。
+
+在服务器环境（`.env` 或 Docker 环境变量）中配置后重启服务：
+
+```bash
+LANSTOCK_STORAGE_TOKEN=<足够长的随机共享令牌>   # 必需；留空则团队存储关闭
+LANSTOCK_STORAGE_DIR=./data                     # 快照目录，默认 ./data；Docker 中为 /data
+LANSTOCK_STORAGE_NAME=团队库存服务器            # 成员连接页显示的服务器名称
+```
+
+- **持久化**：库存快照保存在 `LANSTOCK_STORAGE_DIR/inventory.json`。服务以单进程方式串行写入，使用临时文件 + 原子重命名；一个服务器对应一个团队工作区，请让同一目录只被一个服务进程使用。
+- **访问令牌**：`LANSTOCK_STORAGE_TOKEN` 是团队共享密钥，建议使用至少 24 位随机字符；通过 `Authorization: Bearer` 访问团队存储接口。不要把令牌提交到 Git，更换令牌后各成员需要重新连接。
+- **安全与备份**：团队服务器不启用端到端加密，服务器管理员可直接读取快照文件；请将服务置于可信内网或 HTTPS 反向代理 / VPN 之后，限制快照目录权限，并定期备份该目录。需要端到端加密或不想维护服务器时，可使用 Git 多端同步（两者互斥）。
+- **Docker**：`docker-compose.yml` 会把 `LANSTOCK_STORAGE_TOKEN` 与 `LANSTOCK_STORAGE_NAME` 传入容器，将 `LANSTOCK_STORAGE_DIR` 设为 `/data` 并挂载 `./data:/data`。在 `.env` 中设置 `LANSTOCK_STORAGE_TOKEN` 后执行 `docker compose up -d --build`。
+- **客户端连接**：成员在独立软件的「团队服务器」页填写团队服务器根地址与访问令牌（Android 仅支持 HTTPS）；Web 成员直接打开团队服务器地址，在同一页面确认当前站点地址并输入令牌。首次连接会把当前设备已有的库存与服务器快照合并；之后修改自动保存，本地数据被清除后重新连接即可恢复。
+
+完整操作步骤见[用户指南 §8](USER_GUIDE.md#8-团队服务器团队集中存储)，协议、接口与安全边界见[架构说明 §3.8](ARCHITECTURE.md#38-团队服务器存储)。
+
+## 5. 从源码构建
 
 ### 4.1 工具链
 
@@ -127,7 +149,7 @@ pnpm run test:cross-device
 
 `build:android:e2e` 会临时改动 `capacitor.config.json`（开启 WebView 调试）、`AndroidManifest.xml`（允许明文流量以访问 `adb reverse` 的 `http://127.0.0.1:19555`）并写入 `.env.android.local`（仅把 GitHub API 基址指向本机模拟服务）；构建完成后自动恢复三处文件。测试 APK **不得分发**，也不会写入 `release/`。演练脚本依赖 Playwright（`@playwright/test`）与本机 Chrome/Electron，并需要可用的 `adb`（来自 `ANDROID_HOME/platform-tools` 或 PATH，可用 `ADB_PATH` 覆盖路径）。
 
-## 5. 发布目录与校验
+## 6. 发布目录与校验
 
 发布目录按版本归档；每个版本包含平台产物、机器可读清单、校验值汇总与安装说明：
 
@@ -157,18 +179,19 @@ Get-FileHash .\desktop\LanStock-<version>-windows-x64-portable.zip -Algorithm SH
 
 版本说明、产物列表与校验值由发布脚本根据 `manifest.json` 生成；下载或分发前请以对应版本目录中的 `README.md` 与 `SHA256SUMS.txt` 为准。
 
-## 6. 已知限制与注意事项
+## 7. 已知限制与注意事项
 
 - **平台范围**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面需要常见图形库，并按第 2.2 节处理执行位与 `chrome-sandbox` 权限；Android 最低版本为 8.0。
 - **设备差异**：Android 上的摄像头对焦、文件保存、打印以及不同厂商 WebView 的表现可能随设备与系统版本不同；没有可用摄像头时可通过图片识别、粘贴二维码内容或手动录入完成操作，数据可通过“数据中心”导出备份。
 - **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店，也不提供自动更新或静默升级。升级 Android 时必须使用同一签名密钥；请勿提交或丢失 `android/keystore/` 与 `android/keystore.properties`。
 - **Git 平台与 OAuth**：企业自建 GitLab、Gitee 企业版暂不支持。OAuth 直接登录仅支持 GitHub 与 GitLab（GitHub 需在 OAuth App 中启用 Device Flow，GitLab 需 17.1+ 且授予 `api` 权限），首次使用需要公开的 Client ID，不需要 Client Secret；Gitee 使用个人访问令牌。OAuth 令牌当前不自动刷新，过期或被撤销后需重新授权或改用访问令牌。
-- **同步与备份**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定；同步采用并集合并，不会传播删除。数据只保存在各端本地，卸载应用、清除应用数据或删除桌面用户数据目录会丢失本地数据；完整备份不包含同步令牌与同步口令。
+- **同步与备份**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定；同步采用并集合并，不会传播删除。本地模式下数据只保存在各端本地，卸载应用、清除应用数据或删除桌面用户数据目录会丢失本地数据；完整备份不包含同步令牌与同步口令。团队服务器模式下本地清除不影响服务器副本，但服务器快照目录需由管理员备份。
+- **团队服务器**：需要自行部署与维护 LanStock 服务及 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 明文保存在服务器快照目录中，不提供端到端加密，安全边界依赖 HTTPS / VPN、访问令牌与服务器磁盘权限。团队模式与 Git 多端同步互斥，并会禁用本地清空、恢复备份与演示数据；本地数据清除后重新连接服务器即可恢复库存，服务器快照目录由管理员备份。
 - **立创数据**：搜索与商品详情来自公开页面 / 接口，不是官方开放平台 API，可能调整、限流或变更字段；价格、库存与参数仅供参考，请以立创官方页面为准。
 
-## 7. 相关文档
+## 8. 相关文档
 
 - [文档中心](README.md) — 阅读路径、文档清单、截图索引与术语表
 - [项目 README](../README.md) — 项目概览、快速开始、环境变量与文档导航
-- [用户指南](USER_GUIDE.md) — 从入库到多端同步的完整操作与常见问题
+- [用户指南](USER_GUIDE.md) — 从入库到多端同步与团队服务器的完整操作、常见问题
 - [架构与同步协议](ARCHITECTURE.md) — 实现、协议、API 与安全模型

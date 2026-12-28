@@ -2,9 +2,10 @@
 
 > 把每一颗元件，放在看得见的地方。
 
-LanStock 是一套**本地优先、多端同步**的电子元器件库存工作台。它把「立创 / 嘉立创订单导入、包装二维码扫码、立创商城选料、手动录入」四种入库方式，「手动、扫码、BOM 配料、批量」四种出库方式，以及多格式导入导出、可追溯的流水与审计、基于 Git 私有仓库的端到端加密同步，整合进同一套软件，并提供 **Web/PWA** 与 **Windows、Linux、Android 独立软件**。
+LanStock 是一套**本地优先、多端同步**的电子元器件库存工作台。它把「立创 / 嘉立创订单导入、包装二维码扫码、立创商城选料、手动录入」四种入库方式，「手动、扫码、BOM 配料、批量」四种出库方式，以及多格式导入导出、可追溯的流水与审计、基于 Git 私有仓库的端到端加密同步与团队服务器集中存储，整合进同一套软件，并提供 **Web/PWA** 与 **Windows、Linux、Android 独立软件**。
 
-- **本地优先**：库存、流水、单据保存在当前设备本地，不经过中心数据库；由你掌控备份与同步仓库。
+- **本地优先**：默认模式下库存、流水、单据保存在当前设备本地，不经过中心数据库；由你掌控备份与同步仓库。
+- **团队服务器模式**：可将库存集中保存在自定义 LanStock 服务器，团队成员共享同一套库存；本地仅作缓存，清除本地数据后重新连接即可恢复。
 - **多端同步**：使用 GitHub、Gitee 或 GitLab 的专用私有仓库交换 AES-256-GCM 加密快照；GitHub / GitLab 支持 OAuth 2.0 设备授权直接登录。
 - **独立软件**：桌面端为 Electron 应用（内嵌本地代理 + 稳定 `lanstock://app` 数据源）；Android 端为 Capacitor 应用（原生 HTTP 桥接，不依赖 Node 服务）。
 - **面向硬件工作流**：原生解析立创小包标签，支持 BOM 缺料分析、跨批次 FIFO 分配与可撤销冲正。
@@ -16,7 +17,8 @@ LanStock 是一套**本地优先、多端同步**的电子元器件库存工作�
 - [核心能力](#核心能力)
 - [界面预览](#界面预览)
 - [独立软件](#独立软件)
-- [多端同步与直接登录授权](#多端同步与直接登录授权)
+- [团队服务器存储](#团队服务器存储)
+- [Git 多端同步与直接登录授权](#git-多端同步与直接登录授权)
 - [从源码构建与发布](#从源码构建与发布)
 - [测试与验证](#测试与验证)
 - [文档导航](#文档导航)
@@ -65,10 +67,14 @@ pnpm run dev
 | `HOST` | `0.0.0.0` | 监听地址；设为 `127.0.0.1` 可仅允许本机访问 |
 | `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` | 空（未启用） | 可选。GitHub OAuth App 的公开 Client ID；配置后启用 GitHub 直接登录授权，无需 Client Secret |
 | `LANSTOCK_GITLAB_OAUTH_CLIENT_ID` | 空（未启用） | 可选。GitLab OAuth Application 的公开 Application ID（GitLab 17.1+）；无需 Client Secret |
+| `LANSTOCK_STORAGE_TOKEN` | 空（未启用） | 启用团队服务器存储所需的共享访问令牌；请使用足够长的随机值，不要提交到仓库 |
+| `LANSTOCK_STORAGE_DIR` | `./data` | 团队库存快照目录（Docker 中为 `/data`，`inventory.json` 保存在其中） |
+| `LANSTOCK_STORAGE_NAME` | `团队库存服务器` | 成员在「团队服务器」页看到的服务器名称 |
 
 - **Android 构建的 OAuth Client ID**：在 `.env.android.local`（已被忽略，不提交）中设置 `VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID`。
 - **设备本机配置**：未在部署环境或构建时配置时，可在同步页展开「管理员：配置 OAuth Client ID」填写；Client ID 仅保存在当前设备本地，部署 / 构建级配置优先。
 - Client ID 是公开信息而不是密钥；**不要**把 Client Secret 写入项目或提交到仓库。详细配置与授权步骤见[用户指南 §7](docs/USER_GUIDE.md#7-多端同步操作)与[架构说明](docs/ARCHITECTURE.md#3-同步协议)。
+- 团队服务器存储的环境变量、部署方式与成员连接步骤见[团队服务器存储](#团队服务器存储)。
 
 ### 可选：Docker 部署
 
@@ -77,7 +83,7 @@ docker compose up -d --build
 # 访问 http://localhost:8787
 ```
 
-> 容器中运行的是 Web 服务与 API 代理；库存数据仍保存在当前设备本地的 IndexedDB，容器本身不保存库存数据。
+> 默认情况下 Web 版库存保存在浏览器本地 IndexedDB。配置 `LANSTOCK_STORAGE_TOKEN` 后，可在「团队服务器」页启用团队服务器存储；[docker-compose.yml](docker-compose.yml) 已把存储目录指向 `/data` 并挂载 `./data:/data`。跨网络访问建议置于 HTTPS 反向代理之后。
 
 ## 核心能力
 
@@ -89,6 +95,7 @@ docker compose up -d --build
 | 出库 | ① 手动出库（含比例快捷填数）② 扫码出库（LanStock 标签直达、立创包装码找库存、多批次候选）③ BOM 配料（缺料分析、FIFO 分配、手动改选、允许部分出库）④ 批量出库（CSV / Excel / 粘贴） |
 | 流水与数据中心 | 单据级时间线、筛选与明细；撤销以冲正单表达，原单保留；CSV / Excel / JSON 导入导出、列映射、完整备份恢复与模板下载 |
 | 多端同步 | GitHub / GitLab OAuth 2.0 设备授权直接登录或手动访问令牌；Gitee 访问令牌；专用私有仓库；拒绝公开仓库；端到端加密（默认）或明文；自动 / 手动同步、设备列表、同步日志、安全设置与口令更正、断开同步 |
+| 团队服务器 | 将库存、流水、单据与设备集中保存在自定义 LanStock 服务器；访问令牌保护；成员共享同一套库存，修改自动保存并定时拉取；本地仅保留缓存，清除后重连即可恢复 |
 | 多端体验 | Windows / Linux / Android 独立软件与 Web/PWA；`Ctrl+K` 全局搜索、Toast、确认对话框、响应式布局与 PWA 离线外壳 |
 
 各流程的详细操作与注意事项见[用户指南](docs/USER_GUIDE.md)，数据模型与同步协议见[架构说明](docs/ARCHITECTURE.md)。
@@ -111,6 +118,10 @@ docker compose up -d --build
 | --- | --- |
 | ![Android 多端同步](docs/screenshots/android-sync-connected.png) | ![移动端库存](docs/screenshots/mobile-inventory.png) |
 
+| 团队服务器（集中存储） | Git 多端同步 |
+| --- | --- |
+| ![团队服务器](docs/screenshots/team-server.png) | ![Git 多端同步](docs/screenshots/sync-connected.png) |
+
 更多截图见[文档中心 · 界面截图](docs/README.md#界面截图)。
 
 ## 独立软件
@@ -127,7 +138,36 @@ docker compose up -d --build
 - 桌面端未做商业代码签名；Android 使用首次构建时生成的发布密钥自签名，升级需使用同一签名。请妥善保管 `android/keystore/lanstock-release.jks` 与 `android/keystore.properties`（两者均不提交到 Git）。
 - 不提供应用商店版本或自动更新；Android 与桌面安装包需手动更新。
 
-## 多端同步与直接登录授权
+## 团队服务器存储
+
+除默认的本地模式外，LanStock 还可以把库存集中保存在团队自己的 LanStock 服务器上，适合小型团队内部共享一套库存。
+
+- **工作方式**：服务器保存权威快照（库存条目、流水、单据与设备列表）；客户端 / 浏览器的本地 IndexedDB 只作为缓存与离线工作副本。
+- **自动保存与共享**：连接后，每次入库、出库、盘点、撤销或资料修改会在后台自动合并并保存到服务器。页面打开期间每 20 秒检查其他成员的更新，窗口重新聚焦或点击「立即同步」时也会拉取。多人同时修改沿用 Git 同步的并集 / HLC 合并规则，修订号冲突时自动重读并重试。
+- **本地数据清除后可恢复**：清除浏览器站点数据、删除桌面用户数据目录或清除 Android 应用数据不会影响服务器副本。重新进入「团队服务器」页，连接同一服务器并输入访问令牌，即可重新载入全部库存；已连接状态下也可以点击「从服务器重新载入本机缓存」丢弃本地缓存并重新拉取。
+- **团队协作**：成员使用同一服务器地址与访问令牌，但应分别设置不同的操作人名称与设备名称。工作区名称、默认库位等偏好仍保存在各自设备本地。
+- **互斥与保护**：团队服务器模式与 Git 多端同步不能同时启用；启用后本机清空库存、恢复备份、载入或清除演示数据会被禁用，避免单台设备误操作影响全队库存。退出团队服务器后，本机缓存保留为本地库存。
+- **安全与部署**：服务器以 JSON 保存快照，通过共享访问令牌保护接口，**不启用端到端加密**；请使用 HTTPS / VPN、限制服务器存储目录与备份访问权限，不要将访问令牌提交到 Git。一个服务器对应一个团队库存工作区，并以单进程运行。
+
+在运行 LanStock 服务的环境（`.env` 或 Docker 环境变量）中配置后重启：
+
+```bash
+LANSTOCK_STORAGE_TOKEN=<足够长的随机共享令牌>
+LANSTOCK_STORAGE_DIR=./data
+LANSTOCK_STORAGE_NAME=团队库存服务器
+```
+
+未设置 `LANSTOCK_STORAGE_TOKEN` 时团队存储保持关闭。成员使用方式：
+
+- **Web/PWA**：直接打开团队服务器地址（页面与存储 API 由同一服务器提供），进入「团队服务器」，确认自动填入的当前站点地址，输入访问令牌并点击「连接并载入库存」。
+- **Windows / Linux / Android 独立软件**：进入「团队服务器」，填写团队服务器根地址（如 `https://inventory.example.com`；Android 仅支持 HTTPS）与访问令牌后连接。
+- 首次连接会把当前设备已有的库存与服务器快照合并；之后自动保存。服务器快照保存在 `LANSTOCK_STORAGE_DIR` 下的 `inventory.json`，请由管理员纳入备份计划；Docker 配置通过 `./data:/data` 持久化该目录。
+
+详细步骤见[用户指南 §8](docs/USER_GUIDE.md#8-团队服务器团队集中存储)，协议、API 与安全边界见[架构说明 §3.8](docs/ARCHITECTURE.md#38-团队服务器存储)。
+
+## Git 多端同步与直接登录授权
+
+如果不想维护服务器，也可以使用自己的 Git 私有仓库做端到端加密同步（以下为本地模式下的 Git 多端同步，与团队服务器模式互斥）。
 
 每台设备独立运行 LanStock，数据保存在**当前设备本地**的 IndexedDB（Web/PWA 为浏览器站点存储，Windows / Linux / Android 独立软件为应用存储）。同步时，各端通过同一个 **Git 专用私有仓库**根目录下的 `lanstock-sync.json` 交换数据：
 
@@ -175,7 +215,7 @@ pnpm run smoke:api   # API 健康检查 + 真实立创搜索冒烟
 pnpm run verify:release
 ```
 
-单元与服务端测试覆盖二维码 / 订单 / BOM / 表格解析、成本、FIFO、撤销、仓储、同步加解密与合并、Git 平台与 OAuth 协议、路由与安全、Android 桥接等；端到端测试覆盖工作台、库存、入库、出库、数据中心、流水与撤销、全局搜索、标签打印、PWA 离线、移动端布局、模拟双端加密同步、在线立创搜索，以及 GitHub OAuth 直登与本机 Client ID 配置。在线立创用例依赖外部网络，离线时可单独跳过 `tests/e2e/live-lcsc.spec.ts`。
+单元与服务端测试覆盖二维码 / 订单 / BOM / 表格解析、成本、FIFO、撤销、仓储、同步加解密与合并、Git 平台与 OAuth 协议、团队服务器存储（文件持久化、令牌认证、乐观锁冲突、清空本地数据后恢复）、路由与安全、Android 桥接等；端到端测试覆盖工作台、库存、入库、出库、数据中心、流水与撤销、全局搜索、标签打印、PWA 离线、移动端布局、模拟双端加密同步、团队服务器共享与恢复、在线立创搜索，以及 GitHub OAuth 直登与本机 Client ID 配置。在线立创用例依赖外部网络，离线时可单独跳过 `tests/e2e/live-lcsc.spec.ts`。
 
 详细测试分层与覆盖重点见[架构说明 §7](docs/ARCHITECTURE.md#7-测试分层)。
 
@@ -185,20 +225,21 @@ pnpm run verify:release
 
 | 文档 | 适合 | 内容 |
 | --- | --- | --- |
-| [用户指南](docs/USER_GUIDE.md) | 使用者 | 启动与访问、PWA / 手机使用、入库、库存维护、出库、撤销、导入导出与备份、多端同步与 OAuth 直登、设置、常见问题 |
-| [架构与同步协议](docs/ARCHITECTURE.md) | 开发者 / 维护者 | 系统结构、数据模型、库存规则、同步协议、Git 代理与 OAuth、服务端 API、安全模型、独立软件封装、测试分层 |
+| [用户指南](docs/USER_GUIDE.md) | 使用者 | 启动与访问、PWA / 手机使用、入库、库存维护、出库、撤销、导入导出与备份、多端同步与 OAuth 直登、团队服务器、设置、常见问题 |
+| [架构与同步协议](docs/ARCHITECTURE.md) | 开发者 / 维护者 | 系统结构、数据模型、库存规则、同步协议、Git 代理与 OAuth、团队服务器存储、服务端 API、安全模型、独立软件封装、测试分层 |
 | [独立软件发布说明](docs/RELEASE.md) | 使用者 / 发布者 | 安装与运行、签名与分发、从源码构建、联调自动化与发布注意事项 |
 | [文档中心](docs/README.md) | 所有人 | 阅读路径、文档清单、截图索引与术语表 |
 
 ## 已知限制与注意事项
 
-1. **数据存储与备份**：所有库存、流水、设置、同步令牌与口令都在各端本地，没有中心数据库。Web 为浏览器站点 IndexedDB（换浏览器、清除站点数据或隐私模式会得到新工作区）；Windows 桌面为 `%APPDATA%\LanStock`，Linux 桌面为 `~/.config/LanStock`；Android 为应用私有 WebView 存储（`allowBackup=false`，卸载或清除应用数据会删除）。请定期在「数据中心」导出完整备份；备份不包含同步令牌与口令，恢复后再同步可能与云端历史流水合并。详见[用户指南 §1](docs/USER_GUIDE.md#1-开始之前)与 [§6](docs/USER_GUIDE.md#6-数据中心)。
-2. **立创数据来源**：搜索接口与商品详情页是公开页面 / 接口，不是官方开放平台 API，可能调整、限流或变更字段；应用已做缓存、输入校验与中文错误提示。数据仅供参考，价格 / 库存 / 参数以立创官方页面为准，不提供历史价格趋势。
-3. **多端同步与 OAuth**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 17.1+，GitHub 需在 OAuth App 中启用 Device Flow），需要公开的 Client ID，不需要 Client Secret；Gitee 使用个人访问令牌。OAuth 令牌当前不自动刷新，过期或被撤销后需重新授权或改用访问令牌。企业自建 GitLab、Gitee 企业版暂不支持。
-4. **平台范围与兼容性**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面包需要常见图形桌面库，若系统禁用非特权用户命名空间可能需要处理 `chrome-sandbox` 权限。Android 需 8.0+；不同厂商 WebView、无相机设备或系统打印 / 文件保存行为可能存在差异，可改用图片识别、粘贴内容或「数据中心」导出备份。
-5. **签名、分发与更新**：Windows / Linux 桌面包未做商业代码签名（可能触发 SmartScreen）；Android 正式 APK 使用首次构建时生成的本地发布密钥自签名，仅可安装 / 升级同签名包；未上架应用商店，不提供自动更新。升级 Android 前请妥善保管 `android/keystore/lanstock-release.jks` 与 `android/keystore.properties`（两者均被 Git 忽略，不应提交）。
-6. **安全与部署**：本地优先意味着设备本身的安全决定数据安全。桌面内嵌服务仅绑定 `127.0.0.1` 随机端口，并使用每次启动随机生成的访问令牌；Renderer 开启 `contextIsolation` 与沙箱。若将 Web 服务部署到公网，应置于 HTTPS 反向代理与访问控制之后。详见[架构说明 §5](docs/ARCHITECTURE.md#5-安全与威胁模型)。
-7. **规模与非目标**：订单单次最多 500 行，BOM / 批量出库最多 1,000 行，库存导入最多 10,000 行；数万条流水的较大工作区会明显增加加解密与推送耗时。应用不执行采购下单、支付、收货、发票动作，不保存立创账号密码，也不抓取个人订单接口（订单通过导出文件 / 粘贴导入）。
+1. **数据存储与备份**：本地模式下，库存、流水、设置、同步令牌与口令都在各端本地，没有中心数据库。Web 为浏览器站点 IndexedDB（换浏览器、清除站点数据或隐私模式会得到新工作区）；Windows 桌面为 `%APPDATA%\LanStock`，Linux 桌面为 `~/.config/LanStock`；Android 为应用私有 WebView 存储（`allowBackup=false`，卸载或清除应用数据会删除）。团队服务器模式下，库存与流水保存在服务器的 `LANSTOCK_STORAGE_DIR` 中，本机只保留缓存。请定期在「数据中心」导出完整备份；备份不包含同步令牌、团队访问令牌与口令。详见[用户指南 §1](docs/USER_GUIDE.md#1-开始之前)与 [§6](docs/USER_GUIDE.md#6-数据中心)。
+2. **团队服务器模式**：需要自行部署并维护 LanStock 服务与 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 保存在服务器存储目录，**不提供端到端加密**，安全性依赖访问令牌、HTTPS / VPN 与服务器磁盘权限；一个服务器对应一个团队工作区，以单进程运行。该模式与 Git 多端同步互斥，并会禁用本机清空、恢复备份与演示数据；退出后本机缓存保留为本地库存。服务器的存储目录备份由管理员负责。
+3. **立创数据来源**：搜索接口与商品详情页是公开页面 / 接口，不是官方开放平台 API，可能调整、限流或变更字段；应用已做缓存、输入校验与中文错误提示。数据仅供参考，价格 / 库存 / 参数以立创官方页面为准，不提供历史价格趋势。
+4. **Git 多端同步与 OAuth**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 17.1+，GitHub 需在 OAuth App 中启用 Device Flow），需要公开的 Client ID，不需要 Client Secret；Gitee 使用个人访问令牌。OAuth 令牌当前不自动刷新，过期或被撤销后需重新授权或改用访问令牌。企业自建 GitLab、Gitee 企业版暂不支持。
+5. **平台范围与兼容性**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面包需要常见图形桌面库，若系统禁用非特权用户命名空间可能需要处理 `chrome-sandbox` 权限。Android 需 8.0+；不同厂商 WebView、无相机设备或系统打印 / 文件保存行为可能存在差异，可改用图片识别、粘贴内容或「数据中心」导出备份。
+6. **签名、分发与更新**：Windows / Linux 桌面包未做商业代码签名（可能触发 SmartScreen）；Android 正式 APK 使用首次构建时生成的本地发布密钥自签名，仅可安装 / 升级同签名包；未上架应用商店，不提供自动更新。升级 Android 前请妥善保管 `android/keystore/lanstock-release.jks` 与 `android/keystore.properties`（两者均被 Git 忽略，不应提交）。
+7. **安全与部署**：本地模式下设备本身的安全决定数据安全；团队服务器模式下服务器与访问令牌的安全决定团队数据安全。桌面内嵌服务仅绑定 `127.0.0.1` 随机端口，并使用每次启动随机生成的访问令牌；Renderer 开启 `contextIsolation` 与沙箱。若将 Web 服务部署到公网，应置于 HTTPS 反向代理与访问控制之后；团队服务器模式建议使用 HTTPS / VPN，并限制 `LANSTOCK_STORAGE_DIR` 的访问权限。详见[架构说明 §5](docs/ARCHITECTURE.md#5-安全与威胁模型)。
+8. **规模与非目标**：订单单次最多 500 行，BOM / 批量出库最多 1,000 行，库存导入最多 10,000 行；数万条流水的较大工作区会明显增加加解密、推送与服务器快照保存耗时（单次请求体上限 25 MB）。应用不执行采购下单、支付、收货、发票动作，不保存立创账号密码，也不抓取个人订单接口（订单通过导出文件 / 粘贴导入）。
 
 ---
 
