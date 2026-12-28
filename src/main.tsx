@@ -12,6 +12,8 @@ import { ConfirmProvider } from '@/context/ConfirmContext';
 import { AppProvider } from '@/context/AppContext';
 import { ServerStorageProvider } from '@/context/ServerStorageContext';
 import { SyncProvider } from '@/context/SyncContext';
+import { AndroidBackHandler } from '@/components/layout/AndroidBackHandler';
+import { ANDROID_BACK_EVENT } from '@/lib/android-back';
 
 const target = import.meta.env.VITE_TARGET ?? 'web';
 const isNativeShell = target === 'android' || target === 'electron';
@@ -24,11 +26,11 @@ async function bootstrap(): Promise<void> {
     // 仅在 Android 构建中加载并安装原生 API 桥；Web/桌面版本不会下载这段代码。
     const { installAndroidBridge } = await import('./lib/native/android-bridge');
     installAndroidBridge();
-    // Android 硬件返回键：优先回退 WebView 历史，已在根页面时退出应用。
+    // Android 硬件返回键：交给路由层的层级返回处理器处理。
     const { App } = await import('@capacitor/app');
-    void App.addListener('backButton', ({ canGoBack }) => {
-      if (canGoBack && window.history.length > 1) window.history.back();
-      else void App.exitApp();
+    void App.addListener('backButton', () => {
+      // 路由与覆盖层的返回规则统一由 AndroidBackHandler 处理。
+      window.dispatchEvent(new Event(ANDROID_BACK_EVENT));
     });
   }
   if (!isNativeShell) registerSW({ immediate: true });
@@ -36,6 +38,7 @@ async function bootstrap(): Promise<void> {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <Router>
+        <AndroidBackHandler />
         <ToastProvider>
           <ConfirmProvider>
             <AppProvider>

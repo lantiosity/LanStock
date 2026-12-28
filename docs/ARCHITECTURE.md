@@ -383,6 +383,7 @@ for attempt in 1..3:
   - `GET /api/git/oauth/status`、`POST /api/git/oauth/start`、`POST /api/git/oauth/poll`、`POST /api/git/oauth/refresh`。
   `GET /api/system/identity` 调用 `SystemIdentity` 原生插件返回设备名与系统用户名，插件不可用时静默返回 `available:false`，不影响启动。`installAndroidBridge()` 在渲染 React 前替换 `window.fetch`，只接管同源 `/api`（`https://localhost/api/*`），其它请求原样交给 WebView。错误统一为 `{ error: { code, message } }`，不泄露令牌。因直接复用 `server/git.ts`，三平台协议、加密前合并、冲突重试与桌面/Web 完全一致。
 - **浏览器授权页**：Android 发起设备授权后先展示设备码并提示复制，不自动拉起浏览器；用户手动点击「打开授权页面」后才通过 `@capacitor/browser` 的 `Browser.open` 打开 GitHub/GitLab 官方授权页（不用 WebView 内嵌登录），移动浏览器同样不自动打开新页面。Web/桌面保持自动使用 `window.open` / Electron 外部浏览器；授权完成后回到应用自动轮询换令牌。Android 发布构建把内置 Client ID 编入延迟加载的桥接 chunk，界面不读取也不展示该值。
+- **硬件返回键**：`src/main.tsx` 监听 `@capacitor/app` 的 `backButton` 并派发 `lanstock:android-back` 事件；`AndroidBackHandler` 与 `src/lib/android-back.ts` 统一决策：存在打开的 Radix 对话框/抽屉/菜单时派发 `Escape` 关闭最上层；否则按路由层级导航——`/inbound/*` → `/inbound`、`/outbound/*` → `/outbound`，其余非首页页面 → `/`，首页再返回则派发 `lanstock:android-back-exit` 并调用 `App.exitApp()`。该逻辑不读取 `window.history`，因此不会回到任意上一访问页面。
 - **可移植性改造**：`server/git.ts` 的 `decodeBase64Utf8` 改为 `atob` + `TextDecoder`，不再依赖 Node `Buffer`；`server/lcsc.ts` 本就只依赖标准 `fetch` / `AbortController` / `URL` 与注入的 `fetchImpl`。Android 生产构建不设置任何 Git 基址覆盖，所有请求直连官方 API。
 - **权限与清单**：`INTERNET`、`CAMERA`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。
 - **构建与签名**：`scripts/build-android.mjs` 串联图标生成 → Vite（android 模式）→ `cap sync android` → `./gradlew assembleRelease` → 复制并 `apksigner` 校验。首次构建用 `keytool` 生成 RSA 2048 / PKCS12 发布密钥与随机口令，保存在被 Git 忽略的 `android/keystore/` 与 `android/keystore.properties`。R8 开启。
@@ -398,7 +399,7 @@ for attempt in 1..3:
 | --- | --- | --- | --- |
 | 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据、系统身份回退/旧默认迁移/自定义保留 |
 | 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、OAuth 设备授权开始/轮询/刷新/错误映射/Client ID 优先级/内置默认/超时、系统身份接口与本机回环/代理防护、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
-| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、默认设备名/用户名自动获取与手动修改保留、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索 |
+| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、默认设备名/用户名自动获取与手动修改保留、Android 返回键层级导航与覆盖层关闭、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索 |
 | 团队服务器存储 | Vitest（临时文件目录 / 内存传输）与 Playwright（独立临时服务器） | `tests/server/storage.test.ts`、`tests/unit/server-storage.test.ts`、`tests/e2e/serverStorage.spec.ts` | 服务端持久化、令牌认证、乐观锁并发冲突、原子写与损坏保护、格式 / 演示数据校验、路由与 CORS；客户端合并重试、拉取不丢失本地改动、清除本地数据后从服务器恢复、本地破坏性操作保护、与 Git 同步互斥、退出回本地模式 |
 | 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、系统身份桥接与失败回退、立创搜索/详情参数、Git 验证与文件读取、OAuth 状态/开始/轮询/刷新、内置默认与显式覆盖、令牌自动续期、手机端手动打开策略、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
 | 桌面打包后运行 | Electron 打包应用 / 解压产物运行 | 人工与脚本检查（流程见 `docs/RELEASE.md`） | 打包应用启动、在线立创搜索、演示数据写入与重启持久化；其他架构检查二进制与归档结构 |
