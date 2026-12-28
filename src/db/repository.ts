@@ -37,6 +37,7 @@ import {
 } from '@/lib/inventory';
 import { shortCode, uid } from '@/lib/utils';
 import { METHOD_LABELS, STORAGE_KEYS } from '@/lib/constants';
+import { mergeCategory, normalizeCategory } from '@/lib/category';
 import {
   detectSystemIdentity,
   guessDeviceName,
@@ -646,8 +647,7 @@ export class InventoryRepository {
             brand: existing.brand || clampText(rawInput.brand, 80),
             pkg: nextPkg,
             category:
-              existing.category ||
-              clampText(rawInput.category, 30) ||
+              mergeCategory(existing.category, rawInput.category) ||
               inferCategory({ description: desc, mpn: nextMpn, pkg: nextPkg }),
             description: desc,
             params: { ...cleanParams(rawInput.params), ...existing.params },
@@ -684,7 +684,7 @@ export class InventoryRepository {
             mpn: initialMpn,
             brand: clampText(rawInput.brand, 80),
             pkg,
-            category: clampText(rawInput.category, 30) || inferCategory({ description, mpn: initialMpn, pkg }),
+            category: normalizeCategory(rawInput.category) || inferCategory({ description, mpn: initialMpn, pkg }),
             description,
             params: cleanParams(rawInput.params),
             datasheetUrl: safeUrl(rawInput.datasheetUrl),
@@ -917,7 +917,7 @@ export class InventoryRepository {
         if (patch.mpn !== undefined) candidate.mpn = normMpn(patch.mpn);
         if (patch.brand !== undefined) candidate.brand = clampText(patch.brand, 80);
         if (patch.pkg !== undefined) candidate.pkg = clampText(patch.pkg, 80);
-        if (patch.category !== undefined) candidate.category = clampText(patch.category, 30);
+        if (patch.category !== undefined) candidate.category = normalizeCategory(patch.category);
         if (patch.description !== undefined) candidate.description = clampText(patch.description, 500);
         if (patch.params !== undefined) candidate.params = cleanParams(patch.params);
         if (patch.datasheetUrl !== undefined) {
@@ -1149,7 +1149,7 @@ export class InventoryRepository {
           if (existing) {
             const candidate: Item = { ...existing };
             let metaChanged = false;
-            const setText = (key: 'brand' | 'pkg' | 'category' | 'description' | 'supplier' | 'notes', value: string, max: number, multiline = false) => {
+            const setText = (key: 'brand' | 'pkg' | 'description' | 'supplier' | 'notes', value: string, max: number, multiline = false) => {
               const v = clampText(value, max, multiline);
               if (v && candidate[key] !== v) {
                 candidate[key] = v;
@@ -1166,7 +1166,11 @@ export class InventoryRepository {
             }
             setText('brand', row.brand, 80);
             setText('pkg', row.pkg, 80);
-            setText('category', row.category, 30);
+            const nextCategory = mergeCategory(candidate.category, row.category);
+            if (nextCategory && candidate.category !== nextCategory) {
+              candidate.category = nextCategory;
+              metaChanged = true;
+            }
             setText('description', row.description, 500);
             setText('supplier', row.supplier, 60);
             setText('notes', row.notes, 2000, true);
@@ -1236,7 +1240,7 @@ export class InventoryRepository {
               mpn: initialMpn,
               brand: clampText(row.brand, 80),
               pkg: clampText(row.pkg, 80),
-              category: clampText(row.category, 30) || inferCategory({ description: row.description, mpn: initialMpn, pkg: row.pkg }),
+              category: normalizeCategory(row.category) || inferCategory({ description: row.description, mpn: initialMpn, pkg: row.pkg }),
               description: clampText(row.description, 500),
               params: {},
               datasheetUrl: safeUrl(row.datasheetUrl),
@@ -1352,7 +1356,7 @@ export class InventoryRepository {
               candidate.mpn = mpn;
               changed = true;
             }
-            const assign = (key: 'brand' | 'pkg' | 'category' | 'description' | 'supplier' | 'notes', value: string, max: number) => {
+            const assign = (key: 'brand' | 'pkg' | 'description' | 'supplier' | 'notes', value: string, max: number) => {
               const v = clampText(value, max, key === 'notes');
               if (v && candidate[key] !== v) {
                 candidate[key] = v;
@@ -1361,7 +1365,11 @@ export class InventoryRepository {
             };
             assign('brand', row.brand, 80);
             assign('pkg', row.pkg, 80);
-            assign('category', row.category, 30);
+            const nextCategory = mergeCategory(candidate.category, row.category);
+            if (nextCategory && candidate.category !== nextCategory) {
+              candidate.category = nextCategory;
+              changed = true;
+            }
             assign('description', row.description, 500);
             assign('supplier', row.supplier, 60);
             assign('notes', row.notes, 2000);
@@ -1413,7 +1421,7 @@ export class InventoryRepository {
               mpn: initialMpn,
               brand: clampText(row.brand, 80),
               pkg: clampText(row.pkg, 80),
-              category: clampText(row.category, 30) || inferCategory({ description: row.description, mpn: initialMpn, pkg: row.pkg }),
+              category: normalizeCategory(row.category) || inferCategory({ description: row.description, mpn: initialMpn, pkg: row.pkg }),
               description: clampText(row.description, 500),
               params: {},
               datasheetUrl: safeUrl(row.datasheetUrl),

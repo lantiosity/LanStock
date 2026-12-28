@@ -42,7 +42,7 @@ export const INVENTORY_EXPORT_COLUMNS: ExportColumn<InventoryExportRecord>[] = [
   { key: 'mpn', header: '型号', width: 24 },
   { key: 'brand', header: '品牌', width: 18 },
   { key: 'pkg', header: '封装', width: 16 },
-  { key: 'category', header: '分类', width: 12 },
+  { key: 'category', header: '分类', width: 22 },
   { key: 'description', header: '描述', width: 36, wrap: true },
   { key: 'stock', header: '库存数量', width: 12, numFmt: '#,##0' },
   { key: 'unitCost', header: '库存单价(¥)', width: 14, numFmt: '0.0000' },

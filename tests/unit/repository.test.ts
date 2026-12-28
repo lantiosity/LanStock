@@ -429,4 +429,60 @@ describe('仓储：盘点、编辑、归档与导入', () => {
     expect(left).toHaveLength(1);
     expect(left[0].lcscCode).toBe('C8734');
   });
+
+  it('分类合并优先保留立创细分类目，并支持最长 60 字的类目名称', async () => {
+    const repo = setup();
+    await repo.init();
+    const first = await repo.inbound([baseInput({ lcscCode: 'C7593', mpn: 'NE555DR', category: '集成电路' })], {
+      method: 'lcsc',
+      actor: '测试员'
+    });
+    expect(first.results[0].item.category).toBe('集成电路');
+
+    // 立创类目替换旧版粗分类。
+    const second = await repo.inbound([baseInput({ lcscCode: 'C7593', mpn: 'NE555DR', category: '555定时器/计时器', qty: 1 })], {
+      method: 'lcsc',
+      actor: '测试员'
+    });
+    expect(second.results[0].created).toBe(false);
+    expect(second.results[0].item.category).toBe('555定时器/计时器');
+
+    // 后续粗分类入库不会覆盖已经保存的立创细分类目。
+    const third = await repo.inbound([baseInput({ lcscCode: 'C7593', mpn: 'NE555DR', category: '电源', qty: 1 })], {
+      method: 'order',
+      actor: '测试员'
+    });
+    expect(third.results[0].item.category).toBe('555定时器/计时器');
+
+    // 元数据导入同样用细分类目替换粗分类，并忽略反向的粗分类覆盖。
+    await repo.inbound([baseInput({ lcscCode: 'C20628883', mpn: 'AMS1117-3.3', category: '电源' })], {
+      method: 'lcsc',
+      actor: '测试员'
+    });
+    await repo.importRows(
+      [importRow({ lcscCode: 'C20628883', mpn: 'AMS1117-3.3', category: '线性稳压器(LDO)', qty: 0, location: 'A-01', batch: '', unitCost: 0 })],
+      'metadata',
+      { actor: '测试员' }
+    );
+    let regulator = (await repo.db.items.toArray()).find((i) => i.mpn === 'AMS1117-3.3')!;
+    expect(regulator.category).toBe('线性稳压器(LDO)');
+    await repo.importRows(
+      [importRow({ lcscCode: 'C20628883', mpn: 'AMS1117-3.3', category: '电源', qty: 0, location: 'A-01', batch: '', unitCost: 0 })],
+      'metadata',
+      { actor: '测试员' }
+    );
+    regulator = (await repo.db.items.toArray()).find((i) => i.mpn === 'AMS1117-3.3')!;
+    expect(regulator.category).toBe('线性稳压器(LDO)');
+
+    // 超长类目统一截断到 60 字，常见立创类目完整保留。
+    const longCategory = '超长立创类目'.repeat(12);
+    await repo.importRows(
+      [importRow({ lcscCode: 'C99999', mpn: 'LONG-CATEGORY', category: longCategory, qty: 0, location: 'A-01', batch: '', unitCost: 0 })],
+      'metadata',
+      { actor: '测试员' }
+    );
+    const longItem = (await repo.db.items.toArray()).find((i) => i.mpn === 'LONG-CATEGORY')!;
+    expect(longItem.category).toHaveLength(60);
+    expect(longItem.category).toBe(longCategory.slice(0, 60));
+  });
 });

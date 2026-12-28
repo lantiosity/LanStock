@@ -256,7 +256,7 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
     setPrinting(true);
     try {
       await printItemLabels([item]);
-      toast.success('已打开标签打印窗口', '共 1 张标签；在打印对话框中选择打印机或另存为 PDF。');
+      toast.success('已生成 1 张物料标签', '请在系统打印对话框中选择打印机，或另存为 PDF。');
     } catch (err) {
       toast.error('无法打印标签', err instanceof Error ? err.message : '请允许 LanStock 打开弹出窗口后重试');
     } finally {
@@ -501,7 +501,14 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
                 <Input id="edit-pkg" value={form.pkg} onChange={(e) => setField('pkg', e.target.value)} placeholder="例如 0603 / LQFP-48" />
               </Field>
               <Field label="分类" htmlFor="edit-cat">
-                <Input id="edit-cat" list="item-category-options" value={form.category} onChange={(e) => setField('category', e.target.value)} />
+                <Input
+                  id="edit-cat"
+                  list="item-category-options"
+                  value={form.category}
+                  maxLength={60}
+                  placeholder="例如 贴片电阻 / 单片机(MCU/MPU/SOC)"
+                  onChange={(e) => setField('category', e.target.value)}
+                />
                 <datalist id="item-category-options">
                   {ITEM_CATEGORIES.map((c) => <option key={c} value={c} />)}
                 </datalist>

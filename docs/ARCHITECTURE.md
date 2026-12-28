@@ -110,6 +110,8 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 
 ### 2.3 入库来源
 
+- 立创类目标签：`server/lcsc.ts` 将立创搜索接口的 `catalogName` 写入 `LcscProduct.category`（旧 HTML 上游使用 `productType`）；`src/lib/lcsc.ts` 的 `lcscCategoryOf` 直接返回该原始类目并限制为 60 字，仅当上游缺失类目时才回退 `inferCategory`。手动入库（带出资料）与扫码入库（`runLookup`）都把结果写入 `category`，搜索卡片、详情、库存筛选、移动卡片与标签打印统一显示该标签。
+- 分类家族与图标：`src/lib/category.ts` 定义 `categoryFamily`（电阻 / 电容 / 电感 / 二极管 / 三极管 / 集成电路 / 连接器 / 传感器 / 电源 / 晶振 / 开发板 / 结构件 / 其他）以及 `normalizeCategory`、`mergeCategory`；`ItemGlyph` 与仪表盘 `categoryColor` 按家族匹配真实立创类目（如「单片机(MCU/MPU/SOC)」「555定时器/计时器」→ IC，「NTC热敏电阻」→ 电阻，「隔离电源模块」→ 电源，「WiFi模块」→ 开发板）。仓储写入时把分类限制为 60 字；`mergeCategory` 允许立创细分类目替换旧粗分类，同时阻止粗分类覆盖已有细分类目。
 - 订单解析（`src/lib/parsers/orders.ts`）：在表头前 40 行内按别名计分定位表头；支持中文 / 英文列名、元数据行中的订单号与日期、金额 ÷ 数量反推单价、忽略小计 / 合计行；无表头时逐行文本兜底。
 - 二维码解析（`src/lib/parsers/qr.ts`）：`lanstock://item/<id>`、`LANSTOCK:ITEM:<id>`、立创 URL、纯 C 编号、标准 JSON、`{key:value,...}`（兼容值内含逗号）、`pc=…;qty=…` 键值文本。
 - 订单去重：`orderKey = 订单号 || "FILE-" + shortHash(源文件字节/粘贴文本)`；`sourceKey = order:<orderKey>:<行号>:<编号或型号>`。有效入库单（未被冲正）的 `sourceKey` 集合用于预览标记与写入时拦截。
@@ -148,6 +150,13 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 ├─ start-lanstock.*            一键启动脚本（Windows / PowerShell / Shell）
 └─ Dockerfile、docker-compose.yml
 ```
+
+### 2.7 标签打印
+
+- 文档生成：`src/lib/labels.ts` 的 `buildItemLabelsHtml` 生成自包含 HTML（`@page { size: A4 portrait; margin: 8mm; }`，两列 95 × 40 mm 标签）；二维码以 `lanstock://item/<id>` 生成 PNG data URL 内嵌；字段全部经 `escapeHtml` 转义。标签右上角类目标签最多 2 行自适应换行，型号最多 2 行，打印样式隐藏预览工具栏与页眉并禁止标签跨页拆分。
+- Web / 桌面：`printItemLabels` 在用户点击时同步调用 `window.open('', '_blank', ...)` 打开标签预览窗口（Electron 主进程允许该 `about:blank` 本地窗体），写入文档后自动触发 `window.print()`；窗口顶部保留打印 / 另存为 PDF 按钮，关闭自动打印时仍可手动打印；弹窗被拦截时返回中文错误。
+- Android：`printItemLabels` 针对 `VITE_TARGET=android` 生成 `native-print` 文档，通过动态注册的 `@capacitor/core` 插件 `LabelPrinter.printHtml` 传入 `android/app/src/main/java/cn/lanstock/app/LabelPrinterPlugin.java`。原生插件在离屏 WebView（禁用 JS，A4 可打印区域宽度 733 CSS px）加载 HTML，等待 `onPageFinished` 后调用 `PrintManager.print` 与 `WebView.createPrintDocumentAdapter`，以 ISO A4、彩色模式打开系统打印预览（可另存为 PDF），不依赖 WebView 不支持的多窗口 / `window.print`；插件在 `MainActivity` 注册并在销毁时清理 WebView。
+- 测试：`tests/unit/labels.test.ts` 覆盖 A4 双列文档、类目与 HTML 转义、native-print 模式、空列表 / 二维码数量校验、Android 原生分支与 Web 预览窗口顺序；`tests/e2e/ux.spec.ts` 验证弹窗二维码、型号、类目标签、尺寸工具栏与打印媒体隐藏；Android 联调包在模拟器上验证点击打印会进入 `com.android.printspooler/.ui.PrintActivity` 并生成打印任务。
 
 ## 3. 同步协议
 
@@ -396,6 +405,7 @@ for attempt in 1..3:
 - **外部链接**：`src/lib/external-browser.ts` 的 `openExternalPage` 统一打开外部页面并校验仅允许 HTTP(S) URL：Android 使用 `@capacitor/browser` 的 `Browser.open`，Web / 桌面使用 `window.open`（桌面再由 Electron 主进程 `setWindowOpenHandler` 交给系统浏览器）。同步页的 GitHub App 安装链接、OAuth 帮助 / 授权页链接、访问令牌创建链接与已连接仓库链接均通过该函数打开；Android 点击 GitHub App 安装链接会直接拉起系统浏览器而不是在应用 WebView 内导航，打开失败时提示用户复制链接。Capacitor 插件代理会把任意属性访问（包括 `then`）当作原生方法调用，因此必须先 `await import('@capacitor/browser')` 取得模块，再读取 `Browser` 并调用 `open`；不能把 `Browser` 代理本身作为 Promise 链的返回值 `await`（否则触发 `Browser.then() is not implemented on android`，点击表现为无响应）。
 - **移动端安全区**：`index.html` 使用 `viewport-fit=cover`；`capacitor.config.json` 配置 `SystemBars` 采用 `native` 安全区处理、`initialViewportFitValueHint: cover` 与 `LIGHT` 深色状态栏图标，兼容 WebView 140+ 的边到边 `env(safe-area-inset-*)` 与旧版 WebView 的原生内边距。全局样式以 `--safe-top / --safe-bottom` 映射安全区：`.app-shell` 顶部避让，`.app-status-bar-scrim` 固定遮住状态栏区域防止滚动内容透出；顶栏、侧栏、Toast、抽屉、弹窗、全局搜索面板、移动端底部导航与更多面板分别避让安全区，Web / 桌面无安全区时变量为 `0px`，不改变原布局。
 - **硬件返回键**：`src/main.tsx` 监听 `@capacitor/app` 的 `backButton` 并派发 `lanstock:android-back` 事件；`AndroidBackHandler` 与 `src/lib/android-back.ts` 统一决策：存在打开的 Radix 对话框/抽屉/菜单时派发 `Escape` 关闭最上层；否则按路由层级导航——`/inbound/*` → `/inbound`、`/outbound/*` → `/outbound`，其余非首页页面 → `/`，首页再返回则派发 `lanstock:android-back-exit` 并调用 `App.exitApp()`。该逻辑不读取 `window.history`，因此不会回到任意上一访问页面。
+- **系统打印**：`LabelPrinterPlugin` 在 `MainActivity` 注册；标签打印走 `PrintManager` 系统服务，不使用弹窗或 `@capacitor/browser`。
 - **可移植性改造**：`server/git.ts` 的 `decodeBase64Utf8` 改为 `atob` + `TextDecoder`，不再依赖 Node `Buffer`；`server/lcsc.ts` 本就只依赖标准 `fetch` / `AbortController` / `URL` 与注入的 `fetchImpl`。Android 生产构建不设置任何 Git 基址覆盖，所有请求直连官方 API。
 - **权限与清单**：`INTERNET`、`CAMERA`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。
 - **构建与签名**：`scripts/build-android.mjs` 串联图标生成 → Vite（android 模式）→ `cap sync android` → `./gradlew assembleRelease` → 复制并 `apksigner` 校验。首次构建用 `keytool` 生成 RSA 2048 / PKCS12 发布密钥与随机口令，保存在被 Git 忽略的 `android/keystore/` 与 `android/keystore.properties`。R8 开启。

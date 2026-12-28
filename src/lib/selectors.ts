@@ -2,6 +2,7 @@ import type { Item, Movement, Operation } from '@/types';
 import { getReversedOperationIds, isActiveItem, itemStockState } from './inventory';
 import { localDateKey, startOfDay } from './format';
 import { roundCost } from './normalize';
+import { categoryFamily, type CategoryFamily } from './category';
 
 export function activeItemsOf(items: Item[]): Item[] {
   return items.filter(isActiveItem);
@@ -152,24 +153,24 @@ export function categoryStats(items: Item[]): CategoryStat[] {
     .sort((a, b) => b.value - a.value || b.skuCount - a.skuCount);
 }
 
-const CATEGORY_COLORS: Record<string, string> = {
-  集成电路: '#1F6F5C',
-  电阻: '#D89B3A',
-  电容: '#4A89A8',
-  连接器: '#7A6BB5',
-  二极管: '#C96A51',
-  电源: '#4F9A78',
-  开发板: '#3F8E88',
-  晶振: '#8A94A6',
-  三极管: '#B67D3B',
-  传感器: '#9A6AAE',
-  电感: '#7B86C9',
-  结构件: '#9C8F7A',
-  其他: '#B9B4A8'
+const CATEGORY_COLORS: Record<CategoryFamily, string> = {
+  resistor: '#D89B3A',
+  capacitor: '#4A89A8',
+  inductor: '#7B86C9',
+  diode: '#C96A51',
+  transistor: '#B67D3B',
+  ic: '#1F6F5C',
+  connector: '#7A6BB5',
+  sensor: '#9A6AAE',
+  power: '#4F9A78',
+  crystal: '#8A94A6',
+  board: '#3F8E88',
+  structure: '#9C8F7A',
+  other: '#B9B4A8'
 };
 
 export function categoryColor(category: string): string {
-  return CATEGORY_COLORS[category] ?? '#B9B4A8';
+  return CATEGORY_COLORS[categoryFamily(category)];
 }
 
 export type OperationView = {

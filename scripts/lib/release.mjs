@@ -156,6 +156,7 @@ function buildVersionReadme(manifest) {
     '- Android 外部链接：在独立应用中点击 GitHub App 安装、OAuth 帮助/授权页、访问令牌创建与仓库等外部链接时，直接通过系统浏览器打开，不在应用 WebView 内加载。',
     '- 移动端安全区：Android 顶栏、页面内容、Toast、抽屉与底部导航自动避让系统状态栏 / 通知栏和手势导航区域，避免顶部内容被系统区域遮挡。',
     '- 主题与关于：内置森林绿、海湾蓝、紫罗兰、赤陶橙四套主题配色，支持浅色、深色与跟随系统显示模式；偏好仅保存在当前设备。新增「关于 LanStock」页面，展示版本、核心能力、技术栈与数据隐私说明。',
+    '- 元件分类与标签打印：元件分类标签直接采用立创商城原始类目名称（缺失时回退推断）；标签打印采用 A4 双列 95 × 40 mm 版式，支持 Web / 桌面打印预览与 Android 系统打印服务（可另存为 PDF），长类目自动换行。',
     '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令。发布构建内置公开的 OAuth Client ID：GitHub 使用仅申请 Contents 读写、Repository creation 读写与 Metadata 只读的 GitHub App（仅能访问安装时选择的仓库，过期令牌自动续期）；GitLab OAuth 仍使用账号级的 `api` scope，需要按项目最小权限时可改用 Fine-grained PAT。远端同步文件使用 AES-256-GCM 端到端加密。也可将库存集中保存在自定义 LanStock 团队服务器（访问令牌保护，不启用端到端加密），详见源码仓库 `docs/USER_GUIDE.md`。',
     '- 分发与更新：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架、商业桌面签名或自动更新。',
     '- 完整说明、构建方法与已知限制见源码仓库 `docs/RELEASE.md`。',

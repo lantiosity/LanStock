@@ -29,10 +29,10 @@ import { Field, Input, Select, Textarea } from '@/components/ui/Field';
 import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { QrScanner } from '@/components/inbound/QrScanner';
 import { ITEM_CATEGORIES, METHOD_LABELS } from '@/lib/constants';
-import { lookupLcsc } from '@/lib/lcsc';
+import { lcscCategoryOf, lookupLcsc } from '@/lib/lcsc';
 import { parseQrPayload } from '@/lib/parsers/qr';
 import { getReversedOperationIds, findExistingItem, itemStockState } from '@/lib/inventory';
-import { inferCategory, normCode, normMpn, parseMoney, parseQty } from '@/lib/normalize';
+import { normCode, normMpn, parseMoney, parseQty } from '@/lib/normalize';
 import {
   formatDateTime,
   formatMoney,
@@ -168,11 +168,7 @@ export default function ScanInbound() {
       }
       const qty = parseQty(base.qtyInput) ?? 1;
       const tierPrice = tierPriceFor(product.priceTiers, qty, product.price);
-      const inferred = inferCategory({
-        description: `${product.category} ${product.description}`,
-        mpn: product.mpn || base.mpn,
-        pkg: product.pkg
-      });
+      const inferred = lcscCategoryOf(product);
       setPending((prev) => {
         if (!prev || prev.raw !== base.raw) return prev;
         return {
@@ -779,6 +775,9 @@ export default function ScanInbound() {
                         disabled={pending.lookupStatus === 'loading' || Boolean(pending.duplicate)}
                       >
                         <option value="">自动推断</option>
+                        {pending.category && !(ITEM_CATEGORIES as readonly string[]).includes(pending.category) && (
+                          <option value={pending.category}>{pending.category}</option>
+                        )}
                         {ITEM_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
                       </Select>
                     </Field>

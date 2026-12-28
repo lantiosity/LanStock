@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/Badge';
 import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { StockStatusBadge } from '@/components/ui/StockStatusBadge';
 import { ITEM_CATEGORIES } from '@/lib/constants';
-import { lookupLcsc } from '@/lib/lcsc';
+import { lcscCategoryOf, lookupLcsc } from '@/lib/lcsc';
 import { applyStockCost } from '@/lib/cost';
 import { formatMoney, formatNumber, formatUnitPrice } from '@/lib/format';
 import { findExistingItem, itemStockState } from '@/lib/inventory';
@@ -69,6 +69,7 @@ export default function ManualInbound() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [lookupProduct, setLookupProduct] = useState<LcscProduct | null>(null);
+  const [categoryEdited, setCategoryEdited] = useState(false);
 
   const set = (key: keyof FormState, value: string) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -120,7 +121,7 @@ export default function ManualInbound() {
         mpn: product.mpn || f.mpn,
         brand: product.brand || f.brand,
         pkg: product.pkg || f.pkg,
-        category: f.category || '',
+        category: categoryEdited && f.category ? f.category : lcscCategoryOf(product),
         description: product.description || f.description,
         unitCost: f.unitCost === '0' || f.unitCost === '' ? String(product.price ?? 0) : f.unitCost,
         moq: f.moq || (product.moq ? String(product.moq) : ''),
@@ -298,8 +299,18 @@ export default function ManualInbound() {
               <Input id="manual-pkg" value={form.pkg} onChange={(e) => set('pkg', e.target.value)} placeholder="例如 0603 / LQFP-48" />
             </Field>
             <Field label="分类" htmlFor="manual-category" hint={form.category ? undefined : `留空将自动识别为「${inferredCategory}」`}>
-              <Select id="manual-category" value={form.category} onChange={(e) => set('category', e.target.value)}>
+              <Select
+                id="manual-category"
+                value={form.category}
+                onChange={(e) => {
+                  set('category', e.target.value);
+                  setCategoryEdited(Boolean(e.target.value));
+                }}
+              >
                 <option value="">自动推断（{inferredCategory}）</option>
+                {form.category && !(ITEM_CATEGORIES as readonly string[]).includes(form.category) && (
+                  <option value={form.category}>{form.category}</option>
+                )}
                 {ITEM_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
               </Select>
             </Field>

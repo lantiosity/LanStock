@@ -1,5 +1,6 @@
 import type { ApiErrorBody, LcscProduct, LcscProductResponse, LcscSearchResponse } from '@shared/contracts';
 import { inferCategory } from './normalize';
+import { normalizeCategory } from './category';
 
 export class LcscClientError extends Error {
   code: string;
@@ -66,10 +67,15 @@ export function priceForQuantity(product: Pick<LcscProduct, 'price' | 'priceTier
   return price;
 }
 
-/** 把立创的原始分类 + 描述映射为 LanStock 的库存分类。 */
+/**
+ * 返回立创商城的原始类目名称（catalogName），作为元件分类标签。
+ * 仅当上游缺少类目字段时，才根据描述 / 型号 / 封装回退到本地推断。
+ */
 export function lcscCategoryOf(product: Pick<LcscProduct, 'category' | 'description' | 'mpn' | 'pkg'>): string {
+  const catalog = normalizeCategory(product.category);
+  if (catalog) return catalog;
   return inferCategory({
-    description: `${product.category} ${product.description}`,
+    description: product.description,
     mpn: product.mpn,
     pkg: product.pkg
   });

@@ -15,27 +15,28 @@ import {
   type LucideIcon
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
+import { categoryFamily, type CategoryFamily } from '@/lib/category';
 
-type GlyphStyle = { icon: LucideIcon; tone: 'amber' | 'blue' | 'purple' | 'red' | 'green' | 'teal' | 'slate' | 'muted' };
+type GlyphTone = 'amber' | 'blue' | 'purple' | 'red' | 'green' | 'teal' | 'slate' | 'muted';
 
-const GLYPHS: Record<string, GlyphStyle> = {
-  电阻: { icon: Zap, tone: 'amber' },
-  电容: { icon: Layers, tone: 'blue' },
-  电感: { icon: Waves, tone: 'purple' },
-  二极管: { icon: ArrowRight, tone: 'red' },
-  三极管: { icon: ToggleRight, tone: 'amber' },
-  集成电路: { icon: Cpu, tone: 'green' },
-  连接器: { icon: Plug, tone: 'blue' },
-  传感器: { icon: Radar, tone: 'purple' },
-  电源: { icon: BatteryCharging, tone: 'teal' },
-  晶振: { icon: Clock, tone: 'slate' },
-  开发板: { icon: CircuitBoard, tone: 'teal' },
-  结构件: { icon: Wrench, tone: 'slate' },
-  其他: { icon: Package, tone: 'muted' }
+const GLYPHS: Record<CategoryFamily, { icon: LucideIcon; tone: GlyphTone }> = {
+  resistor: { icon: Zap, tone: 'amber' },
+  capacitor: { icon: Layers, tone: 'blue' },
+  inductor: { icon: Waves, tone: 'purple' },
+  diode: { icon: ArrowRight, tone: 'red' },
+  transistor: { icon: ToggleRight, tone: 'amber' },
+  ic: { icon: Cpu, tone: 'green' },
+  connector: { icon: Plug, tone: 'blue' },
+  sensor: { icon: Radar, tone: 'purple' },
+  power: { icon: BatteryCharging, tone: 'teal' },
+  crystal: { icon: Clock, tone: 'slate' },
+  board: { icon: CircuitBoard, tone: 'teal' },
+  structure: { icon: Wrench, tone: 'slate' },
+  other: { icon: Package, tone: 'muted' }
 };
 
-export function glyphStyle(category: string): GlyphStyle {
-  return GLYPHS[category] ?? GLYPHS['其他'];
+export function glyphStyle(category: string) {
+  return GLYPHS[categoryFamily(category)];
 }
 
 export function ItemGlyph({

@@ -288,7 +288,7 @@ export default function Inventory() {
     setPrinting(true);
     try {
       const count = await printItemLabels(selectedVisible);
-      toast.success(`已生成 ${count} 张物料标签`, '在打印窗口中选择打印机，或另存为 PDF。');
+      toast.success(`已生成 ${count} 张物料标签`, '请在系统打印对话框中选择打印机，或另存为 PDF。');
     } catch (err) {
       toast.error('无法生成标签', err instanceof Error ? err.message : '请允许 LanStock 打开弹出窗口后重试');
     } finally {
@@ -299,7 +299,7 @@ export default function Inventory() {
   const handlePrintOne = async (item: Item) => {
     try {
       await printItemLabels([item]);
-      toast.success('已生成标签打印窗口', '在打印窗口中选择打印机，或另存为 PDF。');
+      toast.success('已生成物料标签', '请在系统打印对话框中选择打印机，或另存为 PDF。');
     } catch (err) {
       toast.error('无法生成标签', err instanceof Error ? err.message : '请允许 LanStock 打开弹出窗口后重试');
     }
@@ -591,7 +591,7 @@ export default function Inventory() {
                         </td>
                         <td>
                           <div className="cell-stack">
-                            <span className="cell-category">{item.category || '其他'}</span>
+                            <span className="cell-category" title={item.category || '其他'}>{item.category || '其他'}</span>
                             <small className="mono">{item.pkg || '—'}</small>
                           </div>
                         </td>
@@ -697,6 +697,7 @@ export default function Inventory() {
                       </div>
                     </div>
                     <div className="inv-card-foot">
+                      <span className="inv-card-category" title={item.category || '其他'}>{item.category || '其他'}</span>
                       <span className="location-chip">{item.location}</span>
                       {item.batch && <span className="mono">{item.batch}</span>}
                       <span className="inv-card-spacer" />

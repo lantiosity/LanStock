@@ -45,6 +45,18 @@ test.describe('全局体验', () => {
     await expect(popup.locator('.code')).toHaveText('C8734');
     await expect(popup.locator('.qr')).toHaveAttribute('src', /^data:image\/png;base64,/);
     await expect(popup.locator('.chip', { hasText: 'A-01' })).toBeVisible();
+    await expect(popup.locator('.label .tag')).toHaveText('单片机(MCU/MPU/SOC)');
+    await expect(popup.locator('.print-toolbar')).toBeVisible();
+    await expect(popup.locator('.print-toolbar')).toContainText('95 × 40 mm');
+    const columns = await popup.locator('.label-grid').evaluate((element) => getComputedStyle(element).gridTemplateColumns);
+    expect(columns.trim().split(/\s+/)).toHaveLength(2);
+    // 打印媒体下隐藏预览工具栏与页眉，标签按 A4 版式输出。
+    await popup.emulateMedia({ media: 'print' });
+    await expect(popup.locator('.print-toolbar')).toBeHidden();
+    await expect(popup.locator('.print-head')).toBeHidden();
+    const printPadding = await popup.locator('.sheet').evaluate((element) => getComputedStyle(element).paddingLeft);
+    expect(printPadding).toBe('0px');
+    await expect(popup.locator('.label')).toBeVisible();
     await popup.close();
   });
 });
