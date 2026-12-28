@@ -454,6 +454,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
     })
   );
 
+  app.post(
+    '/api/git/oauth/refresh',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      res.json(await oauth.refresh(body));
+    })
+  );
+
   /* ------------------------------ API 404 ------------------------------ */
 
   app.use('/api', (_req: Request, res: Response) => {

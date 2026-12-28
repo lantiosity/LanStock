@@ -11,6 +11,8 @@ import type {
   GitOAuthPollRequest,
   GitOAuthPollResponse,
   GitOAuthProviderId,
+  GitOAuthRefreshRequest,
+  GitOAuthRefreshResponse,
   GitOAuthStartRequest,
   GitOAuthStartResponse,
   GitOAuthStatusResponse,
@@ -91,6 +93,10 @@ export const gitClient = {
     const body: GitOAuthPollRequest = clientId ? { provider, deviceCode, clientId } : { provider, deviceCode };
     return postJson<GitOAuthPollResponse>('/api/git/oauth/poll', body, 30_000);
   },
+  async oauthRefresh(provider: GitOAuthProviderId, refreshToken: string, clientId?: string): Promise<GitOAuthRefreshResponse> {
+    const body: GitOAuthRefreshRequest = clientId ? { provider, refreshToken, clientId } : { provider, refreshToken };
+    return postJson<GitOAuthRefreshResponse>('/api/git/oauth/refresh', body, 30_000);
+  },
   async verify(provider: GitProviderId, token: string): Promise<GitAccount> {
     const body: GitVerifyRequest = { provider, token };
     const res = await postJson<GitVerifyResponse>('/api/git/verify', body);
@@ -163,9 +169,10 @@ export const GIT_PROVIDERS: Array<{
     shortName: 'GH',
     host: 'github.com',
     color: '#1f2328',
-    tokenUrl: 'https://github.com/settings/tokens/new?scopes=repo&description=LanStock%20Sync',
-    tokenHint: '手动方式：创建 Classic Personal Access Token 并勾选 repo 权限；若上方直接登录授权可用，优先使用授权登录。',
-    scopes: 'repo'
+    tokenUrl: 'https://github.com/settings/personal-access-tokens/new',
+    tokenHint:
+      '手动方式：推荐创建 Fine-grained Personal Access Token，仅选择同步仓库并授予 Contents 读写；需要由 LanStock 创建新仓库时，再授予 Repository creation 读写。若上方 GitHub App 授权可用，优先使用授权登录。',
+    scopes: 'Contents 读写 · Repository creation 读写 · Metadata 只读'
   },
   {
     id: 'gitee',
@@ -184,7 +191,8 @@ export const GIT_PROVIDERS: Array<{
     host: 'gitlab.com',
     color: '#e2432a',
     tokenUrl: 'https://gitlab.com/-/user_settings/personal_access_tokens',
-    tokenHint: '手动方式：创建 Personal Access Token 并勾选 api 权限；若上方直接登录授权可用，优先使用授权登录。',
+    tokenHint:
+      '手动方式：创建 Personal Access Token 并勾选 api 权限；如需限制到单个项目，可使用 Fine-grained Personal Access Token（GitLab 19.2+）。若上方直接登录授权可用，优先使用授权登录。',
     scopes: 'api'
   }
 ];

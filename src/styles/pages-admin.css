@@ -884,6 +884,30 @@
   line-height: 1.6;
 }
 
+.oauth-install-guide {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--brand) 24%, var(--line));
+  border-radius: 10px;
+  background: var(--surface-warm);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.oauth-install-guide a {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--brand);
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.oauth-install-guide > span {
+  display: block;
+}
+
 .oauth-setup {
   padding: 8px 10px;
   border: 1px dashed var(--line);

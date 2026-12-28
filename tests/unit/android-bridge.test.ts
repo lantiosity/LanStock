@@ -266,7 +266,7 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://api.github.com/user');
     expect(calls[0].headers?.Authorization).toBe('Bearer ghp_e2e_valid_token_123456');
-    expect(calls[0].headers?.['User-Agent']).toBe('LanStock/0.1.1');
+    expect(calls[0].headers?.['User-Agent']).toBe('LanStock/0.1.2');
   });
 
   it('读取私有仓库同步文件：路径编码、Base64 UTF-8 解码（含中文与换行）与 sha 版本', async () => {
@@ -344,12 +344,12 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
 
     const health = await bridge.handle('https://localhost/api/health');
     expect(health?.status).toBe(200);
-    await expect(health!.json()).resolves.toMatchObject({ ok: true, version: '0.1.1' });
+    await expect(health!.json()).resolves.toMatchObject({ ok: true, version: '0.1.2' });
   });
 });
 
 describe('Android 原生 API 桥接：直接登录授权（OAuth 设备授权）', () => {
-  it('status 反映构建时 OAuth Client ID；start / poll 通过原生 HTTP 直连 GitHub 并完成设备授权', async () => {
+  it('显式 Client ID 优先；start / poll / refresh 通过原生 HTTP 直连 GitHub 并映射过期令牌元数据', async () => {
     const { http, calls } = makeHttp((options) => {
       if (options.url === 'https://github.com/login/device/code') {
         return nativeResponse(200, {
@@ -361,14 +361,28 @@ describe('Android 原生 API 桥接：直接登录授权（OAuth 设备授权）
         });
       }
       if (options.url === 'https://github.com/login/oauth/access_token') {
-        return nativeResponse(200, { access_token: 'gho_oauth_success_token', token_type: 'bearer' });
+        return nativeResponse(200, {
+          access_token: 'ghu_oauth_success_token',
+          token_type: 'bearer',
+          expires_in: 28800,
+          refresh_token: 'ghr_refresh_token',
+          refresh_token_expires_in: 15811200
+        });
       }
       return nativeResponse(404, { message: 'not found' });
     });
-    const bridge = createAndroidBridge({ http, oauthClientIds: { github: 'github-client-id-123456' } });
+    const bridge = createAndroidBridge({
+      http,
+      oauthClientIds: { github: 'github-client-id-123456' },
+      builtInOAuthClientIds: {}
+    });
     const status = await bridge.handle('https://localhost/api/git/oauth/status');
     await expect(status!.json()).resolves.toEqual({
-      providers: { github: { enabled: true }, gitee: { enabled: false }, gitlab: { enabled: false } }
+      providers: {
+        github: { enabled: true, customizable: false },
+        gitee: { enabled: false, customizable: false },
+        gitlab: { enabled: false, customizable: true }
+      }
     });
 
     const [startPath, startInit] = jsonRequest('/api/git/oauth/start', { provider: 'github' });
@@ -386,19 +400,84 @@ describe('Android 原生 API 桥接：直接登录授权（OAuth 设备授权）
     expect(calls[0].url).toBe('https://github.com/login/device/code');
     expect(calls[0].method).toBe('POST');
     expect(String(calls[0].data)).toContain('client_id=github-client-id-123456');
-    expect(String(calls[0].data)).toContain('scope=repo');
+    expect(String(calls[0].data)).not.toContain('scope=');
     expect(calls[0].headers?.['Content-Type']).toContain('application/x-www-form-urlencoded');
 
     const [pollPath, pollInit] = jsonRequest('/api/git/oauth/poll', { provider: 'github', deviceCode: 'dev-code-1' });
     const polled = await bridge.handle(`https://localhost${pollPath}`, pollInit);
     expect(polled?.status).toBe(200);
-    await expect(polled!.json()).resolves.toEqual({ status: 'success', token: 'gho_oauth_success_token' });
+    await expect(polled!.json()).resolves.toEqual({
+      status: 'success',
+      token: 'ghu_oauth_success_token',
+      expiresIn: 28800,
+      refreshToken: 'ghr_refresh_token',
+      refreshTokenExpiresIn: 15811200
+    });
     expect(calls[1].url).toBe('https://github.com/login/oauth/access_token');
+    expect(String(calls[1].data)).toContain('client_id=github-client-id-123456');
     expect(String(calls[1].data)).toContain('device_code=dev-code-1');
     expect(String(calls[1].data)).toContain('grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code');
+
+    const [refreshPath, refreshInit] = jsonRequest('/api/git/oauth/refresh', {
+      provider: 'github',
+      refreshToken: 'ghr_refresh_token',
+      clientId: 'ignored-because-explicit-id-wins'
+    });
+    const refreshed = await bridge.handle(`https://localhost${refreshPath}`, refreshInit);
+    expect(refreshed?.status).toBe(200);
+    await expect(refreshed!.json()).resolves.toEqual({
+      token: 'ghu_oauth_success_token',
+      expiresIn: 28800,
+      refreshToken: 'ghr_refresh_token',
+      refreshTokenExpiresIn: 15811200
+    });
+    expect(calls[2].url).toBe('https://github.com/login/oauth/access_token');
+    expect(String(calls[2].data)).toContain('client_id=github-client-id-123456');
+    expect(String(calls[2].data)).toContain('grant_type=refresh_token');
+    expect(String(calls[2].data)).toContain('refresh_token=ghr_refresh_token');
+    expect(String(calls[2].data)).not.toContain('client_secret');
   });
 
-  it('未配置 Client ID 时返回 503 OAUTH_NOT_CONFIGURED；请求携带本机 Client ID 时可回退；Gitee 被拒绝', async () => {
+  it('发布构建未注入环境变量时使用内置 GitHub App 与 GitLab Client ID，状态和请求均不泄露 Client ID', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://github.com/login/device/code') {
+        return nativeResponse(200, {
+          device_code: 'builtin-gh-device',
+          user_code: 'GH-CODE',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 900,
+          interval: 5
+        });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+    const status = await bridge.handle('https://localhost/api/git/oauth/status');
+    const statusText = await status!.text();
+    expect(JSON.parse(statusText)).toEqual({
+      providers: {
+        github: {
+          enabled: true,
+          customizable: true,
+          installUrl: 'https://github.com/apps/lanstock-sync/installations/new'
+        },
+        gitee: { enabled: false, customizable: false },
+        gitlab: { enabled: true, customizable: true }
+      }
+    });
+    expect(statusText).not.toContain('Iv23li54BRuqUgV8BknB');
+    expect(statusText).not.toContain('8def0eb7feb6fe1e04aede3dbb311a9a761b99e86e63c61089c1fe3fc00a20a2');
+
+    const started = await bridge.handle(
+      'https://localhost/api/git/oauth/start',
+      jsonRequest('/api/git/oauth/start', { provider: 'github' })[1]
+    );
+    expect(started?.status).toBe(200);
+    expect(String(calls[0].data)).toContain('client_id=Iv23li54BRuqUgV8BknB');
+    expect(String(calls[0].data)).not.toContain('scope=');
+  });
+
+  it('关闭内置默认且未配置时返回 503；请求携带本机 Client ID 时可回退；Gitee 被拒绝', async () => {
     const { http, calls } = makeHttp((options) => {
       if (options.url === 'https://gitlab.com/oauth/authorize_device') {
         return nativeResponse(200, {
@@ -412,7 +491,7 @@ describe('Android 原生 API 桥接：直接登录授权（OAuth 设备授权）
       }
       return nativeResponse(404, { message: 'not found' });
     });
-    const bridge = createAndroidBridge({ http });
+    const bridge = createAndroidBridge({ http, builtInOAuthClientIds: {} });
     const unconfigured = await bridge.handle(
       'https://localhost/api/git/oauth/start',
       jsonRequest('/api/git/oauth/start', { provider: 'github' })[1]

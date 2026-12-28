@@ -54,6 +54,8 @@ export interface AndroidBridgeDeps {
   gitBaseUrls?: Partial<Record<GitProviderId, string>>;
   /** 构建时预配置的 OAuth Client ID（当前支持 github / gitlab） */
   oauthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
+  /** 可注入的 OAuth Client ID 内置默认值（测试用）；缺省使用发布构建内置值 */
+  builtInOAuthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
 }
 
 export interface AndroidApiBridge {
@@ -141,7 +143,13 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
   const nativeFetch: GitFetchLike = createCapacitorFetch(deps.http);
   const lcsc = deps.lcsc ?? createLcscService({ fetchImpl: nativeFetch });
   const git = deps.git ?? createGitService(nativeFetch, { baseUrls: deps.gitBaseUrls });
-  const oauth = deps.oauth ?? createGitOAuthService({ fetchImpl: nativeFetch, clientIds: deps.oauthClientIds });
+  const oauth =
+    deps.oauth ??
+    createGitOAuthService({
+      fetchImpl: nativeFetch,
+      clientIds: deps.oauthClientIds,
+      builtInClientIds: deps.builtInOAuthClientIds
+    });
 
   async function handleLcscGet(url: URL): Promise<Response> {
     if (url.pathname === '/api/lcsc/search') {
@@ -175,6 +183,9 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
     }
     if (pathname === '/api/git/oauth/poll') {
       return json(200, await oauth.poll(body));
+    }
+    if (pathname === '/api/git/oauth/refresh') {
+      return json(200, await oauth.refresh(body));
     }
     if (pathname === '/api/git/verify') {
       const response: GitVerifyResponse = await git.verify({

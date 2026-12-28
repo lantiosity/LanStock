@@ -65,15 +65,15 @@ pnpm run dev
 | --- | --- | --- |
 | `PORT` | `8787` | 服务监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址；设为 `127.0.0.1` 可仅允许本机访问 |
-| `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` | 空（未启用） | 可选。GitHub OAuth App 的公开 Client ID；配置后启用 GitHub 直接登录授权，无需 Client Secret |
-| `LANSTOCK_GITLAB_OAUTH_CLIENT_ID` | 空（未启用） | 可选。GitLab OAuth Application 的公开 Application ID（GitLab 17.1+）；无需 Client Secret |
+| `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` | 内置公开 Client ID | 可选覆盖。自有 GitHub App 的公开 Client ID（需启用 Device Flow 并配置细粒度仓库权限）；留空使用内置默认，无需 Client Secret |
+| `LANSTOCK_GITLAB_OAUTH_CLIENT_ID` | 内置公开 Application ID | 可选覆盖。自有 GitLab OAuth Application 的公开 Application ID（GitLab 17.1+、允许 `api` scope）；留空使用内置默认，无需 Client Secret |
 | `LANSTOCK_STORAGE_TOKEN` | 空（未启用） | 启用团队服务器存储所需的共享访问令牌；请使用足够长的随机值，不要提交到仓库 |
 | `LANSTOCK_STORAGE_DIR` | `./data` | 团队库存快照目录（Docker 中为 `/data`，`inventory.json` 保存在其中） |
 | `LANSTOCK_STORAGE_NAME` | `团队库存服务器` | 成员在「团队服务器」页看到的服务器名称 |
 
-- **Android 构建的 OAuth Client ID**：在 `.env.android.local`（已被忽略，不提交）中设置 `VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID`。
-- **设备本机配置**：未在部署环境或构建时配置时，可在同步页展开「管理员：配置 OAuth Client ID」填写；Client ID 仅保存在当前设备本地，部署 / 构建级配置优先。
-- Client ID 是公开信息而不是密钥；**不要**把 Client Secret 写入项目或提交到仓库。详细配置与授权步骤见[用户指南 §7](docs/USER_GUIDE.md#7-多端同步操作)与[架构说明](docs/ARCHITECTURE.md#3-同步协议)。
+- **Android 构建的 OAuth Client ID**：发布构建默认内置；仅在需要使用自有应用时，才在 `.env.android.local`（已被忽略，不提交）中设置 `VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID` 覆盖。
+- **设备本机自定义**：同步页始终保留「自定义 OAuth Client ID（可选）」入口，不会显示内置 Client ID；填写后仅保存在当前设备本地，优先级为部署 / 构建级配置 > 设备自定义 > 内置默认。
+- Client ID 是公开信息而不是密钥；**不要**把 Client Secret 写入项目或提交到仓库。详细配置、授权与最小权限说明见[用户指南 §7](docs/USER_GUIDE.md#7-多端同步操作)与[架构说明](docs/ARCHITECTURE.md#3-同步协议)。
 - 团队服务器存储的环境变量、部署方式与成员连接步骤见[团队服务器存储](#团队服务器存储)。
 
 ### 可选：Docker 部署
@@ -172,12 +172,12 @@ LANSTOCK_STORAGE_NAME=团队库存服务器
 每台设备独立运行 LanStock，数据保存在**当前设备本地**的 IndexedDB（Web/PWA 为浏览器站点存储，Windows / Linux / Android 独立软件为应用存储）。同步时，各端通过同一个 **Git 专用私有仓库**根目录下的 `lanstock-sync.json` 交换数据：
 
 1. 启用端到端加密（默认）时，快照使用 AES-256-GCM 加密，密钥由同步口令经 PBKDF2-HMAC-SHA256（310,000 次迭代、随机盐）派生；访问令牌与同步口令只保存在当前设备本地，不写入仓库，也不上传到 LanStock 服务端存储。
-2. GitHub / GitLab 支持 **OAuth 2.0 设备授权（Device Authorization Grant）** 直接登录：在同步页点击「使用 GitHub / GitLab 授权登录」，在系统浏览器确认一次性代码后自动换取令牌、验证账号并进入仓库设置；Gitee 暂不支持设备授权，使用个人访问令牌。GitHub / GitLab 同样保留手动访问令牌回退。
+2. GitHub / GitLab 支持 **OAuth 2.0 设备授权（Device Authorization Grant）** 直接登录：在同步页点击「使用 GitHub / GitLab 授权登录」，在系统浏览器确认一次性代码后自动换取令牌、验证账号并进入仓库设置。桌面端自动打开授权页；手机端先显示设备码，需先复制代码再手动点击「打开授权页面」，避免浏览器窗口遮挡代码。Gitee 暂不支持设备授权，使用个人访问令牌；GitHub / GitLab 同样保留手动访问令牌回退。
 3. **首次连接**：选择平台并登录 → 创建新私有仓库（默认 `lanstock-sync`）或绑定已有仓库 → 设置至少 8 位同步口令 → 开始同步。
 4. **其他设备加入**：使用同一 Git 账号授权登录或验证访问令牌，绑定同一个 `owner/repo` 并输入相同口令；首次同步会拉取全部数据。合并采用追加式流水并集 + 元数据 HLC 最新修改优先 + 按流水重算库存，多台设备可离线使用后合并。
 5. **同步是并集合并，不是删除同步**：清空当前设备数据或清除演示数据不会传播删除；若云端或其他设备仍有记录，后续同步会合并回来。需要从零开始时，请断开同步并新建同步仓库。
 
-OAuth 首次使用需要一个公开的 Client ID：GitHub 在 OAuth App 设置中勾选 **Enable Device Flow**，GitLab（17.1+）创建包含 `api` 权限的 OAuth Application（Redirect URI 可填 `http://localhost`）。配置方式见[环境变量](#环境变量)或同步页的本机配置入口。当前不自动刷新令牌，过期后需重新授权或改用访问令牌；企业自建 GitLab、Gitee 企业版暂不支持。
+发布二进制已内置公开的 GitHub App 与 GitLab OAuth Application Client ID，开箱即可直接登录，前端不展示内置值，仅保留可选的设备自定义入口。GitHub App 只申请 **Contents 读写、Repository creation 读写与 Metadata 只读**，实际可访问范围还受安装时选择的仓库限制（首次使用请在同步页点击安装入口，仅选择需要同步的仓库）；GitHub App 的过期访问令牌会在同步前自动续期。GitLab OAuth 仍需 `api` 权限，授权范围覆盖账号可见项目，建议仅在个人或受信账号使用；需要更小范围时请改用仅授权目标项目与所需权限的 Fine-grained PAT。企业自建 GitLab、Gitee 企业版暂不支持。配置说明见[环境变量](#环境变量)与[用户指南 §7](docs/USER_GUIDE.md#7-多端同步操作)。
 
 操作步骤、安全设置与常见问题见[用户指南 §7](docs/USER_GUIDE.md#7-多端同步操作)；协议、错误映射与安全边界见[架构说明 §3](docs/ARCHITECTURE.md#3-同步协议)。
 
@@ -215,7 +215,7 @@ pnpm run smoke:api   # API 健康检查 + 真实立创搜索冒烟
 pnpm run verify:release
 ```
 
-单元与服务端测试覆盖二维码 / 订单 / BOM / 表格解析、成本、FIFO、撤销、仓储、同步加解密与合并、Git 平台与 OAuth 协议、团队服务器存储（文件持久化、令牌认证、乐观锁冲突、清空本地数据后恢复）、路由与安全、Android 桥接等；端到端测试覆盖工作台、库存、入库、出库、数据中心、流水与撤销、全局搜索、标签打印、PWA 离线、移动端布局、模拟双端加密同步、团队服务器共享与恢复、在线立创搜索，以及 GitHub OAuth 直登与本机 Client ID 配置。在线立创用例依赖外部网络，离线时可单独跳过 `tests/e2e/live-lcsc.spec.ts`。
+单元与服务端测试覆盖二维码 / 订单 / BOM / 表格解析、成本、FIFO、撤销、仓储、同步加解密与合并、Git 平台与 OAuth 协议（含内置 Client ID、刷新令牌、权限收敛）、团队服务器存储（文件持久化、令牌认证、乐观锁冲突、清空本地数据后恢复）、路由与安全、Android 桥接等；端到端测试覆盖工作台、库存、入库、出库、数据中心、流水与撤销、全局搜索、标签打印、PWA 离线、移动端布局、模拟双端加密同步、团队服务器共享与恢复、在线立创搜索，以及 GitHub App OAuth 直登、内置默认/自定义 Client ID 与手机端手动打开授权页。在线立创用例依赖外部网络，离线时可单独跳过 `tests/e2e/live-lcsc.spec.ts`。
 
 详细测试分层与覆盖重点见[架构说明 §7](docs/ARCHITECTURE.md#7-测试分层)。
 
@@ -235,7 +235,7 @@ pnpm run verify:release
 1. **数据存储与备份**：本地模式下，库存、流水、设置、同步令牌与口令都在各端本地，没有中心数据库。Web 为浏览器站点 IndexedDB（换浏览器、清除站点数据或隐私模式会得到新工作区）；Windows 桌面为 `%APPDATA%\LanStock`，Linux 桌面为 `~/.config/LanStock`；Android 为应用私有 WebView 存储（`allowBackup=false`，卸载或清除应用数据会删除）。团队服务器模式下，库存与流水保存在服务器的 `LANSTOCK_STORAGE_DIR` 中，本机只保留缓存。请定期在「数据中心」导出完整备份；备份不包含同步令牌、团队访问令牌与口令。详见[用户指南 §1](docs/USER_GUIDE.md#1-开始之前)与 [§6](docs/USER_GUIDE.md#6-数据中心)。
 2. **团队服务器模式**：需要自行部署并维护 LanStock 服务与 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 保存在服务器存储目录，**不提供端到端加密**，安全性依赖访问令牌、HTTPS / VPN 与服务器磁盘权限；一个服务器对应一个团队工作区，以单进程运行。该模式与 Git 多端同步互斥，并会禁用本机清空、恢复备份与演示数据；退出后本机缓存保留为本地库存。服务器的存储目录备份由管理员负责。
 3. **立创数据来源**：搜索接口与商品详情页是公开页面 / 接口，不是官方开放平台 API，可能调整、限流或变更字段；应用已做缓存、输入校验与中文错误提示。数据仅供参考，价格 / 库存 / 参数以立创官方页面为准，不提供历史价格趋势。
-4. **Git 多端同步与 OAuth**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 17.1+，GitHub 需在 OAuth App 中启用 Device Flow），需要公开的 Client ID，不需要 Client Secret；Gitee 使用个人访问令牌。OAuth 令牌当前不自动刷新，过期或被撤销后需重新授权或改用访问令牌。企业自建 GitLab、Gitee 企业版暂不支持。
+4. **Git 多端同步与 OAuth**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 17.1+）；发布构建内置公开的 GitHub App / GitLab Client ID，不需要 Client Secret。GitHub App 权限收敛为 Contents 读写、Repository creation 读写与 Metadata 只读，且只能访问安装时选中的仓库（新建的仓库由 GitHub 按 App 授权规则纳入范围）；GitLab 的 OAuth `api` 权限无法按项目收窄，权限较宽，建议使用仅授权目标项目的 Fine-grained PAT 替代。GitHub App 访问令牌在过期前自动续期；刷新令牌过期、被撤销，或 GitLab 令牌失效后需重新授权。企业自建 GitLab、Gitee 企业版暂不支持。
 5. **平台范围与兼容性**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面包需要常见图形桌面库，若系统禁用非特权用户命名空间可能需要处理 `chrome-sandbox` 权限。Android 需 8.0+；不同厂商 WebView、无相机设备或系统打印 / 文件保存行为可能存在差异，可改用图片识别、粘贴内容或「数据中心」导出备份。
 6. **签名、分发与更新**：Windows / Linux 桌面包未做商业代码签名（可能触发 SmartScreen）；Android 正式 APK 使用首次构建时生成的本地发布密钥自签名，仅可安装 / 升级同签名包；未上架应用商店，不提供自动更新。升级 Android 前请妥善保管 `android/keystore/lanstock-release.jks` 与 `android/keystore.properties`（两者均被 Git 忽略，不应提交）。
 7. **安全与部署**：本地模式下设备本身的安全决定数据安全；团队服务器模式下服务器与访问令牌的安全决定团队数据安全。桌面内嵌服务仅绑定 `127.0.0.1` 随机端口，并使用每次启动随机生成的访问令牌；Renderer 开启 `contextIsolation` 与沙箱。若将 Web 服务部署到公网，应置于 HTTPS 反向代理与访问控制之后；团队服务器模式建议使用 HTTPS / VPN，并限制 `LANSTOCK_STORAGE_DIR` 的访问权限。详见[架构说明 §5](docs/ARCHITECTURE.md#5-安全与威胁模型)。

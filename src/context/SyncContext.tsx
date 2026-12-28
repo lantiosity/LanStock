@@ -13,6 +13,7 @@ import { repo } from '@/db/repository';
 import { runSync } from '@/lib/sync/engine';
 import { gitClient, repoInfoFromConfig } from '@/lib/sync/client';
 import { SyncCryptoError } from '@/lib/sync/crypto';
+import { refreshOAuthTokenIfNeeded } from '@/lib/sync/oauth-token';
 import { computeDataSignature } from '@/lib/sync/signature';
 import { uid } from '@/lib/utils';
 import { useApp } from './AppContext';
@@ -91,14 +92,20 @@ export function SyncProvider({ children }: { children: ReactNode }) {
           }
           syncingRef.current = true;
           setSyncing(true);
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            throw new Error('当前设备处于离线状态，恢复网络后再同步');
+          }
+          base = (
+            await refreshOAuthTokenIfNeeded(base, {
+              refresh: (provider, refreshToken, clientId) => gitClient.oauthRefresh(provider, refreshToken, clientId),
+              save: (config) => repo.saveSyncConfig(config)
+            })
+          ).config;
           const effective: SyncConfig = {
             ...base,
             encryption: overrides?.encryption !== undefined ? overrides.encryption : base.encryption,
             passphrase: overrides?.passphrase !== undefined ? overrides.passphrase : base.passphrase
           };
-          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-            throw new Error('当前设备处于离线状态，恢复网络后再同步');
-          }
           const device = await repo.getDeviceInfo();
           const result = await runSync(
             {

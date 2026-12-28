@@ -302,34 +302,42 @@
 
 | 平台 | 创建入口 | 权限 | 建议令牌类型 |
 | --- | --- | --- | --- |
-| GitHub | Settings → Developer settings → Personal access tokens（页面中有直达链接） | `repo` | Classic Personal Access Token |
+| GitHub | Settings → Developer settings → Personal access tokens（页面中有直达链接） | 仅选需要同步的仓库，授予 **Contents 读写**；需要由 LanStock 创建新仓库时，再授予 **Repository creation 读写**（Metadata 只读会自动带上） | Fine-grained Personal Access Token（推荐）；Classic PAT 的 `repo` 仅作兼容回退，会覆盖全部私有仓库 |
 | Gitee | 设置 → 私人令牌 | `projects` | 私人令牌 |
-| GitLab | Preferences → Access Tokens | `api` | Personal Access Token |
+| GitLab | Preferences → Access Tokens | Personal Access Token 需 `api`；Fine-grained PAT（GitLab 19.2+）可仅选择所需项目并授予创建项目与读写仓库文件所需的最小权限 | 需要限制到单项目时使用 Fine-grained PAT，否则可用 Personal Access Token |
 
 GitHub / GitLab 可直接使用 7.2 的直接登录授权，以下访问令牌方式用于回退或 Gitee。令牌仅在验证、创建仓库与同步请求时由当前设备运行时代为发送给对应平台（Web 为本地服务，桌面端为内嵌本地服务，Android 端为原生 HTTP 桥接），不写入日志、不保存到仓库，不会上传到任何 LanStock 中心服务器。企业自建 GitLab 与 Gitee 企业版暂不支持。
 
 ### 7.2 直接登录授权（GitHub / GitLab，推荐）
 
-GitHub 与 GitLab（17.1+）支持通过 OAuth 2.0 设备授权直接登录，不需要手动创建或粘贴访问令牌，也不需要 Client Secret：
+GitHub 与 GitLab（17.1+）支持通过 OAuth 2.0 设备授权直接登录，不需要手动创建或粘贴访问令牌，也不需要 Client Secret。发布版本已内置公开的 Client ID，开箱即可使用。
 
 **授权步骤**
 
 1. 进入「多端同步」，平台选择 **GitHub**（或 **GitLab**）。
-2. 点击「使用 GitHub 授权登录」/「使用 GitLab 授权登录」。应用会显示一次性代码并尝试在系统浏览器中打开授权页面；若未打开，可点击「打开授权页面」或复制页面链接。
-3. 在系统浏览器中确认授权（GitLab 的授权链接通常已自动带入用户码；GitHub 请输入面板上显示的一次性代码）。确认后回到应用，页面会自动轮询并完成登录，随后即可创建或绑定私有仓库。
-4. 一次性代码有有效期，面板右上角显示倒计时；可复制代码、重新打开授权页、取消或重新发起授权。授权被拒绝、代码过期或网络异常时都会给出中文提示。
+2. **GitHub 首次使用**：先点击授权区域显示的「安装 LanStock Sync GitHub App」，在 GitHub 安装页只选择需要同步的仓库（或允许 LanStock 创建同步仓库的仓库范围），完成安装后回到 LanStock。
+3. 点击「使用 GitHub 授权登录」/「使用 GitLab 授权登录」。应用会立即显示一次性代码：
+   - **桌面端 / 桌面浏览器**：自动在系统浏览器打开授权页面。
+   - **手机端（Android 独立应用或移动浏览器）**：不会自动拉起浏览器，避免遮住设备码。请先复制一次性代码，再点击「打开授权页面」手动进入；若浏览器未打开，可复制页面链接后在浏览器中打开。
+4. 在系统浏览器中确认授权（GitLab 的授权链接通常已自动带入用户码；GitHub 请输入面板上显示的一次性代码）。确认后回到应用，页面会自动轮询并完成登录，随后即可创建或绑定私有仓库。
+5. 一次性代码有有效期，面板右上角显示倒计时；可复制代码、重新打开授权页、取消或重新发起授权。授权被拒绝、代码过期或网络异常时都会给出中文提示。
 
-**Client ID 配置（首次使用前）**
+**权限范围与最小权限**
 
-直接登录需要一个公开的 OAuth App Client ID。部署 / 构建级配置优先于设备本机配置：
+- **GitHub**：内置 **LanStock Sync** GitHub App，只申请以下细粒度权限：Contents 读写（同步文件）、Repository creation 读写（创建私有同步仓库）、Metadata 只读（GitHub 必选）。它不申请经典 OAuth 的 `repo` scope，且用户访问令牌只能访问当前用户与该 App 安装范围交集内的仓库。首次安装时请选择 **Only select repositories**，只勾选需要同步的仓库；由 App 创建的私有仓库会按 GitHub 的规则自动纳入其可访问范围。若之后需要同步其他仓库，请在 GitHub App 的安装设置中添加。
+- **GitLab**：OAuth 仍需 `api` 权限——在 GitLab 现有 OAuth scope 中，只有 `api` 能同时完成私有项目创建与 Repository Files API 写入，`read_api` / `write_repository` 都不足以完成同步。`api` 可访问账号可见的项目，权限范围较宽，建议仅在个人或受信账号使用。如果需要按单个项目最小授权，请改用 **Fine-grained Personal Access Token**（GitLab 19.2+ 正式可用，仅选择目标项目并授予创建项目与读写仓库文件所需的权限），在「使用个人访问令牌」中粘贴使用，而不是选择 GitLab 授权登录。
 
-- **GitHub**：Settings → Developer settings → OAuth Apps 新建应用，勾选 **Enable Device Flow**（Redirect URI 可填 `http://localhost`），复制 Client ID。
-- **GitLab（17.1+）**：User Settings → Applications 新建应用，Scopes 包含 `api`（Redirect URI 可填 `http://localhost`），复制 Application ID。
-- **部署 / 构建级配置**：Web 或桌面端写入服务 `.env` 的 `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` / `LANSTOCK_GITLAB_OAUTH_CLIENT_ID`；Android 构建前写入 `.env.android.local`（已忽略、不提交）的 `VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID`。
-- **设备本机配置**：若按钮为禁用状态或提示未配置 Client ID，展开「管理员：配置 OAuth Client ID」，填入公开的 Client ID 并点击「保存并启用」（仅保存在当前设备本地，不随同步上传，可随时移除）。无需为设备本机配置重启服务或重新构建。
-- 只使用公开 Client ID，**不需要也不应填写 Client Secret**。GitHub 授权请求 `repo` 权限，GitLab 请求 `api` 权限。
+**Client ID 配置（通常无需操作）**
 
-授权成功后，访问令牌保存在当前设备本地的 IndexedDB（与手动令牌相同），不写入同步仓库或日志。令牌有效期由平台与 OAuth App 设置决定，当前不会自动刷新；过期或被撤销后请重新授权或改用访问令牌。
+发布构建默认内置公开的 GitHub App Client ID 与 GitLab OAuth Application ID；界面不会显示内置值，仅在同步页保留「自定义 OAuth Client ID（可选）」入口。配置优先级为：**部署 / 构建环境变量 > 设备本机自定义 > 内置默认**。
+
+- **部署 / 构建级覆盖**：Web 或桌面端写入服务 `.env` 的 `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` / `LANSTOCK_GITLAB_OAUTH_CLIENT_ID`；Android 构建前写入 `.env.android.local`（已忽略、不提交）的 `VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID`。显式配置后，设备本机自定义不会覆盖它。
+- **设备本机自定义**：展开「自定义 OAuth Client ID（可选）」，填入公开的 Client ID 并点击「保存并启用」；仅保存在当前设备本地，不随同步上传，可随时移除，无需重启服务或重新构建。
+- **GitHub 自有应用**：在 Settings → Developer settings → GitHub Apps 新建应用，勾选 **Enable Device Flow**，仅授予 Contents 读写、Repository creation 读写与 Metadata 只读；安装后只选择需要同步的仓库，再复制 Client ID 填入。
+- **GitLab 自有应用（17.1+）**：在 User Settings → Applications 新建应用，Confidential 设为 **No**，勾选 **Device authorization grant**，Scopes 包含 `api`；复制 Application ID 填入。
+- 只使用公开的 Client ID / Application ID，**不需要也不应填写 Client Secret**。
+
+授权成功后，访问令牌保存在当前设备本地的 IndexedDB（与手动令牌相同），不写入同步仓库或日志。GitHub App 若返回过期令牌与刷新令牌，LanStock 会在访问令牌到期前 5 分钟内自动刷新并轮换刷新令牌；刷新令牌约 6 个月内有效（在未使用的情况下），同样只保存在当前设备本地，不上传仓库或服务器。刷新令牌过期或被撤销，或 GitLab 令牌失效后，请重新授权或改用访问令牌。
 
 > **Gitee 暂不支持设备授权直接登录**，请按 7.1 使用个人访问令牌。
 
@@ -428,7 +436,7 @@ LanStock 支持将库存集中保存在团队自己的 LanStock 服务器上。�
 - 清空当前设备库存与流水（已连接同步时禁用，避免清空后又被云端合并回来）；
 - 团队服务器模式下，演示数据、清空本机与备份恢复等本地数据操作会被禁用；连接入口见第 8 节；
 - 关于信息（应用介绍、多端形态说明）、数据中心与多端同步快捷入口；
-- 数据存储位置说明：库存、流水与设置保存在当前设备本地的 IndexedDB（Web/PWA 为浏览器站点存储，桌面与 Android 为应用存储）；清除站点数据、删除桌面用户数据目录或清除 Android 应用数据会丢失本地库存，访问令牌（含 OAuth 授权所得）与同步口令也只保存在当前设备本地，请定期导出完整备份。
+- 数据存储位置说明：库存、流水与设置保存在当前设备本地的 IndexedDB（Web/PWA 为浏览器站点存储，桌面与 Android 为应用存储）；清除站点数据、删除桌面用户数据目录或清除 Android 应用数据会丢失本地库存，访问令牌、刷新令牌（含 OAuth 授权所得）与同步口令也只保存在当前设备本地，请定期导出完整备份。
 
 ## 10. 常见问题
 
@@ -457,16 +465,16 @@ A：同步是「并集合并」，不会传播删除。若已连接多端同步�
 A：浏览器要求 HTTPS 或 localhost 才允许摄像头；通过局域网 HTTP 访问时请改用「从图片识别」、扫码枪或粘贴二维码内容，或者为站点配置 HTTPS 反向代理。Android 独立应用使用 `https://localhost` 安全上下文并声明相机权限，首次扫码请允许权限；如果模拟器或设备没有可用相机，请使用「从图片识别」或粘贴二维码内容。详见 [1.4 安装为 PWA 与手机访问](#14-安装为-pwa-与手机访问)。
 
 **Q：直接登录授权按钮是灰色的，或者提示未配置 OAuth Client ID？**
-A：直接登录授权需要一个公开的 OAuth App Client ID。GitHub 请在 Settings → Developer settings → OAuth Apps 新建应用并勾选 **Enable Device Flow**；GitLab（17.1+）请在 User Settings → Applications 新建应用，Scopes 包含 `api`。可在同步页展开「管理员：配置 OAuth Client ID」粘贴 Client ID 保存（仅当前设备，无需重启或重新构建），或由管理员通过服务端 `.env`（Android 为 `.env.android.local`）预配置；完整步骤与变量名见 [7.2 直接登录授权](#72-直接登录授权github--gitlab推荐)。Client Secret 不需要也不应填写。Gitee 暂不支持，请使用访问令牌。
+A：发布构建已内置可直接使用的公开 Client ID，正常情况下按钮可用，无需填写。若按钮仍为灰色，通常说明当前运行的是未包含内置默认的旧版源码构建，或部署方用格式错误的环境变量覆盖了默认值。可在同步页展开「自定义 OAuth Client ID（可选）」，粘贴自己的公开 Client ID 并保存（仅当前设备，无需重启或重新构建；部署环境显式配置时优先且会锁定）；也可以使用个人访问令牌。GitHub 自有应用需启用 Device Flow 并配置细粒度权限；GitLab（17.1+）自有应用需启用 Device authorization grant（Confidential: No）并允许 `api` scope。完整步骤与变量名见 [7.2 直接登录授权](#72-直接登录授权github--gitlab推荐)。Client Secret 不需要也不应填写。Gitee 暂不支持，请使用访问令牌。
 
 **Q：直接登录授权得到的令牌还需要再粘贴吗？**
-A：不需要。授权成功后应用会自动验证账号并进入下一步，令牌与手动填写的访问令牌保存位置相同（仅本地 IndexedDB），不会写入同步仓库或上传到中心服务器。GitHub / GitLab 令牌过期或被撤销后，可重新发起授权或改用访问令牌。
+A：不需要。授权成功后应用会自动验证账号并进入下一步，访问令牌、刷新令牌与手动填写的访问令牌保存位置相同（仅本地 IndexedDB），不会写入同步仓库或上传到中心服务器。GitHub App 访问令牌临近到期时会在同步前自动续期；刷新令牌过期、被撤销，或 GitLab 令牌失效后，可重新发起授权或改用访问令牌。
 
 **Q：数据中心为什么有「合并累加」和「盘点覆盖」两种数量模式？**
 A：合并累加适合「把另一套系统的库存并入」，不会覆盖现有数量；盘点覆盖适合「用实盘结果校对库存」，会以表格数量为准并记录差额流水。仅更新信息模式只维护档案，不影响数量。
 
 **Q：同步访问令牌或口令保存在哪里？**
-A：只保存在当前设备本地的 IndexedDB meta 表中，不在导出的完整备份里，也不会随同步文件上传。Web 保存在浏览器站点存储；桌面端保存在用户数据目录的 IndexedDB 中；Android 端保存在应用私有存储中。清除站点数据 / 应用数据、删除桌面用户数据目录或点击「断开同步」会移除它们。
+A：访问令牌、GitHub App 刷新令牌与同步口令只保存在当前设备本地的 IndexedDB meta 表中，不在导出的完整备份里，也不会随同步文件上传。Web 保存在浏览器站点存储；桌面端保存在用户数据目录的 IndexedDB 中；Android 端保存在应用私有存储中。清除站点数据 / 应用数据、删除桌面用户数据目录或点击「断开同步」会移除它们。
 
 **Q：团队服务器和 Git 多端同步可以同时用吗？**
 A：不可以，两者互斥；启用团队服务器前需先断开 Git 多端同步。团队服务器适合小型团队共享一套库存，无需每人保管 Git 令牌；Git 多端同步适合不想维护服务器的场景，数据在 Git 私有仓库中端到端加密。详见[团队服务器](#8-团队服务器团队集中存储)。

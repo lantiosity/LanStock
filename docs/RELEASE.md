@@ -65,7 +65,8 @@ cd LanStock-linux-<arch>
 Windows、Linux、Android 与 Web/PWA 使用同一份同步协议、同一个 `lanstock-sync.json` 文件名与同一仓库格式，可以任意组合：
 
 1. 在任意一台设备打开「多端同步」，选择 GitHub、Gitee 或 GitLab：
-   - GitHub / GitLab 可直接授权登录（OAuth 2.0 设备授权，需要配置公开的 Client ID，见[用户指南 §7.2](USER_GUIDE.md#72-直接登录授权github--gitlab推荐)），也可填写个人访问令牌；
+   - GitHub / GitLab 可直接授权登录（OAuth 2.0 设备授权，发布构建内置公开的 Client ID，开箱可用，见[用户指南 §7.2](USER_GUIDE.md#72-直接登录授权github--gitlab推荐)），也可填写个人访问令牌；
+   - GitHub 使用内置的细粒度权限 GitHub App：首次使用需先安装，仅选择需要同步的仓库；GitLab OAuth 仍使用 `api` scope，范围较宽，需要按项目最小授权时请改用 Fine-grained PAT；
    - Gitee 使用个人访问令牌。
 2. 第一台设备创建专用私有仓库（或绑定已有私有仓库），设置至少 8 位的同步口令（开启端到端加密时）。
 3. 其他设备在「多端同步」中选择“绑定已有仓库”，填入 `所有者/仓库名` 与完全相同的同步口令，首次同步会拉取已有库存。
@@ -74,7 +75,7 @@ Windows、Linux、Android 与 Web/PWA 使用同一份同步协议、同一个 `l
 **连接方式差异**：
 
 - **桌面端**：内嵌 Express 服务只监听 `127.0.0.1` 随机端口；界面使用稳定来源 `lanstock://app/`，协议处理器把 `/api/*` 转发给内嵌服务并附加仅存在于主进程内存的随机访问令牌。数据来源稳定，因此 IndexedDB 跨重启持久；关闭窗口即退出，不常驻后台服务。
-- **Android 端**：不运行 Node 服务。WebView 内直接复用 `server/git.ts`、`server/oauth.ts`、`server/lcsc.ts` 的服务逻辑，将 `fetch` 换成 Capacitor 原生 HTTP 请求并拦截同源 `/api/*`；立创与 Git 请求由 Android 原生网络栈直接发往上游。
+- **Android 端**：不运行 Node 服务。WebView 内直接复用 `server/git.ts`、`server/oauth.ts`、`server/lcsc.ts` 的服务逻辑，将 `fetch` 换成 Capacitor 原生 HTTP 请求并拦截同源 `/api/*`；立创与 Git 请求由 Android 原生网络栈直接发往上游。手机端直接登录会先显示设备码，不自动拉起浏览器，需复制代码后手动点击「打开授权页面」。
 - **Web/PWA**：由运行的 Node 服务托管静态资源并代理同源 `/api/*`；数据保存在浏览器站点存储中。
 
 ## 4. 团队服务器部署（可选）
@@ -184,7 +185,7 @@ Get-FileHash .\desktop\LanStock-<version>-windows-x64-portable.zip -Algorithm SH
 - **平台范围**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面需要常见图形库，并按第 2.2 节处理执行位与 `chrome-sandbox` 权限；Android 最低版本为 8.0。
 - **设备差异**：Android 上的摄像头对焦、文件保存、打印以及不同厂商 WebView 的表现可能随设备与系统版本不同；没有可用摄像头时可通过图片识别、粘贴二维码内容或手动录入完成操作，数据可通过“数据中心”导出备份。
 - **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店，也不提供自动更新或静默升级。升级 Android 时必须使用同一签名密钥；请勿提交或丢失 `android/keystore/` 与 `android/keystore.properties`。
-- **Git 平台与 OAuth**：企业自建 GitLab、Gitee 企业版暂不支持。OAuth 直接登录仅支持 GitHub 与 GitLab（GitHub 需在 OAuth App 中启用 Device Flow，GitLab 需 17.1+ 且授予 `api` 权限），首次使用需要公开的 Client ID，不需要 Client Secret；Gitee 使用个人访问令牌。OAuth 令牌当前不自动刷新，过期或被撤销后需重新授权或改用访问令牌。
+- **Git 平台与 OAuth**：企业自建 GitLab、Gitee 企业版暂不支持。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 需 17.1+）。发布构建内置公开的 GitHub App / GitLab Client ID，不需要 Client Secret，前端不展示内置值并保留自定义入口；GitHub App 只申请 Contents 读写、Repository creation 读写与 Metadata 只读，仅能访问安装时授权的仓库（新建仓库按 GitHub 规则纳入），过期访问令牌在同步前自动续期；GitLab 的 OAuth `api` 权限覆盖账号可见项目，无法按单个项目收窄，建议仅用于个人或受信账号，或改用按项目授权的 Fine-grained PAT。刷新令牌过期/被撤销或 GitLab 令牌失效后需重新授权。Gitee 使用个人访问令牌。
 - **同步与备份**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定；同步采用并集合并，不会传播删除。本地模式下数据只保存在各端本地，卸载应用、清除应用数据或删除桌面用户数据目录会丢失本地数据；完整备份不包含同步令牌与同步口令。团队服务器模式下本地清除不影响服务器副本，但服务器快照目录需由管理员备份。
 - **团队服务器**：需要自行部署与维护 LanStock 服务及 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 明文保存在服务器快照目录中，不提供端到端加密，安全边界依赖 HTTPS / VPN、访问令牌与服务器磁盘权限。团队模式与 Git 多端同步互斥，并会禁用本地清空、恢复备份与演示数据；本地数据清除后重新连接服务器即可恢复库存，服务器快照目录由管理员备份。
 - **立创数据**：搜索与商品详情来自公开页面 / 接口，不是官方开放平台 API，可能调整、限流或变更字段；价格、库存与参数仅供参考，请以立创官方页面为准。

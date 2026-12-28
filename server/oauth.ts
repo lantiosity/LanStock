@@ -14,8 +14,10 @@ import type {
   GitErrorCode,
   GitOAuthPollResponse,
   GitOAuthProviderId,
+  GitOAuthRefreshResponse,
   GitOAuthStartResponse,
   GitOAuthStatusResponse,
+  GitOAuthTokenGrant,
   GitProviderId
 } from '../shared/contracts';
 import { APP_VERSION } from '../shared/version';
@@ -25,12 +27,26 @@ export const OAUTH_REQUEST_TIMEOUT_MS = 20_000;
 const DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code';
 const CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
 
+/**
+ * 发布构建内置的公开 Client ID（不是密钥，无需也不应配置 Client Secret）。
+ * 仅在服务端 / Android 原生桥接内使用，不经由状态接口或界面返回。
+ * GitHub 使用 GitHub App（细粒度权限、设备流）；GitLab 使用启用设备授权的 OAuth Application。
+ */
+export const BUILT_IN_OAUTH_CLIENT_IDS: Readonly<Partial<Record<GitOAuthProviderId, string>>> = Object.freeze({
+  github: 'Iv23li54BRuqUgV8BknB',
+  gitlab: '8def0eb7feb6fe1e04aede3dbb311a9a761b99e86e63c61089c1fe3fc00a20a2'
+});
+
+/** 内置 LanStock Sync GitHub App 的公开安装入口。 */
+export const GITHUB_APP_INSTALL_URL = 'https://github.com/apps/lanstock-sync/installations/new';
+
 interface OAuthProviderConfig {
   name: string;
   envName: string;
   authorizeUrl: string;
   tokenUrl: string;
-  scope: string;
+  /** GitHub App 不按 OAuth scope 授权；GitLab 仍使用 api。 */
+  scope?: string;
   verificationHost: string;
 }
 
@@ -40,7 +56,6 @@ const PROVIDERS: Record<GitOAuthProviderId, OAuthProviderConfig> = {
     envName: 'LANSTOCK_GITHUB_OAUTH_CLIENT_ID',
     authorizeUrl: 'https://github.com/login/device/code',
     tokenUrl: 'https://github.com/login/oauth/access_token',
-    scope: 'repo',
     verificationHost: 'github.com'
   },
   gitlab: {
@@ -55,8 +70,10 @@ const PROVIDERS: Record<GitOAuthProviderId, OAuthProviderConfig> = {
 
 export interface GitOAuthServiceOptions {
   fetchImpl?: GitFetchLike;
-  /** 部署方预配置的公开 Client ID；运行时可被请求中的 Client ID 作为回退替代。 */
+  /** 部署方显式配置的公开 Client ID，优先级最高。 */
   clientIds?: Partial<Record<GitOAuthProviderId, string>>;
+  /** 可注入的内置默认 Client ID（测试用）；不传时使用发布构建内置值。 */
+  builtInClientIds?: Partial<Record<GitOAuthProviderId, string>>;
   timeoutMs?: number;
 }
 
@@ -64,6 +81,7 @@ export interface GitOAuthService {
   status(): GitOAuthStatusResponse;
   start(rawReq: unknown): Promise<GitOAuthStartResponse>;
   poll(rawReq: unknown): Promise<GitOAuthPollResponse>;
+  refresh(rawReq: unknown): Promise<GitOAuthRefreshResponse>;
 }
 
 const defaultFetch: GitFetchLike = (url, init) => globalThis.fetch(url, init);
@@ -197,21 +215,50 @@ async function callOAuthEndpoint(
   }
 }
 
+function normalizeClientIds(
+  source: Partial<Record<GitOAuthProviderId, string>> | undefined
+): Partial<Record<GitOAuthProviderId, string>> {
+  const out: Partial<Record<GitOAuthProviderId, string>> = {};
+  for (const provider of ['github', 'gitlab'] as const) {
+    const id = source?.[provider]?.trim() ?? '';
+    if (id) out[provider] = id;
+  }
+  return out;
+}
+
+function positiveSeconds(value: unknown, max: number): number | undefined {
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(Math.floor(seconds), max) : undefined;
+}
+
+function tokenGrant(data: Record<string, unknown>): GitOAuthTokenGrant | null {
+  const token = text(data.access_token).trim();
+  if (!token) return null;
+  const grant: GitOAuthTokenGrant = { token };
+  const refreshToken = text(data.refresh_token).trim();
+  if (refreshToken) grant.refreshToken = refreshToken;
+  const expiresIn = positiveSeconds(data.expires_in, 31_536_000);
+  if (expiresIn !== undefined) grant.expiresIn = expiresIn;
+  const refreshTokenExpiresIn = positiveSeconds(data.refresh_token_expires_in, 31_536_000);
+  if (refreshTokenExpiresIn !== undefined) grant.refreshTokenExpiresIn = refreshTokenExpiresIn;
+  return grant;
+}
+
 export function createGitOAuthService(options: GitOAuthServiceOptions = {}): GitOAuthService {
   const fetchImpl = options.fetchImpl ?? defaultFetch;
   const rawTimeout = Number(options.timeoutMs);
   const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.floor(rawTimeout) : OAUTH_REQUEST_TIMEOUT_MS;
-  const configured: Partial<Record<GitOAuthProviderId, string>> = {};
-  for (const provider of ['github', 'gitlab'] as const) {
-    const id = options.clientIds?.[provider]?.trim() ?? '';
-    if (id) configured[provider] = id;
-  }
+  const configured = normalizeClientIds(options.clientIds);
+  const defaults = normalizeClientIds(
+    options.builtInClientIds === undefined ? BUILT_IN_OAUTH_CLIENT_IDS : options.builtInClientIds
+  );
   const ctx = { fetchImpl, timeoutMs };
 
   function resolveClientId(provider: GitOAuthProviderId, rawRequested: unknown): string {
     const requested = optionalClientId(rawRequested);
-    const fromConfig = configured[provider] ?? '';
-    const clientId = fromConfig || requested;
+    const explicit = configured[provider];
+    const builtIn = defaults[provider] ?? '';
+    const clientId = explicit ?? (requested || builtIn);
     if (!clientId) {
       throw new GitServiceError(
         503,
@@ -223,13 +270,22 @@ export function createGitOAuthService(options: GitOAuthServiceOptions = {}): Git
     return clientId;
   }
 
+  function providerStatus(provider: GitOAuthProviderId): GitOAuthStatusResponse['providers']['github'] {
+    const explicit = configured[provider];
+    const builtIn = defaults[provider] ?? '';
+    const enabled = explicit !== undefined ? CLIENT_ID_RE.test(explicit) : CLIENT_ID_RE.test(builtIn);
+    const status: GitOAuthStatusResponse['providers']['github'] = { enabled, customizable: explicit === undefined };
+    if (provider === 'github' && enabled && explicit === undefined) status.installUrl = GITHUB_APP_INSTALL_URL;
+    return status;
+  }
+
   return {
     status(): GitOAuthStatusResponse {
       return {
         providers: {
-          github: { enabled: CLIENT_ID_RE.test(configured.github ?? '') },
-          gitee: { enabled: false },
-          gitlab: { enabled: CLIENT_ID_RE.test(configured.gitlab ?? '') }
+          github: providerStatus('github'),
+          gitee: { enabled: false, customizable: false },
+          gitlab: providerStatus('gitlab')
         }
       };
     },
@@ -239,7 +295,8 @@ export function createGitOAuthService(options: GitOAuthServiceOptions = {}): Git
       const provider = requireOAuthProvider(req.provider);
       const clientId = resolveClientId(provider, req.clientId);
       const config = PROVIDERS[provider];
-      const form = new URLSearchParams({ client_id: clientId, scope: config.scope });
+      const form = new URLSearchParams({ client_id: clientId });
+      if (config.scope) form.set('scope', config.scope);
       const { data } = await callOAuthEndpoint(ctx, provider, config.authorizeUrl, form, { acceptOAuthError: false });
       const deviceCode = text(data.device_code).trim();
       const userCode = text(data.user_code).trim();
@@ -275,8 +332,8 @@ export function createGitOAuthService(options: GitOAuthServiceOptions = {}): Git
         grant_type: DEVICE_GRANT_TYPE
       });
       const { data } = await callOAuthEndpoint(ctx, provider, config.tokenUrl, form, { acceptOAuthError: true });
-      const token = text(data.access_token).trim();
-      if (token) return { status: 'success', token };
+      const grant = tokenGrant(data);
+      if (grant) return { status: 'success', ...grant };
       const error = text(data.error).trim();
       if (error === 'authorization_pending') return { status: 'pending' };
       if (error === 'slow_down') {
@@ -293,6 +350,30 @@ export function createGitOAuthService(options: GitOAuthServiceOptions = {}): Git
         'UPSTREAM',
         `${config.name} 授权未完成，请重新发起登录授权或使用访问令牌登录`
       );
+    },
+
+    async refresh(rawReq: unknown): Promise<GitOAuthRefreshResponse> {
+      const req = requireObject(rawReq);
+      const provider = requireOAuthProvider(req.provider);
+      if (provider !== 'github') throw badRequest('BAD_REQUEST', '仅 GitHub App 授权支持刷新访问令牌');
+      const refreshToken = text(req.refreshToken).trim();
+      if (!refreshToken) throw badRequest('BAD_REQUEST', '缺少刷新令牌 refreshToken');
+      if (refreshToken.length > 4096) throw badRequest('BAD_REQUEST', '刷新令牌 refreshToken 过长');
+      const clientId = resolveClientId(provider, req.clientId);
+      const config = PROVIDERS[provider];
+      const form = new URLSearchParams({
+        client_id: clientId,
+        refresh_token: refreshToken,
+        grant_type: 'refresh_token'
+      });
+      const { data } = await callOAuthEndpoint(ctx, provider, config.tokenUrl, form, { acceptOAuthError: true });
+      const grant = tokenGrant(data);
+      if (grant) return grant;
+      const error = text(data.error).trim();
+      if (error === 'bad_refresh_token' || error === 'invalid_grant' || error === 'access_denied') {
+        throw new GitServiceError(401, 'AUTH', `${config.name} 授权已过期或被撤销，请重新授权登录`);
+      }
+      throw new GitServiceError(502, 'UPSTREAM', `${config.name} 授权续期失败，请重新授权登录或使用访问令牌`);
     }
   };
 }

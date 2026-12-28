@@ -165,6 +165,14 @@ export type AppSettings = {
 export type SyncConfig = {
   provider: GitProviderId;
   token: string;
+  /** GitHub App 授权：用于访问令牌到期前自动续期的刷新令牌（仅保存在本机） */
+  refreshToken?: string;
+  /** 访问令牌过期时间（Unix 毫秒）；手动令牌或未返回有效期时为空 */
+  tokenExpiresAt?: number;
+  /** 刷新令牌过期时间（Unix 毫秒） */
+  refreshTokenExpiresAt?: number;
+  /** 用户在本设备自定义的公开 Client ID；使用内置默认时为空（不保存内置值） */
+  oauthClientId?: string;
   accountLogin: string;
   accountName: string;
   accountAvatarUrl: string;

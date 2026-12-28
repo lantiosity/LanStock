@@ -132,14 +132,22 @@ export type GitPutFileResponse = {
 /** 支持 OAuth 2.0 设备授权的平台（GitHub / GitLab 17.1+）；Gitee 暂不支持。 */
 export type GitOAuthProviderId = 'github' | 'gitlab';
 
-/** 当前部署（环境变量或 Android 构建）已预配置的 OAuth Client ID 状态；不返回 Client ID 本身。 */
+/** 各平台直接登录授权状态；只返回能力布尔值与内置应用的安装入口，不返回 Client ID 本身。 */
+export type GitOAuthProviderStatus = {
+  enabled: boolean;
+  /** 设备本地自定义 Client ID 是否可覆盖当前配置；部署方显式指定 Client ID 时为 false。 */
+  customizable: boolean;
+  /** 当前使用内置 GitHub App 时的安装入口；使用环境变量覆盖或其它平台时不返回。 */
+  installUrl?: string;
+};
+
 export type GitOAuthStatusResponse = {
-  providers: Record<GitProviderId, { enabled: boolean }>;
+  providers: Record<GitProviderId, GitOAuthProviderStatus>;
 };
 
 export type GitOAuthStartRequest = {
   provider: GitProviderId;
-  /** 可选的公开 OAuth Client ID；服务端已配置时优先使用服务端配置。 */
+  /** 可选的公开 Client ID；优先级为部署配置 > 设备自定义 > 内置默认。 */
   clientId?: string;
 };
 
@@ -160,12 +168,31 @@ export type GitOAuthPollRequest = {
   clientId?: string;
 };
 
+export type GitOAuthRefreshRequest = {
+  provider: GitProviderId;
+  refreshToken: string;
+  clientId?: string;
+};
+
+/** 授权成功或刷新后得到的访问令牌及可选的续期元数据。 */
+export type GitOAuthTokenGrant = {
+  token: string;
+  /** GitHub App 启用过期令牌时返回；用于访问令牌到期前自动续期。 */
+  refreshToken?: string;
+  /** 访问令牌剩余有效秒数。 */
+  expiresIn?: number;
+  /** 刷新令牌剩余有效秒数。 */
+  refreshTokenExpiresIn?: number;
+};
+
 export type GitOAuthPollResponse =
   | { status: 'pending' }
   | { status: 'slow_down'; interval: number }
-  | { status: 'success'; token: string }
+  | ({ status: 'success' } & GitOAuthTokenGrant)
   | { status: 'expired' }
   | { status: 'denied' };
+
+export type GitOAuthRefreshResponse = GitOAuthTokenGrant;
 
 export type GitErrorCode =
   | 'AUTH'

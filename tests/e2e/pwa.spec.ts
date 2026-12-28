@@ -22,7 +22,7 @@ test.describe('PWA 离线能力', () => {
     await context.setOffline(true);
     try {
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 });
-      await expect(page.locator('.hero-panel h1')).toContainText(/好，我/, { timeout: 15_000 });
+      await expect(page.locator('.hero-panel h1')).toContainText(/(夜深了|早上好|中午好|下午好|晚上好)，我/, { timeout: 15_000 });
       await expect(page.locator('.workspace-count')).toHaveText('13');
       await expect(page.locator('.demo-banner')).toBeVisible();
       // 离线客户端路由与 IndexedDB 库存读取

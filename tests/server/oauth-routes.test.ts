@@ -3,9 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp, type CreateAppOptions } from '../../server/app';
 import { GitServiceError } from '../../server/git';
-import type { GitOAuthService } from '../../server/oauth';
+import { GITHUB_APP_INSTALL_URL, type GitOAuthService } from '../../server/oauth';
 import type {
   GitOAuthPollResponse,
+  GitOAuthRefreshResponse,
   GitOAuthStartResponse,
   GitOAuthStatusResponse
 } from '../../shared/contracts';
@@ -37,15 +38,15 @@ function postJson(request: (pathname: string, init?: RequestInit) => Promise<Res
 function fakeStatus(): GitOAuthStatusResponse {
   return {
     providers: {
-      github: { enabled: true },
-      gitee: { enabled: false },
-      gitlab: { enabled: true }
+      github: { enabled: true, customizable: true, installUrl: GITHUB_APP_INSTALL_URL },
+      gitee: { enabled: false, customizable: false },
+      gitlab: { enabled: true, customizable: true }
     }
   };
 }
 
 function makeFakeOAuth(overrides: Partial<GitOAuthService> = {}) {
-  const calls: Array<{ method: 'start' | 'poll'; request: unknown }> = [];
+  const calls: Array<{ method: 'start' | 'poll' | 'refresh'; request: unknown }> = [];
   const startResponse: GitOAuthStartResponse = {
     provider: 'github',
     deviceCode: 'device-code-1',
@@ -56,6 +57,12 @@ function makeFakeOAuth(overrides: Partial<GitOAuthService> = {}) {
     interval: 5
   };
   const pollResponse: GitOAuthPollResponse = { status: 'pending' };
+  const refreshResponse: GitOAuthRefreshResponse = {
+    token: 'refreshed-access-token',
+    refreshToken: 'refreshed-refresh-token',
+    expiresIn: 28_800,
+    refreshTokenExpiresIn: 15_811_200
+  };
   const service: GitOAuthService = {
     status: () => fakeStatus(),
     start: async (request) => {
@@ -66,9 +73,13 @@ function makeFakeOAuth(overrides: Partial<GitOAuthService> = {}) {
       calls.push({ method: 'poll', request });
       return pollResponse;
     },
+    refresh: async (request) => {
+      calls.push({ method: 'refresh', request });
+      return refreshResponse;
+    },
     ...overrides
   };
-  return { service, calls, startResponse };
+  return { service, calls, startResponse, refreshResponse };
 }
 
 afterEach(async () => {
@@ -84,7 +95,7 @@ afterEach(async () => {
 });
 
 describe('GET /api/git/oauth/status 与 POST /api/git/oauth/* 路由', () => {
-  it('status 返回各平台是否可用；start / poll 将请求体原样转发给 OAuth 服务', async () => {
+  it('status 返回各平台是否可用；start / poll / refresh 将请求体原样转发给 OAuth 服务', async () => {
     const fake = makeFakeOAuth();
     const { request } = await startApp({ oauth: fake.service });
 
@@ -104,13 +115,25 @@ describe('GET /api/git/oauth/status 与 POST /api/git/oauth/* 路由', () => {
     expect(polled.status).toBe(200);
     await expect(polled.json()).resolves.toEqual({ status: 'pending' });
 
+    const refreshed = await postJson(request, '/api/git/oauth/refresh', {
+      provider: 'github',
+      refreshToken: 'refresh-token-1',
+      clientId: 'runtime-client-id-123'
+    });
+    expect(refreshed.status).toBe(200);
+    await expect(refreshed.json()).resolves.toEqual(fake.refreshResponse);
+
     expect(fake.calls).toEqual([
       { method: 'start', request: { provider: 'github', clientId: 'runtime-client-id-123' } },
-      { method: 'poll', request: { provider: 'gitlab', deviceCode: 'device-code-1', clientId: 'runtime-client-id-123' } }
+      { method: 'poll', request: { provider: 'gitlab', deviceCode: 'device-code-1', clientId: 'runtime-client-id-123' } },
+      {
+        method: 'refresh',
+        request: { provider: 'github', refreshToken: 'refresh-token-1', clientId: 'runtime-client-id-123' }
+      }
     ]);
   });
 
-  it('未注入 oauth 服务时使用真实 OAuth 服务与 oauthClientIds；状态只暴露开关', async () => {
+  it('未注入 oauth 服务时使用真实 OAuth 服务与 oauthClientIds；状态不泄露 Client ID', async () => {
     const { request } = await startApp({
       oauthClientIds: { github: 'github-client-id-123456' }
     });
@@ -119,21 +142,26 @@ describe('GET /api/git/oauth/status 与 POST /api/git/oauth/* 路由', () => {
     const text = await status.text();
     expect(JSON.parse(text)).toEqual({
       providers: {
-        github: { enabled: true },
-        gitee: { enabled: false },
-        gitlab: { enabled: false }
+        github: { enabled: true, customizable: false },
+        gitee: { enabled: false, customizable: false },
+        gitlab: { enabled: true, customizable: true }
       }
     });
     expect(text).not.toContain('github-client-id-123456');
+    expect(text).not.toContain('Iv23li54BRuqUgV8BknB');
+    expect(text).not.toContain('8def0eb7feb6fe1e04aede3dbb311a9a761b99e86e63c61089c1fe3fc00a20a2');
   });
 
-  it('OAuth 服务抛出的 GitServiceError 映射为对应的 HTTP 状态与错误码（含未配置 503）', async () => {
+  it('OAuth 服务抛出的 GitServiceError 映射为对应的 HTTP 状态与错误码（含未配置 503 与过期 401）', async () => {
     const fake = makeFakeOAuth({
       start: async () => {
         throw new GitServiceError(503, 'OAUTH_NOT_CONFIGURED', 'GitHub 直接登录授权暂未配置 OAuth Client ID');
       },
       poll: async () => {
         throw new GitServiceError(502, 'UPSTREAM', 'GitHub 授权未完成，请重新发起登录授权');
+      },
+      refresh: async () => {
+        throw new GitServiceError(401, 'AUTH', 'GitHub 授权已过期或被撤销，请重新授权登录');
       }
     });
     const { request } = await startApp({ oauth: fake.service });
@@ -148,6 +176,12 @@ describe('GET /api/git/oauth/status 与 POST /api/git/oauth/* 路由', () => {
     expect(poll.status).toBe(502);
     await expect(poll.json()).resolves.toEqual({
       error: { code: 'UPSTREAM', message: 'GitHub 授权未完成，请重新发起登录授权' }
+    });
+
+    const refresh = await postJson(request, '/api/git/oauth/refresh', { provider: 'github', refreshToken: 'expired-refresh-token' });
+    expect(refresh.status).toBe(401);
+    await expect(refresh.json()).resolves.toEqual({
+      error: { code: 'AUTH', message: 'GitHub 授权已过期或被撤销，请重新授权登录' }
     });
   });
 
