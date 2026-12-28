@@ -1,0 +1,349 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { HttpOptions, HttpResponse } from '@capacitor/core';
+import { createAndroidBridge } from '@/lib/native/android-bridge';
+import { createCapacitorFetch } from '@/lib/native/native-http';
+
+function nativeResponse(
+  status: number,
+  data: unknown,
+  headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8' }
+): HttpResponse {
+  return { status, data, headers, url: '' };
+}
+
+function makeHttp(handler: (options: HttpOptions) => HttpResponse | Promise<HttpResponse>) {
+  const calls: HttpOptions[] = [];
+  const request = vi.fn(async (options: HttpOptions) => {
+    calls.push(options);
+    return handler(options);
+  });
+  return { http: { request }, calls };
+}
+
+function lcedaRecord(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 9243,
+    name: '主流增强型ARM Cortex-M3 MCU，具有64 KB Flash、72 MHz CPU',
+    catalogName: '单片机(MCU/MPU/SOC)',
+    code: 'C8734',
+    brandName: 'ST(意法半导体)',
+    model: 'STM32F103C8T6',
+    stockNumber: '87',
+    stockUnit: '个',
+    standard: 'LQFP-48(7x7)',
+    image: 'https://alimg.szlcsc.com/a.jpg',
+    packageNumber: 250,
+    packageUnit: '托盘',
+    splitRatio: 1,
+    stockStatus: 'yes',
+    pdfFileUrl: '/upload/public/pdf/source/A.pdf',
+    priceList: [{ startNumber: 1, endNumber: 9, price: 8.9 }],
+    ...over
+  };
+}
+
+function jsonRequest(pathname: string, body: unknown): [string, RequestInit] {
+  return [pathname, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }];
+}
+
+describe('CapacitorHttp 原生 fetch 适配', () => {
+  it('把 JSON 对象响应还原成 Response 文本，并保留状态码与响应头', async () => {
+    const { http, calls } = makeHttp(() =>
+      nativeResponse(200, { login: 'alice', id: 1 }, { 'content-type': 'application/json', 'x-test': 'ok' })
+    );
+    const nativeFetch = createCapacitorFetch(http);
+    const response = await nativeFetch('https://api.github.com/user', {
+      method: 'GET',
+      headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer secret' }
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-test')).toBe('ok');
+    await expect(response.json()).resolves.toEqual({ login: 'alice', id: 1 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      url: 'https://api.github.com/user',
+      method: 'GET',
+      responseType: 'text',
+      headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer secret' }
+    });
+    expect(calls[0].data).toBeUndefined();
+  });
+
+  it('表单与 JSON 请求体以字符串传给原生层，空白与中文正常', async () => {
+    const { http, calls } = makeHttp(() => nativeResponse(200, { ok: true }));
+    const nativeFetch = createCapacitorFetch(http);
+    await nativeFetch('https://lceda.cn/api/eda/product/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ keyword: 'NE555', currPage: '2', pageSize: '30' })
+    });
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].data).toBe('keyword=NE555&currPage=2&pageSize=30');
+    expect(calls[0].headers?.['Content-Type']).toContain('application/x-www-form-urlencoded');
+  });
+
+  it('HTML 文本响应原样返回；204/304 无响应体', async () => {
+    const { http } = makeHttp((options) => {
+      if (options.url.includes('/contents/')) {
+        return nativeResponse(204, '', { 'content-type': 'text/html' });
+      }
+      return nativeResponse(200, '<html>参数</html>', { 'content-type': 'text/html' });
+    });
+    const nativeFetch = createCapacitorFetch(http);
+    expect(await (await nativeFetch('https://item.szlcsc.com/1.html')).text()).toBe('<html>参数</html>');
+    const empty = await nativeFetch('https://api.github.com/contents/x');
+    expect(empty.status).toBe(204);
+    expect(await empty.text()).toBe('');
+  });
+
+  it('尊重 AbortSignal：已取消立即拒绝，进行中取消会中止等待', async () => {
+    let release: ((value: HttpResponse) => void) | undefined;
+    const { http } = makeHttp(
+      () =>
+        new Promise<HttpResponse>((resolve) => {
+          release = resolve;
+        })
+    );
+    const nativeFetch = createCapacitorFetch(http);
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(nativeFetch('https://api.github.com/user', { signal: preAborted.signal })).rejects.toMatchObject({
+      name: 'AbortError'
+    });
+
+    const controller = new AbortController();
+    const pending = nativeFetch('https://api.github.com/user', { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    release?.(nativeResponse(200, { late: true }));
+  });
+});
+
+describe('Android 原生 API 桥接：立创查询', () => {
+  it('POST 表单调用 LCEDA，返回与桌面端/Web 端一致的立创搜索结果', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://lceda.cn/api/eda/product/search') {
+        return nativeResponse(200, { code: 200, ok: true, result: { total: 51, productList: [lcedaRecord()] } });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+    const response = await bridge.handle('https://localhost/api/lcsc/search?q=STM32F103C8T6&page=2');
+    expect(response?.status).toBe(200);
+    const body = (await response!.json()) as {
+      page: number;
+      total: number;
+      totalPages: number;
+      items: Array<Record<string, unknown>>;
+    };
+    expect(body.page).toBe(2);
+    expect(body.total).toBe(51);
+    expect(body.totalPages).toBe(2);
+    expect(body.items[0]).toMatchObject({
+      lcscCode: 'C8734',
+      mpn: 'STM32F103C8T6',
+      brand: 'ST(意法半导体)',
+      price: 8.9,
+      stock: 87,
+      datasheetUrl: 'https://atta.szlcsc.com/upload/public/pdf/source/A.pdf'
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      url: 'https://lceda.cn/api/eda/product/search',
+      method: 'POST',
+      data: 'keyword=STM32F103C8T6&currPage=2&pageSize=30'
+    });
+    expect(calls[0].headers?.['Content-Type']).toContain('application/x-www-form-urlencoded');
+  });
+
+  it('编号查询会补全商品详情参数；未找到返回 404 NOT_FOUND', async () => {
+    const { http } = makeHttp((options) => {
+      if (options.url === 'https://lceda.cn/api/eda/product/search') {
+        return nativeResponse(200, { code: 200, ok: true, result: { total: 1, productList: [lcedaRecord()] } });
+      }
+      if (options.url === 'https://item.szlcsc.com/9243.html') {
+        const nextData = {
+          props: {
+            pageProps: {
+              webData: {
+                paramList: [
+                  { parameterName: '工作电压', parameterDetailValue: '2V~3.6V' },
+                  { parameterName: '内核', parameterDetailValue: 'ARM Cortex-M3' }
+                ]
+              }
+            }
+          }
+        };
+        return nativeResponse(200, `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nextData)}</script></html>`, {
+          'content-type': 'text/html'
+        });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+    const found = await bridge.handle('https://localhost/api/lcsc/product/c8734');
+    expect(found?.status).toBe(200);
+    const item = ((await found!.json()) as { item: Record<string, unknown> }).item;
+    expect(item.lcscCode).toBe('C8734');
+    expect(item.params).toMatchObject({ 工作电压: '2V~3.6V', 内核: 'ARM Cortex-M3' });
+
+    const { http: emptyHttp } = makeHttp(() =>
+      nativeResponse(200, { code: 200, ok: true, result: { total: 0, productList: [] } })
+    );
+    const emptyBridge = createAndroidBridge({ http: emptyHttp });
+    const missing = await emptyBridge.handle('https://localhost/api/lcsc/product/C999999');
+    expect(missing?.status).toBe(404);
+    await expect(missing!.json()).resolves.toEqual({ error: { code: 'NOT_FOUND', message: '未找到该立创编号' } });
+  });
+
+  it('校验 q / page / 编号，并映射上游错误码，与桌面路由保持一致', async () => {
+    const { http } = makeHttp(() => nativeResponse(500, 'upstream exploded', { 'content-type': 'text/plain' }));
+    const bridge = createAndroidBridge({ http });
+    const cases: Array<[string, number, string]> = [
+      ['/api/lcsc/search', 400, 'BAD_REQUEST'],
+      ['/api/lcsc/search?q=%20%20', 400, 'BAD_REQUEST'],
+      ['/api/lcsc/search?q=NE555&page=0', 400, 'BAD_REQUEST'],
+      ['/api/lcsc/search?q=NE555&page=51', 400, 'BAD_REQUEST'],
+      ['/api/lcsc/search?q=NE555&page=1&page=2', 400, 'BAD_REQUEST'],
+      ['/api/lcsc/product/NOT-A-CODE', 400, 'BAD_REQUEST'],
+      ['/api/lcsc/unknown', 404, 'NOT_FOUND']
+    ];
+    for (const [pathname, status, code] of cases) {
+      const response = await bridge.handle(`https://localhost${pathname}`);
+      expect(response?.status, pathname).toBe(status);
+      expect(((await response!.json()) as { error: { code: string } }).error.code, pathname).toBe(code);
+    }
+    const upstreamError = await bridge.handle('https://localhost/api/lcsc/search?q=NE555');
+    expect(upstreamError?.status).toBe(502);
+    const error = ((await upstreamError!.json()) as { error: { code: string; message: string } }).error;
+    expect(error.code).toBe('LCSC_UPSTREAM');
+    expect(error.message).toContain('HTTP 500');
+    expect(error.message).not.toContain('upstream exploded');
+  });
+});
+
+describe('Android 原生 API 桥接：Git 加密同步代理', () => {
+  it('可通过 gitBaseUrls 将请求指向本地模拟上游（跨端联调测试开关）', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'http://127.0.0.1:19555/user') {
+        return nativeResponse(200, { login: 'lan-dev', name: 'Lan Dev', html_url: 'https://github.com/lan-dev' });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http, gitBaseUrls: { github: 'http://127.0.0.1:19555/' } });
+    const [pathname, init] = jsonRequest('/api/git/verify', { provider: 'github', token: 'ghp_local_test_token_123456' });
+    const response = await bridge.handle(`https://localhost${pathname}`, init);
+    expect(response?.status).toBe(200);
+    expect(calls[0].url).toBe('http://127.0.0.1:19555/user');
+    expect(calls[0].headers?.Authorization).toBe('Bearer ghp_local_test_token_123456');
+  });
+
+  it('GitHub 令牌验证经原生 HTTP 发往 api.github.com，响应映射为账户信息', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://api.github.com/user') {
+        return nativeResponse(200, {
+          login: 'lan-dev',
+          name: 'Lan Dev',
+          avatar_url: 'https://avatars.githubusercontent.com/u/1',
+          html_url: 'https://github.com/lan-dev'
+        });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+    const [pathname, init] = jsonRequest('/api/git/verify', { provider: 'github', token: 'ghp_e2e_valid_token_123456' });
+    const response = await bridge.handle(`https://localhost${pathname}`, init);
+    expect(response?.status).toBe(200);
+    await expect(response!.json()).resolves.toEqual({
+      account: {
+        provider: 'github',
+        login: 'lan-dev',
+        name: 'Lan Dev',
+        avatarUrl: 'https://avatars.githubusercontent.com/u/1',
+        htmlUrl: 'https://github.com/lan-dev'
+      }
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://api.github.com/user');
+    expect(calls[0].headers?.Authorization).toBe('Bearer ghp_e2e_valid_token_123456');
+    expect(calls[0].headers?.['User-Agent']).toBe('LanStock/0.1.0');
+  });
+
+  it('读取私有仓库同步文件：路径编码、Base64 UTF-8 解码（含中文与换行）与 sha 版本', async () => {
+    const content = '{"format":"lanstock-sync","note":"LanStock 同步"}';
+    const base64 = Buffer.from(content, 'utf8').toString('base64').replace(/(.{16})/g, '$1\n');
+    const { http, calls } = makeHttp((options) => {
+      if (options.url.includes('/repos/lan-dev/lanstock-sync/contents/')) {
+        return nativeResponse(200, { type: 'file', encoding: 'base64', content: base64, sha: 'sha-1' });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+    const [pathname, init] = jsonRequest('/api/git/file/get', {
+      provider: 'github',
+      token: 'ghp_valid_token_123456',
+      repo: { provider: 'github', owner: 'lan-dev', name: 'lanstock-sync', branch: 'main' },
+      path: 'lanstock-sync.json'
+    });
+    const response = await bridge.handle(`https://localhost${pathname}`, init);
+    expect(response?.status).toBe(200);
+    await expect(response!.json()).resolves.toEqual({
+      file: { exists: true, content, version: 'sha-1', revision: 'sha-1' }
+    });
+    expect(calls[0].url).toBe('https://api.github.com/repos/lan-dev/lanstock-sync/contents/lanstock-sync.json?ref=main');
+    expect(calls[0].method).toBe('GET');
+  });
+
+  it('上游 401 映射为 401 AUTH，且错误信息不包含访问令牌', async () => {
+    const token = 'ghp_super_secret_token_987654321';
+    const { http } = makeHttp(() =>
+      nativeResponse(401, { message: `Bad credentials: ${token}` }, { 'content-type': 'application/json' })
+    );
+    const bridge = createAndroidBridge({ http });
+    const [pathname, init] = jsonRequest('/api/git/verify', { provider: 'github', token });
+    const response = await bridge.handle(`https://localhost${pathname}`, init);
+    expect(response?.status).toBe(401);
+    const text = await response!.text();
+    expect(text).not.toContain(token);
+    const body = JSON.parse(text) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe('AUTH');
+    expect(body.error.message).toContain('身份验证失败');
+    expect(body.error.message).toContain('***');
+  });
+
+  it('Git 请求校验与错误映射：非法 JSON、缺字段、非法 provider、未知接口', async () => {
+    const { http } = makeHttp(() => nativeResponse(200, {}));
+    const bridge = createAndroidBridge({ http });
+    const cases: Array<[string, RequestInit, number, string]> = [
+      ['/api/git/verify', { method: 'POST', body: '{bad json' }, 400, 'BAD_REQUEST'],
+      ['/api/git/verify', { method: 'POST', body: '[]' }, 400, 'BAD_REQUEST'],
+      ['/api/git/verify', { method: 'POST', body: '{}' }, 400, 'BAD_REQUEST'],
+      ['/api/git/verify', { method: 'POST', body: JSON.stringify({ provider: 'svn', token: 'x' }) }, 400, 'BAD_REQUEST'],
+      ['/api/git/verify', { method: 'POST', body: JSON.stringify({ provider: 'github', token: '' }) }, 400, 'BAD_REQUEST'],
+      ['/api/git/file/put', { method: 'POST', body: JSON.stringify({ provider: 'github', token: 'x', repo: {}, path: 'a', message: 'm' }) }, 400, 'BAD_REQUEST'],
+      ['/api/git/file/put', { method: 'POST', body: JSON.stringify({ provider: 'github', token: 'x', repo: {}, path: 'a', message: 'm', contentBase64: '***' }) }, 400, 'BAD_REQUEST'],
+      ['/api/git/unknown', { method: 'POST', body: '{}' }, 404, 'NOT_FOUND'],
+      ['/api/unknown', {}, 404, 'NOT_FOUND']
+    ];
+    for (const [pathname, init, status, code] of cases) {
+      const response = await bridge.handle(`https://localhost${pathname}`, init);
+      expect(response?.status, pathname).toBe(status);
+      expect(((await response!.json()) as { error: { code: string } }).error.code, pathname).toBe(code);
+    }
+  });
+
+  it('重写 fetch 时仅接管同源 /api，对其它请求与 /api/health 行为正确', async () => {
+    const { http } = makeHttp((options) => {
+      if (options.url === 'https://api.github.com/user') {
+        return nativeResponse(200, { login: 'native-user', html_url: 'https://github.com/native-user' });
+      }
+      return nativeResponse(200, { code: 200, ok: true, result: { total: 0, productList: [] } });
+    });
+    const bridge = createAndroidBridge({ http });
+    expect(await bridge.handle('https://localhost/inventory')).toBeNull();
+
+    const health = await bridge.handle('https://localhost/api/health');
+    expect(health?.status).toBe(200);
+    await expect(health!.json()).resolves.toMatchObject({ ok: true, version: '0.1.0' });
+  });
+});
