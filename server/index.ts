@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { APP_VERSION, createApp } from './app';
 import { oauthClientIdsFromEnv } from './oauth';
 import { createServerStorage, type ServerStorageService } from './storage';
+import { getLocalSystemIdentity } from './system-identity';
 
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_HOST = '0.0.0.0';
@@ -119,6 +120,7 @@ export function startServer(options: StartServerOptions = {}): Server {
   const app = createApp({
     ...(options.staticDir !== undefined ? { staticDir: options.staticDir } : {}),
     oauthClientIds: oauthClientIdsFromEnv(process.env),
+    systemIdentity: getLocalSystemIdentity(),
     storage
   });
   const server = app.listen(port, host, () => {

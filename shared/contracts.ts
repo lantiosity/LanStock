@@ -212,6 +212,13 @@ export type HealthResponse = {
   time: string;
 };
 
+/** 当前客户端本机的默认设备名与用户名；仅本机可信环境返回，无法获取时 available=false。 */
+export type SystemIdentityResponse = {
+  available: boolean;
+  deviceName: string;
+  username: string;
+};
+
 /* ------------------------------ 团队服务器存储 ------------------------------ */
 
 /** 团队服务器存储状态；status 接口公开，不返回访问令牌。 */

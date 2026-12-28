@@ -8,7 +8,7 @@ test.describe('工作台与库存', () => {
     await expect(page.getByRole('button', { name: /载入演示数据/ }).first()).toBeVisible();
     await seedDemo(page);
 
-    await expect(page.locator('.hero-panel h1')).toContainText(/(夜深了|早上好|中午好|下午好|晚上好)，我/);
+    await expect(page.locator('.hero-panel h1')).toContainText(/(夜深了|早上好|中午好|下午好|晚上好)，\S/);
     await expect(page.locator('.valuation-panel')).toContainText('库存估值');
     await expect(page.locator('.flow-card')).toContainText('近 14 天出入库节奏');
     await expect(page.locator('.restock-row')).toHaveCount(3);

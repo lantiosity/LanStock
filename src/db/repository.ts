@@ -37,6 +37,12 @@ import {
 } from '@/lib/inventory';
 import { shortCode, uid } from '@/lib/utils';
 import { METHOD_LABELS, STORAGE_KEYS } from '@/lib/constants';
+import {
+  detectSystemIdentity,
+  guessDeviceName,
+  sanitizeSystemIdentityText,
+  type SystemIdentity
+} from '@/lib/system-identity';
 
 /* ------------------------------ 选项与返回类型 ------------------------------ */
 
@@ -178,14 +184,17 @@ const META_KEYS = [
   'minStock', 'moq', 'notes'
 ] as const;
 
-function guessDeviceName(): string {
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  if (/Android|iPhone|iPad|Mobile/i.test(ua)) return '手机端';
-  if (/Macintosh/i.test(ua)) return 'Mac 电脑';
-  if (/Windows/i.test(ua)) return 'Windows 电脑';
-  if (/Linux/i.test(ua)) return 'Linux 电脑';
-  return '我的设备';
+export type SystemIdentityInput = Partial<Pick<SystemIdentity, 'deviceName' | 'username'>>;
+export type SystemIdentityResolver = () => Promise<SystemIdentityInput>;
+
+export interface InventoryRepositoryOptions {
+  /** 仅测试注入；缺省使用 /api/system/identity 与平台回退。 */
+  resolveSystemIdentity?: SystemIdentityResolver;
 }
+
+const IDENTITY_DEFAULTS_VERSION = 1;
+const LEGACY_DEVICE_NAMES = new Set(['Windows 电脑', 'Linux 电脑', 'Mac 电脑', '手机端', '我的设备']);
+const LEGACY_ACTOR_NAMES = new Set(['我']);
 
 function safeUrl(value: unknown): string {
   const s = cleanLine(value).replace(/^[<"']+|[>"']+$/g, '');
@@ -241,15 +250,15 @@ function parseIsoOrNow(createdAt?: string): { iso: string; ms: number } {
   return { iso: new Date(ms).toISOString(), ms };
 }
 
-function defaultSettings(): AppSettings {
+function defaultSettings(identity: SystemIdentityInput = {}): AppSettings {
   return {
     workspaceName: '我的元件库',
-    actorName: '我',
+    actorName: sanitizeSystemIdentityText(identity.username, 30) || '我',
     deviceId:
       typeof crypto !== 'undefined' && crypto.randomUUID
         ? crypto.randomUUID()
         : `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-    deviceName: guessDeviceName(),
+    deviceName: sanitizeSystemIdentityText(identity.deviceName, 40) || guessDeviceName(),
     defaultLocation: '默认库位',
     defaultSupplier: '立创商城',
     defaultMinStock: 10,
@@ -262,12 +271,15 @@ function defaultSettings(): AppSettings {
 export class InventoryRepository {
   readonly db: LanStockDB;
   private lock: AsyncMutex;
+  private readonly identityResolver: SystemIdentityResolver;
+  private identityPromise: Promise<SystemIdentityInput> | null = null;
   private clock: HlcClock | null = null;
   private listeners = new Set<() => void>();
 
-  constructor(db: LanStockDB = getDb(), lock: AsyncMutex = dataWriteMutex) {
+  constructor(db: LanStockDB = getDb(), lock: AsyncMutex = dataWriteMutex, options: InventoryRepositoryOptions = {}) {
     this.db = db;
     this.lock = lock;
+    this.identityResolver = options.resolveSystemIdentity ?? detectSystemIdentity;
   }
 
   subscribe(listener: () => void): () => void {
@@ -289,15 +301,44 @@ export class InventoryRepository {
     return this.lock.run(fn);
   }
 
+  private resolveSystemIdentity(): Promise<SystemIdentityInput> {
+    if (!this.identityPromise) {
+      this.identityPromise = Promise.resolve()
+        .then(() => this.identityResolver())
+        .catch(() => ({}));
+    }
+    return this.identityPromise;
+  }
+
   private async ensureSettingsRecord(): Promise<AppSettings> {
-    const row = await this.db.meta.get(STORAGE_KEYS.settings);
-    const def = defaultSettings();
+    const [row, identityVersionRow] = await Promise.all([
+      this.db.meta.get(STORAGE_KEYS.settings),
+      this.db.meta.get(STORAGE_KEYS.identityDefaultsVersion)
+    ]);
     const stored = row && row.value && typeof row.value === 'object' ? (row.value as Partial<AppSettings>) : {};
+    const storedActorName = typeof stored.actorName === 'string' && stored.actorName.trim() ? stored.actorName : '';
+    const storedDeviceName = typeof stored.deviceName === 'string' && stored.deviceName.trim() ? stored.deviceName : '';
+    const identityApplied =
+      typeof identityVersionRow?.value === 'number' && identityVersionRow.value >= IDENTITY_DEFAULTS_VERSION;
+    const identity = identityApplied && storedActorName && storedDeviceName ? {} : await this.resolveSystemIdentity();
+    const def = defaultSettings(identity);
+    let actorName = storedActorName || def.actorName;
+    let deviceName = storedDeviceName || def.deviceName;
+    if (!identityApplied) {
+      const detectedActor = sanitizeSystemIdentityText(identity.username, 30);
+      const detectedDevice = sanitizeSystemIdentityText(identity.deviceName, 40);
+      if ((!storedActorName || LEGACY_ACTOR_NAMES.has(storedActorName.trim())) && detectedActor) {
+        actorName = detectedActor;
+      }
+      if ((!storedDeviceName || LEGACY_DEVICE_NAMES.has(storedDeviceName.trim())) && detectedDevice) {
+        deviceName = detectedDevice;
+      }
+    }
     const merged: AppSettings = {
       workspaceName: typeof stored.workspaceName === 'string' && stored.workspaceName.trim() ? stored.workspaceName : def.workspaceName,
-      actorName: typeof stored.actorName === 'string' && stored.actorName.trim() ? stored.actorName : def.actorName,
+      actorName,
       deviceId: typeof stored.deviceId === 'string' && stored.deviceId ? stored.deviceId : def.deviceId,
-      deviceName: typeof stored.deviceName === 'string' && stored.deviceName.trim() ? stored.deviceName : def.deviceName,
+      deviceName,
       defaultLocation: typeof stored.defaultLocation === 'string' && stored.defaultLocation.trim() ? stored.defaultLocation : def.defaultLocation,
       defaultSupplier: typeof stored.defaultSupplier === 'string' ? stored.defaultSupplier : def.defaultSupplier,
       defaultMinStock:
@@ -306,7 +347,12 @@ export class InventoryRepository {
           : def.defaultMinStock,
       onboardingDismissed: Boolean(stored.onboardingDismissed)
     };
-    if (!row) await this.db.meta.put({ key: STORAGE_KEYS.settings, value: merged });
+    if (!row || merged.actorName !== storedActorName || merged.deviceName !== storedDeviceName) {
+      await this.db.meta.put({ key: STORAGE_KEYS.settings, value: merged });
+    }
+    if (!identityApplied) {
+      await this.db.meta.put({ key: STORAGE_KEYS.identityDefaultsVersion, value: IDENTITY_DEFAULTS_VERSION });
+    }
     return merged;
   }
 
@@ -1570,8 +1616,12 @@ export class InventoryRepository {
   }
 }
 
-export function createRepository(db: LanStockDB = getDb(), lock: AsyncMutex = dataWriteMutex): InventoryRepository {
-  return new InventoryRepository(db, lock);
+export function createRepository(
+  db: LanStockDB = getDb(),
+  lock: AsyncMutex = dataWriteMutex,
+  options: InventoryRepositoryOptions = {}
+): InventoryRepository {
+  return new InventoryRepository(db, lock, options);
 }
 
 /** 前端默认单例；测试请使用 createRepository(createDb(uniqueName))。 */

@@ -27,6 +27,7 @@ import path from 'node:path';
 import { createApp } from '../server/app';
 import { createGitService } from '../server/git';
 import { oauthClientIdsFromEnv } from '../server/oauth';
+import { getLocalSystemIdentity } from '../server/system-identity';
 import type { GitProviderId } from '../shared/contracts';
 
 const APP_SCHEME = 'lanstock';
@@ -110,6 +111,7 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     staticDir,
     apiToken: token,
     oauthClientIds: oauthClientIdsFromEnv(process.env),
+    systemIdentity: getLocalSystemIdentity(),
     // 桌面壳可通过团队服务器模式连接用户指定的远程 LanStock 服务器；仍只允许 HTTP(S) 网络请求。
     cspConnectSrc: "'self' https: http:",
     ...(git ? { git } : {})

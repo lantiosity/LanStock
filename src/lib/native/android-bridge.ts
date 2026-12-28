@@ -22,8 +22,10 @@ import type {
   GitVerifyResponse,
   HealthResponse,
   LcscProductResponse,
-  LcscSearchResponse
+  LcscSearchResponse,
+  SystemIdentityResponse
 } from '@shared/contracts';
+import { registerPlugin } from '@capacitor/core';
 import { createGitService, GitServiceError, type GitFetchLike, type GitService } from '../../../server/git';
 import { createGitOAuthService, type GitOAuthService } from '../../../server/oauth';
 import {
@@ -41,6 +43,12 @@ const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
 type JsonObject = Record<string, unknown>;
 type LcscRouteService = Pick<LcscService, 'searchLcsc' | 'getLcscProduct'>;
 
+interface NativeSystemIdentityPlugin {
+  getIdentity(): Promise<{ deviceName?: string; username?: string }>;
+}
+
+const nativeSystemIdentity = registerPlugin<NativeSystemIdentityPlugin>('SystemIdentity');
+
 export interface AndroidBridgeDeps {
   /** 原生 HTTP 客户端（测试可注入假实现） */
   http?: NativeHttpClient;
@@ -56,6 +64,8 @@ export interface AndroidBridgeDeps {
   oauthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
   /** 可注入的 OAuth Client ID 内置默认值（测试用）；缺省使用发布构建内置值 */
   builtInOAuthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
+  /** 原生系统身份提供器（测试可注入）；缺省读取 Android 系统设备名与用户名 */
+  systemIdentity?: () => Promise<{ deviceName?: string; username?: string }>;
 }
 
 export interface AndroidApiBridge {
@@ -150,6 +160,7 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
       clientIds: deps.oauthClientIds,
       builtInClientIds: deps.builtInOAuthClientIds
     });
+  const systemIdentity = deps.systemIdentity ?? (() => nativeSystemIdentity.getIdentity());
 
   async function handleLcscGet(url: URL): Promise<Response> {
     if (url.pathname === '/api/lcsc/search') {
@@ -269,6 +280,22 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
       try {
         if (method === 'GET' && url.pathname === '/api/health') {
           const body: HealthResponse = { ok: true, version: APP_VERSION, time: new Date().toISOString() };
+          return json(200, body);
+        }
+        if (method === 'GET' && url.pathname === '/api/system/identity') {
+          let identity: { deviceName?: string; username?: string } | null = null;
+          try {
+            identity = await systemIdentity();
+          } catch {
+            identity = null;
+          }
+          const deviceName = typeof identity?.deviceName === 'string' ? identity.deviceName : '';
+          const username = typeof identity?.username === 'string' ? identity.username : '';
+          const body: SystemIdentityResponse = {
+            available: Boolean(deviceName.trim() || username.trim()),
+            deviceName,
+            username
+          };
           return json(200, body);
         }
         if (method === 'GET' && url.pathname === '/api/git/oauth/status') {

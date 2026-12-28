@@ -197,7 +197,7 @@ export default function Settings() {
               <div>
                 <span className="eyebrow">WORKSPACE</span>
                 <h2>工作区与身份</h2>
-                <p>工作区名称显示在侧栏与导出信息中；操作人名称会记录在每张入库、出库与调整单据上。</p>
+                <p>工作区名称显示在侧栏与导出信息中；操作人名称与设备名称默认自动获取当前系统用户名与设备名，并可在此修改。</p>
               </div>
               <span className="settings-card-icon"><UserRound size={21} /></span>
             </div>
@@ -210,10 +210,10 @@ export default function Settings() {
               <Field label="工作区名称" required htmlFor="set-workspace" hint="例如：我的元件库 / 硬件实验室 / 项目 A 仓库">
                 <Input id="set-workspace" value={workspaceName} onChange={(e) => { setWorkspaceName(e.target.value); setFormError(''); }} maxLength={40} />
               </Field>
-              <Field label="操作人名称" required htmlFor="set-actor" hint="记录在单据与流水上的操作者名称">
+              <Field label="操作人名称" required htmlFor="set-actor" hint="默认自动获取当前系统用户名，可修改；记录在单据与流水上">
                 <Input id="set-actor" value={actorName} onChange={(e) => { setActorName(e.target.value); setFormError(''); }} maxLength={30} />
               </Field>
-              <Field label="本机设备名称" required htmlFor="set-device" hint="用于在多端同步中区分不同设备">
+              <Field label="本机设备名称" required htmlFor="set-device" hint="默认自动获取当前设备名，可修改；用于在多端同步中区分不同设备">
                 <Input id="set-device" value={deviceName} onChange={(e) => { setDeviceName(e.target.value); setFormError(''); }} maxLength={40} />
               </Field>
               <Field label="默认库位" required htmlFor="set-location" hint="入库表单的默认库位；已有物料不会被改写">

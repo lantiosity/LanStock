@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createDb, type LanStockDB } from '@/db/db';
 import { createRepository, type InventoryRepository } from '@/db/repository';
 import { AsyncMutex } from '@/lib/lock';
+import { STORAGE_KEYS } from '@/lib/constants';
 import type { InboundInput } from '@/types';
 import type { ParsedInventoryRow } from '@/lib/parsers/inventory-import';
 
@@ -12,6 +13,14 @@ function setup(): InventoryRepository {
   const db = createDb(`lanstock-test-${Date.now()}-${++seq}`);
   openDbs.push(db);
   return createRepository(db, new AsyncMutex());
+}
+
+function setupWithIdentity(
+  resolveSystemIdentity: () => Promise<{ deviceName?: string; username?: string }>
+): InventoryRepository {
+  const db = createDb(`lanstock-test-${Date.now()}-${++seq}`);
+  openDbs.push(db);
+  return createRepository(db, new AsyncMutex(), { resolveSystemIdentity });
 }
 
 afterEach(async () => {
@@ -159,6 +168,83 @@ describe('仓储：初始化与入库', () => {
     await expect(repo.undoOperation(opId, { actor: '我' })).rejects.toThrow(/库存不足/);
     expect((await repo.db.items.get(itemId))?.stock).toBe(4);
     expect(await repo.db.operations.count()).toBe(2);
+  });
+});
+
+describe('仓储：默认设备名与操作人名称自动探测', () => {
+  it('首次初始化使用清理后的系统设备名与用户名，并同步设备记录', async () => {
+    const repo = setupWithIdentity(async () => ({
+      deviceName: '  DESKTOP-ABC\t\u0000  ',
+      username: '  alice\t007  '
+    }));
+    const settings = await repo.init();
+    expect(settings.actorName).toBe('alice 007');
+    expect(settings.deviceName).toBe('DESKTOP-ABC');
+    expect((await repo.db.devices.get(settings.deviceId))?.name).toBe('DESKTOP-ABC');
+    expect((await repo.db.meta.get(STORAGE_KEYS.identityDefaultsVersion))?.value).toBe(1);
+  });
+
+  it('自动获取的名称遵守设置长度上限；无法获取时回退到通用默认值', async () => {
+    const capped = await setupWithIdentity(async () => ({
+      deviceName: 'D'.repeat(60),
+      username: 'u'.repeat(45)
+    })).init();
+    expect(capped.deviceName).toHaveLength(40);
+    expect(capped.actorName).toHaveLength(30);
+
+    const fallback = await setupWithIdentity(async () => ({ deviceName: '', username: '' })).init();
+    expect(fallback.actorName).toBe('我');
+    expect(fallback.deviceName).toBeTruthy();
+  });
+
+  it('旧版自动默认值迁移为新探测值，混合或完整的手动自定义均保留', async () => {
+    const legacy = {
+      workspaceName: '我的元件库',
+      actorName: '我',
+      deviceId: 'legacy-device',
+      deviceName: 'Windows 电脑',
+      defaultLocation: '默认库位',
+      defaultSupplier: '立创商城',
+      defaultMinStock: 10,
+      onboardingDismissed: false
+    };
+    const migrated = setupWithIdentity(async () => ({ deviceName: 'DESKTOP-ABC', username: 'alice' }));
+    await migrated.db.meta.put({ key: STORAGE_KEYS.settings, value: legacy });
+    const settings = await migrated.init();
+    expect(settings).toMatchObject({
+      workspaceName: '我的元件库',
+      deviceId: 'legacy-device',
+      actorName: 'alice',
+      deviceName: 'DESKTOP-ABC'
+    });
+    expect((await migrated.db.devices.get('legacy-device'))?.name).toBe('DESKTOP-ABC');
+    expect((await migrated.db.meta.get(STORAGE_KEYS.identityDefaultsVersion))?.value).toBe(1);
+
+    const mixed = setupWithIdentity(async () => ({ deviceName: 'DESKTOP-ABC', username: 'alice' }));
+    await mixed.db.meta.put({
+      key: STORAGE_KEYS.settings,
+      value: { ...legacy, actorName: '张三', deviceName: 'Windows 电脑' }
+    });
+    expect(await mixed.init()).toMatchObject({ actorName: '张三', deviceName: 'DESKTOP-ABC' });
+
+    const custom = setupWithIdentity(async () => ({ deviceName: 'DESKTOP-ABC', username: 'alice' }));
+    await custom.db.meta.put({
+      key: STORAGE_KEYS.settings,
+      value: { ...legacy, actorName: '张三', deviceName: '我的工作站' }
+    });
+    expect(await custom.init()).toMatchObject({ actorName: '张三', deviceName: '我的工作站' });
+  });
+
+  it('迁移完成后主动改回旧默认名称也不会再次被自动覆盖', async () => {
+    let resolved = 0;
+    const repo = setupWithIdentity(async () => {
+      resolved++;
+      return { deviceName: 'DESKTOP-ABC', username: 'alice' };
+    });
+    expect(await repo.init()).toMatchObject({ actorName: 'alice', deviceName: 'DESKTOP-ABC' });
+    await repo.updateSettings({ actorName: '我', deviceName: 'Windows 电脑' });
+    expect(await repo.init()).toMatchObject({ actorName: '我', deviceName: 'Windows 电脑' });
+    expect(resolved).toBe(1);
   });
 });
 

@@ -521,3 +521,41 @@ describe('Android 原生 API 桥接：直接登录授权（OAuth 设备授权）
     expect(String(calls[0].data)).toContain('scope=api');
   });
 });
+
+describe('Android 原生 API 桥接：默认系统身份', () => {
+  it('GET /api/system/identity 返回原生设备名与用户名，不发起 HTTP 请求', async () => {
+    const { http, calls } = makeHttp(() => nativeResponse(500, { message: 'should not be called' }));
+    const bridge = createAndroidBridge({
+      http,
+      systemIdentity: async () => ({ deviceName: 'Pixel 9', username: 'alice' })
+    });
+    const response = await bridge.handle('https://localhost/api/system/identity');
+    expect(response?.status).toBe(200);
+    await expect(response!.json()).resolves.toEqual({
+      available: true,
+      deviceName: 'Pixel 9',
+      username: 'alice'
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('原生插件不可用或报错时返回 available=false，且只接受 GET', async () => {
+    const { http } = makeHttp(() => nativeResponse(500, { message: 'should not be called' }));
+    const bridge = createAndroidBridge({
+      http,
+      systemIdentity: async () => {
+        throw new Error('native unavailable');
+      }
+    });
+    const failed = await bridge.handle('https://localhost/api/system/identity');
+    expect(failed?.status).toBe(200);
+    await expect(failed!.json()).resolves.toEqual({ available: false, deviceName: '', username: '' });
+
+    const post = await bridge.handle('https://localhost/api/system/identity', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    expect(post?.status).toBe(404);
+  });
+});

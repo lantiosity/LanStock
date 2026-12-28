@@ -288,6 +288,12 @@ for attempt in 1..3:
 - **配置与保护**：团队服务器配置保存在 IndexedDB `meta.serverStorage`（`enabled/serverUrl/token/serverName/lastSyncAt/lastStatus/lastError/lastRevision`），仅存在当前设备。`ServerStorageProvider` 负责连接（先校验状态与令牌，再合并当前设备数据到服务器）、退出（移除地址与令牌，本地缓存保留为本地库存）、手动同步与「从服务器重新载入本机缓存」（`replaceLocalWithServerData` 清空本地库存表并写入服务器快照，保留本地设置与配置）。
 - **模式互斥与保护**：团队服务器与 Git 多端同步不能同时启用——连接前检查 `syncConfig`，Git 侧 `SyncContext` 在团队模式下停用并阻止自动同步；`SyncCenter` 显示提示而非配置向导。启用团队模式后，`clearDemoData` / `clearAllInventory` / `restoreBackup` 在仓储层拒绝执行，`seedDemoData` 拒绝载入演示数据；设置页、工作台与数据中心对应按钮禁用。页眉同步徽标、侧栏卡片、移动端「更多」与命令面板均增加团队服务器入口。
 
+### 3.9 默认设备名与操作人名称（系统身份）
+
+- **探测来源**：`server/system-identity.ts` 使用 Node `os.hostname()` 与 `os.userInfo().username`（失败时回退 `USERNAME` / `USER` / `LOGNAME`）；`server/index.ts` 与 `desktop/main.ts` 将其注入 `createApp({ systemIdentity })`。Android 通过 `SystemIdentityPlugin`（`android/app/src/main/java/cn/lanstock/app/SystemIdentityPlugin.java`）读取用户可见设备名（`Settings.Global.DEVICE_NAME`，缺失时回退厂商 + 型号）与 `UserManager.getUserName()`，经原生桥接的 `GET /api/system/identity` 返回。前端统一由 `src/lib/system-identity.ts` 请求同源接口并清洗、截断（设备名 40 字符、用户名 30 字符）。
+- **隐私边界**：`GET /api/system/identity` 只在请求来自回环地址、`Host` 为 `localhost` / `127.0.0.1` / `[::1]` 且不存在 `forwarded`、`x-forwarded-*`、`x-real-ip`、`via` 等代理转发头时返回 `{ available:true, deviceName, username }`；远程或经反向代理访问一律返回 `{ available:false, deviceName:'', username:'' }`。桌面内嵌服务仍受 `X-LanStock-Client` 随机令牌保护。浏览器/远程客户端回退到 User-Agent 平台名称与“我”。
+- **默认值与迁移**：`InventoryRepository` 在 `meta.identityDefaultsVersion` 中记录版本 1。首次初始化写入自动获取的设备名和用户名；旧版本数据库中该标记缺失时，仅将仍是旧自动默认值（用户名“我”、设备名“Windows 电脑”/“Linux 电脑”/“Mac 电脑”/“手机端”/“我的设备”）的字段替换为探测值，手动自定义名称保持不变；迁移完成后用户主动改回旧名称也不会再次被覆盖。设置页显示的名称可继续手动修改。
+
 ## 4. 服务端 API
 
 所有 API 返回 JSON；错误统一为 `{ "error": { "code": "...", "message": "中文消息" } }`。
@@ -295,6 +301,7 @@ for attempt in 1..3:
 | 方法 | 路径 | 请求 / 参数 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/api/health` | — | `{ ok, version, time }` |
+| GET | `/api/system/identity` | — | `{ available, deviceName, username }`；仅回环直连且无代理转发头时 `available:true`，否则字段为空 |
 | GET | `/api/storage/status` | — | `{ enabled: boolean, name: string }`（不返回令牌；未配置时为 `enabled:false`） |
 | GET | `/api/storage/data` | `Authorization: Bearer <token>` | `{ exists, revision, updatedAt, data }`；不存在时 `{ exists:false, revision:null, updatedAt:null, data:null }`；401 / 503 |
 | PUT | `/api/storage/data` | `Authorization: Bearer <token>`；`{ baseRevision: string \| null, data: SyncData }` | `{ revision, updatedAt }`；修订号不匹配 409 `CONFLICT`；格式错误 400；含演示数据 400 `DEMO_NOT_ALLOWED` |
@@ -323,7 +330,7 @@ for attempt in 1..3:
 
 ### 4.2 静态资源与安全
 
-- Express 5 `createApp({ lcsc?, git?, oauth?, storage?, fetchImpl?, staticDir?, apiToken?, cspConnectSrc?, oauthClientIds? })` 可注入服务与 fetch，用于测试；`apiToken` 仅桌面壳使用，非空时所有请求必须携带匹配的 `X-LanStock-Client` 才能通过（恒定时间比较，不匹配返回 403）；`cspConnectSrc` 缺省为 `'self'`，桌面壳设为 `'self' https: http:` 以允许连接远程团队服务器。
+- Express 5 `createApp({ lcsc?, git?, oauth?, storage?, systemIdentity?, fetchImpl?, staticDir?, apiToken?, cspConnectSrc?, oauthClientIds? })` 可注入服务、系统身份与 fetch，用于测试；`apiToken` 仅桌面壳使用，非空时所有请求必须携带匹配的 `X-LanStock-Client` 才能通过（恒定时间比较，不匹配返回 403）；`cspConnectSrc` 缺省为 `'self'`，桌面壳设为 `'self' https: http:` 以允许连接远程团队服务器。
 - `/api/storage/*` 设置跨源响应头（`Access-Control-Allow-Origin: *`、允许 `GET, PUT, OPTIONS` 与 `Authorization, Content-Type`，`OPTIONS` 返回 204），只依赖 Bearer 令牌而不使用 Cookie；服务端存储未启用时数据接口返回 503。
 - JSON 请求体限制 25 MB；禁用 `x-powered-by`；
 - 安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy: camera=(self), microphone=(), geolocation=()`；
@@ -359,6 +366,7 @@ for attempt in 1..3:
 
 - **打包**：`esbuild` 将 `desktop/main.ts`、`server/app.ts`、`server/git.ts`、`server/lcsc.ts` 及 Express 依赖打成单个 `main.cjs`（仅 `electron` 外部化）；`@electron/packager` 以非 ASAR 目录方式放入 `resources/app/{main.cjs,package.json,dist,icon.png}`，无需在安装包中携带 `node_modules`。
 - **稳定来源与数据持久化**：Electron 启动时在 `127.0.0.1:0` 启动内嵌 Express；界面不直接访问随机端口，而是加载 `lanstock://app/`（注册为 `standard/secure/supportFetchAPI/corsEnabled/stream`）。协议处理器把 `lanstock://app/*` 转发到内嵌服务并附加进程级随机令牌。来源不随端口变化，因此 Chromium IndexedDB 在多次启动间保持同一 origin，库存/同步配置自然持久。
+- **系统身份默认值**：主进程启动内嵌服务时传入 `systemIdentity: getLocalSystemIdentity()`；渲染页通过同源 `GET /api/system/identity`（经协议处理器附带随机令牌）读取当前计算机名与系统用户名，用于首次默认设置。
 - **安全**：内嵌端口只监听回环地址，且所有路径（含静态与 API）均要求 `X-LanStock-Client`；令牌仅保存在主进程闭包与发起转发的请求头中，不暴露给渲染进程。自定义协议只接受 host `app`。页面加载禁用 Node 集成、开启 `contextIsolation` 与 `sandbox`。外部 `http/https/mailto` 链接由 `shell.openExternal` 交给系统浏览器；`will-navigate` 阻止离开应用来源；只允许 `about:blank` / 同源弹窗用于标签打印。
 - **权限与导出**：权限请求只对 `lanstock://app` 来源放行相机（`media`）与剪贴板净化写入；下载通过 `will-download` 弹出系统“另存为”；应用菜单提供复制/粘贴/缩放/全屏/退出等角色。
 - **单实例**：`requestSingleInstanceLock()` 保证同一用户数据目录只运行一个实例，第二次启动会聚焦已有窗口；退出时优雅关闭内嵌 HTTP 服务。`LANSTOCK_USER_DATA_DIR` 可用于测试隔离用户数据。
@@ -367,13 +375,13 @@ for attempt in 1..3:
 
 ### 6.2 Android（Capacitor 9：`android/`、`src/lib/native/`）
 
-- **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
+- **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity`，在 `super.onCreate` 前注册 `SystemIdentityPlugin` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
 - **原生 HTTP 适配**（`src/lib/native/native-http.ts`）：`createCapacitorFetch` 把 `CapacitorHttp.request` 包装成标准 `fetch`（支持 GET/POST/PUT、表单与 JSON 字符串请求体、超时、`AbortSignal`、状态码与响应头；原生层把 JSON 自动解析为对象时重新序列化为 `Response` 文本，供服务端逻辑继续用 `.text()` / `.json()` 解析）。`connectTimeout`/`readTimeout` 设为 25 秒兜底，上层服务（Git 20 秒、立创 15 秒）自带 `AbortController` 超时。
 - **API 桥接**（`src/lib/native/android-bridge.ts`）：`createAndroidBridge` 直接在 WebView 内实例化与桌面相同的 `createGitService` / `createGitOAuthService` / `createLcscService`，并复刻 `server/app.ts` 的请求校验与错误映射：
-  - `GET /api/health`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`；
+  - `GET /api/health`、`GET /api/system/identity`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`；
   - `POST /api/git/verify`、`/api/git/repo/create`、`/api/git/repo/get`、`/api/git/file/get`、`/api/git/file/put`。
   - `GET /api/git/oauth/status`、`POST /api/git/oauth/start`、`POST /api/git/oauth/poll`、`POST /api/git/oauth/refresh`。
-  `installAndroidBridge()` 在渲染 React 前替换 `window.fetch`，只接管同源 `/api`（`https://localhost/api/*`），其它请求原样交给 WebView。错误统一为 `{ error: { code, message } }`，不泄露令牌。因直接复用 `server/git.ts`，三平台协议、加密前合并、冲突重试与桌面/Web 完全一致。
+  `GET /api/system/identity` 调用 `SystemIdentity` 原生插件返回设备名与系统用户名，插件不可用时静默返回 `available:false`，不影响启动。`installAndroidBridge()` 在渲染 React 前替换 `window.fetch`，只接管同源 `/api`（`https://localhost/api/*`），其它请求原样交给 WebView。错误统一为 `{ error: { code, message } }`，不泄露令牌。因直接复用 `server/git.ts`，三平台协议、加密前合并、冲突重试与桌面/Web 完全一致。
 - **浏览器授权页**：Android 发起设备授权后先展示设备码并提示复制，不自动拉起浏览器；用户手动点击「打开授权页面」后才通过 `@capacitor/browser` 的 `Browser.open` 打开 GitHub/GitLab 官方授权页（不用 WebView 内嵌登录），移动浏览器同样不自动打开新页面。Web/桌面保持自动使用 `window.open` / Electron 外部浏览器；授权完成后回到应用自动轮询换令牌。Android 发布构建把内置 Client ID 编入延迟加载的桥接 chunk，界面不读取也不展示该值。
 - **可移植性改造**：`server/git.ts` 的 `decodeBase64Utf8` 改为 `atob` + `TextDecoder`，不再依赖 Node `Buffer`；`server/lcsc.ts` 本就只依赖标准 `fetch` / `AbortController` / `URL` 与注入的 `fetchImpl`。Android 生产构建不设置任何 Git 基址覆盖，所有请求直连官方 API。
 - **权限与清单**：`INTERNET`、`CAMERA`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。
@@ -388,11 +396,11 @@ for attempt in 1..3:
 
 | 层 | 工具 | 位置 | 覆盖重点 |
 | --- | --- | --- | --- |
-| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据 |
-| 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、OAuth 设备授权开始/轮询/刷新/错误映射/Client ID 优先级/内置默认/超时、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
-| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索 |
+| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据、系统身份回退/旧默认迁移/自定义保留 |
+| 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、OAuth 设备授权开始/轮询/刷新/错误映射/Client ID 优先级/内置默认/超时、系统身份接口与本机回环/代理防护、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
+| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、默认设备名/用户名自动获取与手动修改保留、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索 |
 | 团队服务器存储 | Vitest（临时文件目录 / 内存传输）与 Playwright（独立临时服务器） | `tests/server/storage.test.ts`、`tests/unit/server-storage.test.ts`、`tests/e2e/serverStorage.spec.ts` | 服务端持久化、令牌认证、乐观锁并发冲突、原子写与损坏保护、格式 / 演示数据校验、路由与 CORS；客户端合并重试、拉取不丢失本地改动、清除本地数据后从服务器恢复、本地破坏性操作保护、与 Git 同步互斥、退出回本地模式 |
-| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、立创搜索/详情参数、Git 验证与文件读取、OAuth 状态/开始/轮询/刷新、内置默认与显式覆盖、令牌自动续期、手机端手动打开策略、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
+| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、系统身份桥接与失败回退、立创搜索/详情参数、Git 验证与文件读取、OAuth 状态/开始/轮询/刷新、内置默认与显式覆盖、令牌自动续期、手机端手动打开策略、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
 | 桌面打包后运行 | Electron 打包应用 / 解压产物运行 | 人工与脚本检查（流程见 `docs/RELEASE.md`） | 打包应用启动、在线立创搜索、演示数据写入与重启持久化；其他架构检查二进制与归档结构 |
 | 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化 |
 | 发布产物 | Node（yauzl / tar-stream）+ `apksigner` | `scripts/verify-release.mjs`、`scripts/build-android.mjs` | SHA-256/大小、PE/ELF 架构、Linux 权限位、APK 签名与正式配置、桥接路由完整性 |

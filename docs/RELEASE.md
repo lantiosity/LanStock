@@ -22,9 +22,9 @@
 | Android | universal（arm64-v8a / armeabi-v7a / x86 / x86_64） | Capacitor 9 / Android WebView | Android 8.0+，安装通用 APK |
 | Web / PWA | 现代浏览器 | Vite 静态资源 + Node/Express 代理 | 需运行 `pnpm start` 或使用 Docker；可启用团队服务器存储 |
 
-- **桌面端**：应用内嵌 Express 代理与静态资源，无需目标机器预装 Node.js。渲染进程关闭 Node 集成，启用 `contextIsolation`、沙箱与 `webSecurity`；外部链接由系统浏览器打开。
-- **Android 端**：WebView 内直接复用服务端的 Git / OAuth / 立创服务逻辑，通过 Capacitor 原生 HTTP 请求访问上游，不依赖 Node 服务或中心代理。正式构建关闭 WebView 调试并禁止明文 HTTP 流量。
-- **Web/PWA**：与独立软件共用前端代码；生产模式下由 Node 服务托管静态资源并代理外部 API，也提供 Docker 配置。
+- **桌面端**：应用内嵌 Express 代理与静态资源，无需目标机器预装 Node.js。渲染进程关闭 Node 集成，启用 `contextIsolation`、沙箱与 `webSecurity`；外部链接由系统浏览器打开。默认设备名与操作人名称自动读取当前计算机名与系统用户名，可在「设置」中修改。
+- **Android 端**：WebView 内直接复用服务端的 Git / OAuth / 立创服务逻辑，通过 Capacitor 原生 HTTP 请求访问上游，不依赖 Node 服务或中心代理。正式构建关闭 WebView 调试并禁止明文 HTTP 流量。默认设备名与操作人名称由原生插件读取系统设备名与用户名（读取不到时回退到通用默认值），可在「设置」中修改。
+- **Web/PWA**：与独立软件共用前端代码；生产模式下由 Node 服务托管静态资源并代理外部 API，也提供 Docker 配置。通过本机回环地址访问时自动读取本机计算机名与系统用户名；局域网或远程浏览器无法读取客户端系统账号，回退到浏览器平台名称与“我”。
 - **独立软件与团队服务器**：Windows / Linux / Android 独立软件可在「团队服务器」页连接远程团队服务器（Android 正式版仅支持 HTTPS）；Web 版需由团队服务器自身同时提供页面与存储接口。
 
 ## 2. 安装与启动

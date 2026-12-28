@@ -24,12 +24,18 @@ import type {
   HealthResponse,
   LcscProductResponse,
   LcscSearchResponse,
-  ServerStorageStatusResponse
+  ServerStorageStatusResponse,
+  SystemIdentityResponse
 } from '../shared/contracts';
 import { LCSC_MAX_PAGE, LCSC_MIN_PAGE, LcscError, createLcscService, type LcscService } from './lcsc';
 import { GitServiceError, createGitService, type GitFetchLike, type GitService } from './git';
 import { createGitOAuthService, type GitOAuthService } from './oauth';
 import { createServerStorage, StorageServiceError, type ServerStorageService } from './storage';
+import {
+  canExposeLocalSystemIdentity,
+  sanitizeSystemIdentityText,
+  type LocalSystemIdentity
+} from './system-identity';
 import { APP_VERSION } from '../shared/version';
 
 export { APP_VERSION };
@@ -63,6 +69,8 @@ export interface CreateAppOptions {
   oauthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
   /** 团队服务器存储服务；缺省为未启用（需在服务入口按环境配置创建并传入） */
   storage?: ServerStorageService;
+  /** 当前设备所在主机的系统身份；仅在直接回环访问且未经代理时返回 */
+  systemIdentity?: LocalSystemIdentity | null;
   /** 覆盖静态资源 CSP 中的 connect-src；缺省为 'self'，桌面壳可允许连接远程团队服务器 */
   cspConnectSrc?: string;
   /** 注入给默认 lcsc / git 服务的 fetch 实现（测试用） */
@@ -270,6 +278,26 @@ export function createApp(options: CreateAppOptions = {}): Express {
     '/api/health',
     wrap((_req, res) => {
       const body: HealthResponse = { ok: true, version: APP_VERSION, time: new Date().toISOString() };
+      res.json(body);
+    })
+  );
+
+  app.get(
+    '/api/system/identity',
+    wrap((req, res) => {
+      const identity = options.systemIdentity;
+      if (!identity || !canExposeLocalSystemIdentity(req)) {
+        const body: SystemIdentityResponse = { available: false, deviceName: '', username: '' };
+        res.json(body);
+        return;
+      }
+      const deviceName = sanitizeSystemIdentityText(identity.deviceName, 40);
+      const username = sanitizeSystemIdentityText(identity.username, 30);
+      const body: SystemIdentityResponse = {
+        available: Boolean(deviceName || username),
+        deviceName,
+        username
+      };
       res.json(body);
     })
   );
