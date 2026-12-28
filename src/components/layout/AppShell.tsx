@@ -33,6 +33,7 @@ export function AppShell() {
 
   return (
     <div className="app-shell">
+      <div className="app-status-bar-scrim" aria-hidden="true" />
       <Sidebar />
       <div className="app-main">
         <Topbar onOpenSearch={() => setPaletteOpen(true)} />

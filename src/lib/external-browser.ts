@@ -34,10 +34,16 @@ export async function openExternalPage(rawUrl: string, options: OpenExternalPage
   const url = normalizeHttpUrl(rawUrl);
   const target = options.target ?? import.meta.env.VITE_TARGET ?? 'web';
   if (target === 'android') {
-    const browser =
-      options.loadBrowser !== undefined
-        ? await options.loadBrowser()
-        : await import('@capacitor/browser').then(({ Browser }) => Browser);
+    let browser: CapacitorBrowserLike;
+    if (options.loadBrowser !== undefined) {
+      browser = await options.loadBrowser();
+    } else {
+      // Capacitor 插件代理会把 Browser.then 也当作原生方法；不能把 Browser 对象本身
+      // 交给 Promise 自动展开（例如 await import(...).then(({ Browser }) => Browser)），
+      // 否则会调用 Browser.then() 并在 Android 上抛出 “Browser.then() is not implemented”。
+      const browserModule = await import('@capacitor/browser');
+      browser = browserModule.Browser;
+    }
     await browser.open({ url });
     return;
   }

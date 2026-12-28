@@ -112,4 +112,67 @@ test.describe('移动端布局', () => {
       expect(sample.tapHighlight, sample.selector).toMatch(/^(transparent|rgba\(0, 0, 0, 0\))$/);
     }
   });
+
+  test('顶部状态栏与底部手势区安全区：顶栏、页面内容、Toast 与底部导航不被系统区域遮挡', async ({ page }) => {
+    await seedDemo(page);
+    await page.goto('/inventory');
+    await expect(page.locator('.topbar')).toBeVisible();
+    await expect(page.locator('.inv-card')).toHaveCount(13);
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--safe-top', '32px');
+      document.documentElement.style.setProperty('--safe-bottom', '24px');
+    });
+
+    const readLayout = () =>
+      page.evaluate(() => {
+        const measure = (selector: string) => {
+          const element = document.querySelector(selector);
+          if (!element) return null;
+          const rect = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          return {
+            top: rect.top,
+            bottom: rect.bottom,
+            height: rect.height,
+            paddingTop: style.paddingTop,
+            paddingBottom: style.paddingBottom,
+            zIndex: Number(style.zIndex) || 0
+          };
+        };
+        return {
+          shellPaddingTop: getComputedStyle(document.querySelector('.app-shell')!).paddingTop,
+          scrim: measure('.app-status-bar-scrim'),
+          topbar: measure('.topbar'),
+          brand: measure('.topbar-mobile-brand'),
+          page: measure('.page-container'),
+          toast: measure('.toast-region'),
+          nav: measure('.mobile-nav'),
+          navItem: measure('.mobile-nav-item'),
+          scrollY: window.scrollY,
+          innerHeight: window.innerHeight
+        };
+      });
+
+    const layout = await readLayout();
+    expect(layout.shellPaddingTop).toBe('32px');
+    expect(layout.scrim).toMatchObject({ top: 0, height: 32 });
+    expect(layout.topbar).toMatchObject({ top: 32, bottom: 90, height: 58 });
+    expect(layout.brand!.top).toBeGreaterThanOrEqual(32);
+    expect(layout.brand!.bottom).toBeLessThanOrEqual(90);
+    expect(layout.page!.top).toBeGreaterThanOrEqual(90);
+    expect(layout.toast!.top).toBeCloseTo(100, 0);
+    expect(layout.nav).toMatchObject({ bottom: 844, height: 88 });
+    expect(layout.nav!.paddingBottom).toBe('24px');
+    expect(layout.navItem!.bottom).toBeLessThanOrEqual(layout.innerHeight - 24);
+    expect(layout.scrim!.zIndex).toBeGreaterThan(layout.topbar!.zIndex);
+
+    // 滚动后顶栏仍停留在状态栏安全区下方，顶部遮罩继续盖住状态栏区域。
+    await page.evaluate(() => window.scrollTo(0, 600));
+    await page.waitForTimeout(150);
+    const scrolled = await readLayout();
+    expect(scrolled.scrollY).toBeGreaterThan(0);
+    expect(scrolled.topbar!.top).toBeCloseTo(32, 0);
+    expect(scrolled.topbar!.bottom).toBeCloseTo(90, 0);
+    expect(scrolled.scrim).toMatchObject({ top: 0, height: 32 });
+  });
 });

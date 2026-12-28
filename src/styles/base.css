@@ -55,6 +55,9 @@
   --shadow-lg: 0 24px 70px -28px rgba(11, 39, 32, 0.42), 0 8px 24px -12px rgba(24, 38, 35, 0.16);
 
   --sidebar-w: 258px;
+  /* 设备安全区：Android 使用 Capacitor SystemBars / WebView 的 env 值，无安全区的环境为 0px。 */
+  --safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
   color-scheme: light;
 }
 
@@ -1212,7 +1215,7 @@ input[type='radio']:disabled {
 
 .toast-region {
   position: fixed;
-  top: 82px;
+  top: calc(82px + var(--safe-top));
   right: 22px;
   bottom: auto;
   z-index: 500;

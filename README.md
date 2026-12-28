@@ -97,7 +97,7 @@ docker compose up -d --build
 | 流水与数据中心 | 单据级时间线、筛选与明细；撤销以冲正单表达，原单保留；CSV / Excel / JSON 导入导出、列映射、多表库存备份与衍生格式导入、完整备份恢复与模板下载 |
 | 多端同步 | GitHub / GitLab OAuth 2.0 设备授权直接登录或手动访问令牌；Gitee 访问令牌；专用私有仓库；拒绝公开仓库；端到端加密（默认）或明文；自动 / 手动同步、设备列表、同步日志、安全设置与口令更正、断开同步 |
 | 团队服务器 | 将库存、流水、单据与设备集中保存在自定义 LanStock 服务器；访问令牌保护；成员共享同一套库存，修改自动保存并定时拉取；本地仅保留缓存，清除后重连即可恢复 |
-| 多端体验 | Windows / Linux / Android 独立软件与 Web/PWA；`Ctrl+K` 全局搜索、Toast、确认对话框、响应式布局与 PWA 离线外壳 |
+| 多端体验 | Windows / Linux / Android 独立软件与 Web/PWA；`Ctrl+K` 全局搜索、Toast、确认对话框、响应式布局、Android / 移动端安全区避让与 PWA 离线外壳 |
 
 各流程的详细操作与注意事项见[用户指南](docs/USER_GUIDE.md)，数据模型与同步协议见[架构说明](docs/ARCHITECTURE.md)。
 

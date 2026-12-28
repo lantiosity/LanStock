@@ -5,5 +5,13 @@
   "android": {
     "backgroundColor": "#f4f1ea",
     "allowMixedContent": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native",
+      "initialViewportFitValueHint": "cover",
+      "style": "LIGHT",
+      "hidden": false
+    }
   }
 }
