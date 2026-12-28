@@ -184,3 +184,30 @@ export type HealthResponse = {
   version: string;
   time: string;
 };
+
+/* ------------------------------ 团队服务器存储 ------------------------------ */
+
+/** 团队服务器存储状态；status 接口公开，不返回访问令牌。 */
+export type ServerStorageStatusResponse = {
+  enabled: boolean;
+  name: string;
+};
+
+/** 读取服务器库存快照；尚未保存过数据时 exists 为 false。 */
+export type ServerStorageGetResponse = {
+  exists: boolean;
+  revision: string | null;
+  updatedAt: string | null;
+  data: unknown | null;
+};
+
+/** 保存完整库存快照；baseRevision 必须与服务器当前修订号一致（首次为 null）。 */
+export type ServerStoragePutRequest = {
+  baseRevision: string | null;
+  data: unknown;
+};
+
+export type ServerStoragePutResponse = {
+  revision: string;
+  updatedAt: string;
+};

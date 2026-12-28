@@ -2,7 +2,7 @@
  * LanStock 后端 Express 5 应用工厂。
  *
  * createApp({ lcsc?, git?, fetchImpl?, staticDir? }) 返回配置好的 Express 实例：
- * - /api/health、/api/lcsc/*、/api/git/* 路由；
+ * - /api/health、/api/lcsc/*、/api/git/*、/api/storage/* 路由；
  * - 统一的中文 JSON 错误体 { error: { code, message } }；
  * - 生产环境静态托管（dist）：assets 长缓存，index / sw / manifest 不缓存，
  *   HTML 导航请求回落 index.html（/api 与带扩展名的缺失文件除外）。
@@ -23,11 +23,13 @@ import type {
   GitVerifyResponse,
   HealthResponse,
   LcscProductResponse,
-  LcscSearchResponse
+  LcscSearchResponse,
+  ServerStorageStatusResponse
 } from '../shared/contracts';
 import { LCSC_MAX_PAGE, LCSC_MIN_PAGE, LcscError, createLcscService, type LcscService } from './lcsc';
 import { GitServiceError, createGitService, type GitFetchLike, type GitService } from './git';
 import { createGitOAuthService, type GitOAuthService } from './oauth';
+import { createServerStorage, StorageServiceError, type ServerStorageService } from './storage';
 import { APP_VERSION } from '../shared/version';
 
 export { APP_VERSION };
@@ -59,6 +61,10 @@ export interface CreateAppOptions {
   oauth?: GitOAuthService;
   /** 部署方预配置的 OAuth Client ID（当前支持 github / gitlab） */
   oauthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
+  /** 团队服务器存储服务；缺省为未启用（需在服务入口按环境配置创建并传入） */
+  storage?: ServerStorageService;
+  /** 覆盖静态资源 CSP 中的 connect-src；缺省为 'self'，桌面壳可允许连接远程团队服务器 */
+  cspConnectSrc?: string;
   /** 注入给默认 lcsc / git 服务的 fetch 实现（测试用） */
   fetchImpl?: GitFetchLike;
   /** 生产静态目录，默认 path.resolve(process.cwd(), 'dist') */
@@ -143,6 +149,12 @@ function requireRecordField(body: JsonObject, key: string, label: string): JsonO
   return value as JsonObject;
 }
 
+function readBearerToken(req: Request): string {
+  const header = req.get('authorization') ?? '';
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return match ? match[1].trim() : '';
+}
+
 /* ------------------------------ 静态资源缓存策略 ------------------------------ */
 
 const NO_CACHE_FILES = new Set(['sw.js', 'registerSW.js', 'manifest.webmanifest', 'manifest.json']);
@@ -190,6 +202,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const git: GitService = options.git ?? createGitService(options.fetchImpl);
   const oauth: GitOAuthService =
     options.oauth ?? createGitOAuthService({ fetchImpl: options.fetchImpl, clientIds: options.oauthClientIds });
+  const storage: ServerStorageService = options.storage ?? createServerStorage({});
+  const contentSecurityPolicy = options.cspConnectSrc
+    ? CONTENT_SECURITY_POLICY.replace("connect-src 'self'", `connect-src ${options.cspConnectSrc}`)
+    : CONTENT_SECURITY_POLICY;
 
   const staticDir = path.resolve(options.staticDir ?? path.resolve(process.cwd(), DEFAULT_STATIC_DIR));
   const indexHtmlPath = path.join(staticDir, 'index.html');
@@ -214,7 +230,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     if (isApiPath(req.path)) {
       res.setHeader('Cache-Control', 'no-store');
     } else {
-      res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+      res.setHeader('Content-Security-Policy', contentSecurityPolicy);
     }
     next();
   });
@@ -232,6 +248,20 @@ export function createApp(options: CreateAppOptions = {}): Express {
     });
   }
 
+  // 团队服务器存储允许桌面壳 / 独立客户端跨来源访问（Bearer 令牌认证、不依赖 Cookie）。
+  // 在 JSON 解析之前处理预检，并让后续错误响应也带上跨源头。
+  app.use('/api/storage', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Max-Age', '600');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
   /* ------------------------------ 健康检查 ------------------------------ */
@@ -241,6 +271,38 @@ export function createApp(options: CreateAppOptions = {}): Express {
     wrap((_req, res) => {
       const body: HealthResponse = { ok: true, version: APP_VERSION, time: new Date().toISOString() };
       res.json(body);
+    })
+  );
+
+  /* ------------------------------ 团队服务器存储 ------------------------------ */
+
+  app.get(
+    '/api/storage/status',
+    wrap((_req, res) => {
+      const body: ServerStorageStatusResponse = storage.status();
+      res.json(body);
+    })
+  );
+
+  app.get(
+    '/api/storage/data',
+    wrap(async (req, res) => {
+      res.json(await storage.get(readBearerToken(req)));
+    })
+  );
+
+  app.put(
+    '/api/storage/data',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      const baseRevision = body.baseRevision;
+      if (baseRevision !== null && typeof baseRevision !== 'string') {
+        throw new StorageServiceError(400, 'BAD_REQUEST', 'baseRevision 必须为字符串或 null');
+      }
+      if (!Object.prototype.hasOwnProperty.call(body, 'data')) {
+        throw new StorageServiceError(400, 'BAD_REQUEST', '缺少库存数据（data）');
+      }
+      res.json(await storage.put(readBearerToken(req), { baseRevision, data: body.data }));
     })
   );
 
@@ -458,6 +520,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
       return;
     }
     if (err instanceof GitServiceError) {
+      sendError(res, err.status, err.code, err.message);
+      return;
+    }
+    if (err instanceof StorageServiceError) {
       sendError(res, err.status, err.code, err.message);
       return;
     }

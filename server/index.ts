@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { APP_VERSION, createApp } from './app';
 import { oauthClientIdsFromEnv } from './oauth';
+import { createServerStorage, type ServerStorageService } from './storage';
 
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_HOST = '0.0.0.0';
@@ -98,6 +99,8 @@ export interface StartServerOptions {
   host?: string;
   staticDir?: string;
   log?: (line: string) => void;
+  /** 可选注入的团队服务器存储服务；默认按环境变量创建 */
+  storage?: ServerStorageService;
 }
 
 /** 创建应用并开始监听；返回 http.Server（测试可直接 close）。 */
@@ -106,9 +109,17 @@ export function startServer(options: StartServerOptions = {}): Server {
   const host = options.host ?? normalizeHost(process.env.HOST);
   const log = options.log ?? ((line: string) => console.log(line));
 
+  const storage =
+    options.storage ??
+    createServerStorage({
+      token: process.env.LANSTOCK_STORAGE_TOKEN,
+      dir: process.env.LANSTOCK_STORAGE_DIR,
+      name: process.env.LANSTOCK_STORAGE_NAME
+    });
   const app = createApp({
     ...(options.staticDir !== undefined ? { staticDir: options.staticDir } : {}),
-    oauthClientIds: oauthClientIdsFromEnv(process.env)
+    oauthClientIds: oauthClientIdsFromEnv(process.env),
+    storage
   });
   const server = app.listen(port, host, () => {
     const address = server.address();
@@ -120,6 +131,8 @@ export function startServer(options: StartServerOptions = {}): Server {
     if (urls.lan.length === 0 && (host === '0.0.0.0' || host === '::')) {
       log('  未检测到可用的局域网 IPv4 地址，仅本机可访问');
     }
+    const storageStatus = storage.status();
+    if (storageStatus.enabled) log(`  团队服务器存储：${storageStatus.name}`);
   });
 
   server.on('error', (error: NodeJS.ErrnoException) => {
