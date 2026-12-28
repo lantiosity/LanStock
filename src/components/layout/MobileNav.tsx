@@ -6,6 +6,7 @@ import {
   ArrowUpFromLine,
   CloudCog,
   DatabaseBackup,
+  Info,
   LayoutDashboard,
   MoreHorizontal,
   PackageSearch,
@@ -21,7 +22,8 @@ const MORE_LINKS = [
   { to: '/data', label: '数据中心', desc: 'CSV / Excel / JSON 与备份', icon: DatabaseBackup },
   { to: '/sync', label: '多端同步', desc: 'Git 私有仓库端到端加密', icon: CloudCog },
   { to: '/storage', label: '团队服务器', desc: '集中保存库存，成员共享', icon: Server },
-  { to: '/settings', label: '设置', desc: '工作区、默认值与设备', icon: Settings2 }
+  { to: '/settings', label: '设置', desc: '外观主题、工作区与默认值', icon: Settings2 },
+  { to: '/about', label: '关于 LanStock', desc: '版本、技术栈与应用信息', icon: Info }
 ];
 
 export function MobileNav() {

@@ -45,8 +45,9 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 
 | 层 | 位置 | 说明 |
 | --- | --- | --- |
-| 路由 / 装配 | `src/App.tsx`, `src/main.tsx` | React Router，页面级懒加载；Provider 顺序：Router → Toast → Confirm → App → Sync |
+| 路由 / 装配 | `src/App.tsx`, `src/main.tsx` | React Router，页面级懒加载；Provider 顺序：Theme → Router → Toast → Confirm → App → ServerStorage → Sync |
 | 数据与状态 | `src/context/*` | `AppContext` 读取全部实体并订阅仓储变更；`SyncContext` 管理手动 / 自动同步与互斥 |
+| 外观主题 | `src/lib/theme.ts`, `src/context/ThemeContext.tsx`, `src/styles/themes.css` | 四套配色风格 × 浅色 / 深色 / 跟随系统；当前设备持久化、系统外观监听与 Android SystemBars 同步 |
 | 持久化 | `src/db/db.ts`, `src/db/repository.ts` | 单一写锁、事务内聚合、输入规范化、HLC 生成、撤销与导入等业务 |
 | 领域核心 | `src/lib/inventory.ts`, `src/lib/cost.ts`, `src/lib/selectors.ts` | 纯函数：条目匹配、FIFO 规划、成本、撤销判断、统计口径 |
 | 解析 / 导出 | `src/lib/parsers/*`, `src/lib/exporters.ts` | 二维码、订单、BOM、批量出库、库存导入、CSV / XLSX / JSON 导出 |
@@ -123,11 +124,18 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - 导出：所有导出复用列定义 `ExportColumn<T>`；CSV 带 BOM；Excel 带表头样式、冻结首行、自动筛选、列宽与数字格式；JSON 为可再导入结构。
 - 完整备份：`{format:'lanstock-backup', version:1, data:{items, movements, operations}}`，不包含本地配置与凭据；恢复先校验结构，再调用合并引擎重算库存 / 成本并替换当前数据。
 
-### 2.5 仓库目录
+### 2.5 外观主题与关于页面
+
+- **偏好模型**：`ThemePreference = { palette: 'forest' | 'ocean' | 'violet' | 'terracotta', mode: 'light' | 'dark' | 'system' }`，默认 `forest / light`。偏好保存在当前设备 `localStorage` 的 `lanstock.theme.v1`，不写入 IndexedDB 设置，不参与多端同步、完整备份与团队服务器存储；损坏或非法值会回退为默认值。
+- **生效方式**：`ThemeProvider` 包裹路由，在首次渲染前通过 `applyThemePreference` 将 `data-theme`、`data-mode`、`data-theme-mode` 写到 `<html>`，并同步 `color-scheme` 与 `<meta name="theme-color">`。「跟随系统」通过 `matchMedia('(prefers-color-scheme: dark)')` 监听变化，并跨标签页监听 `storage` 事件；Android 构建额外通过 `@capacitor/core` 的 `SystemBars.setStyle` 切换状态栏 / 手势区图标深浅。由于服务端 CSP 禁止内联脚本，主题在模块脚本加载时同步应用（无内联 bootstrap）。
+- **主题样式**：`themes.css` 集中定义基础语义变量；`[data-theme]` 覆盖四套配色的品牌、背景、表面、文字、边框、输入控件与图表颜色，`[data-mode="dark"]` 覆盖公共深色语义及每套配色的深色中性色、卡片与浮层；组件样式不再硬编码浅色表面，特殊品牌插画 / 二维码相机区域保持固定。主题切换仅对 body、卡片、顶栏、侧栏与底部导航启用短过渡，并遵守 `prefers-reduced-motion`。
+- **设置与关于**：`ThemeSettingsCard` 在设置页提供配色卡片、显示模式、跟随系统状态、即时生效与恢复默认；偏好绝对不影响库存数据。关于页面为独立懒加载路由 `/about`，展示 `shared/version.ts` 的版本、运行形态（Web/PWA、桌面、Android）、当前主题、工作区与存储模式、核心能力、技术栈、数据隐私及快速入口；入口覆盖设置页、侧栏、移动端「更多」面板与全局搜索，Android 返回键按顶层页面返回工作台。
+
+### 2.6 仓库目录
 
 ```text
 .
-├─ src/                        React 前端（pages、components、context、db、lib、lib/storage、styles、native）
+├─ src/                        React 前端（pages、components、context、db、lib、lib/storage、styles、native；含 themes.css 与 About 页面）
 ├─ server/                     Express 应用、立创代理、Git 平台代理、OAuth 设备授权、团队服务器存储
 ├─ desktop/main.ts             Electron 主进程（自定义协议、内嵌服务、安全策略）
 ├─ android/                    Capacitor Android 工程（图标、Manifest、Gradle）

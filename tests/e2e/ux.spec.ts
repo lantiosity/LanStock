@@ -60,7 +60,7 @@ test.describe('移动端布局', () => {
     await expect(page.locator('.hero-panel')).toBeVisible();
     await page.screenshot({ path: test.info().outputPath('mobile-dashboard.png'), fullPage: false });
 
-    for (const path of ['/', '/inventory', '/inbound', '/inbound/manual', '/outbound', '/outbound/quick', '/history', '/sync', '/storage', '/data', '/settings']) {
+    for (const path of ['/', '/inventory', '/inbound', '/inbound/manual', '/outbound', '/outbound/quick', '/history', '/sync', '/storage', '/data', '/settings', '/about']) {
       await page.goto(path);
       await page.waitForLoadState('networkidle');
       await page.waitForTimeout(350);
@@ -80,8 +80,9 @@ test.describe('移动端布局', () => {
     await page.locator('.mobile-nav-item', { hasText: '更多' }).click();
     const sheet = page.locator('.mobile-more-sheet');
     await expect(sheet).toBeVisible();
-    await expect(sheet.locator('.sheet-link')).toHaveCount(5);
+    await expect(sheet.locator('.sheet-link')).toHaveCount(6);
     await expect(sheet.locator('.sheet-link', { hasText: '团队服务器' })).toBeVisible();
+    await expect(sheet.locator('.sheet-link', { hasText: '关于 LanStock' })).toBeVisible();
     await sheet.locator('.sheet-link', { hasText: '出入库流水' }).click();
     await expect(page).toHaveURL(/\/history$/);
     await expect(page.locator('.history-card').first()).toBeVisible();

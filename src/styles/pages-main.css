@@ -30,9 +30,9 @@
   padding: 27px 29px 23px;
   overflow: hidden;
   border-radius: 24px;
-  color: #fff;
-  background: linear-gradient(135deg, #143f35 0%, #1a5345 54%, #123b31 100%);
-  box-shadow: 0 22px 46px -28px rgba(11, 48, 39, 0.8);
+  color: var(--on-brand);
+  background: linear-gradient(135deg, var(--hero) 0%, var(--hero-2) 54%, var(--hero-deep) 100%);
+  box-shadow: 0 22px 46px -28px rgba(var(--brand-rgb), 0.8);
 }
 
 .hero-grid {
@@ -54,7 +54,7 @@
   width: 340px;
   height: 340px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(231, 162, 60, 0.34), transparent 66%);
+  background: radial-gradient(circle, rgba(var(--accent-rgb), 0.34), transparent 66%);
   pointer-events: none;
 }
 
@@ -89,7 +89,7 @@
 
 .hero-content h1 {
   margin: 14px 0 8px;
-  color: #fff;
+  color: var(--on-brand);
   font-size: clamp(26px, 2.5vw, 35px);
   font-weight: 800;
   line-height: 1.2;
@@ -142,7 +142,7 @@
   font-family: var(--font-sans);
   font-size: 19px;
   font-weight: 750;
-  color: #fff;
+  color: var(--on-brand);
   letter-spacing: -0.015em;
 }
 
@@ -164,7 +164,7 @@
   padding: 0 4px;
 }
 
-.hero-health.health-fair { --ring-color: #f1b455; }
+.hero-health.health-fair { --ring-color: var(--accent-bright); }
 .hero-health.health-low { --ring-color: #f08f7b; }
 
 .health-ring {
@@ -182,7 +182,7 @@
   position: absolute;
   inset: 7px;
   border-radius: 50%;
-  background: #16453a;
+  background: var(--hero);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 
@@ -196,7 +196,7 @@
 }
 
 .health-inner strong {
-  color: #fff;
+  color: var(--on-brand);
   font-family: var(--font-sans);
   font-size: 32px;
   font-weight: 800;
@@ -231,7 +231,7 @@
   flex-direction: column;
   min-width: 0;
   padding: 23px 23px 17px;
-  background: linear-gradient(180deg, #fffefb 0%, #fbf8f2 100%);
+  background: linear-gradient(180deg, var(--surface) 0%, var(--surface-warm) 100%);
 }
 
 .valuation-head {
@@ -288,7 +288,7 @@
   height: 40px;
   border-radius: 12px;
   background: var(--brand-soft);
-  color: var(--brand);
+  color: var(--brand-ink);
 }
 
 .valuation-bar {
@@ -379,7 +379,7 @@
 }
 
 .valuation-link:hover {
-  color: var(--brand);
+  color: var(--brand-ink);
 }
 
 .stat-grid {
@@ -413,11 +413,11 @@
   border-radius: 12px;
 }
 
-.tone-green { background: #e5f1eb; color: #1d6b56; }
-.tone-blue { background: #e8f1f7; color: #2c668b; }
-.tone-teal { background: #e2f2ee; color: #18766b; }
-.tone-amber { background: #fbefd9; color: #996318; }
-.tone-purple { background: #eeeaf8; color: #6755a0; }
+.tone-green { background: var(--tone-green-bg); color: var(--tone-green-fg); }
+.tone-blue { background: var(--tone-blue-bg); color: var(--tone-blue-fg); }
+.tone-teal { background: var(--tone-teal-bg); color: var(--tone-teal-fg); }
+.tone-amber { background: var(--tone-amber-bg); color: var(--tone-amber-fg); }
+.tone-purple { background: var(--tone-purple-bg); color: var(--tone-purple-fg); }
 
 .stat-body {
   display: flex;
@@ -494,18 +494,18 @@
 }
 
 .chart-grid {
-  stroke: #eee9df;
+  stroke: var(--chart-grid);
   stroke-width: 1;
   stroke-dasharray: 3 5;
 }
 
 .chart-baseline {
-  stroke: #d7d0c2;
+  stroke: var(--chart-baseline);
   stroke-width: 1;
 }
 
 .chart-axis-label {
-  fill: #8a9790;
+  fill: var(--chart-axis);
   font-family: var(--font-sans);
   font-size: 10px;
   font-weight: 550;
@@ -517,7 +517,7 @@
 }
 
 g:hover > .chart-hover-band {
-  fill: rgba(24, 75, 63, 0.045);
+  fill: var(--chart-hover);
 }
 
 .chart-bar {
@@ -528,9 +528,9 @@ g:hover .chart-bar {
   opacity: 0.82;
 }
 
-.chart-bar-in { fill: #2e816c; }
-.chart-bar-out { fill: #e7a23c; }
-.chart-zero-dot { fill: #d7d1c5; }
+.chart-bar-in { fill: var(--chart-in); }
+.chart-bar-out { fill: var(--chart-out); }
+.chart-zero-dot { fill: var(--chart-zero); }
 
 .chart-legend {
   display: flex;
@@ -554,8 +554,8 @@ g:hover .chart-bar {
   border-radius: 3px;
 }
 
-.legend-swatch.in { background: #2e816c; }
-.legend-swatch.out { background: #e7a23c; }
+.legend-swatch.in { background: var(--chart-in); }
+.legend-swatch.out { background: var(--chart-out); }
 
 .flow-foot {
   display: grid;
@@ -710,8 +710,8 @@ g:hover .chart-bar {
   height: 48px;
   margin-bottom: 5px;
   border-radius: 15px;
-  background: #e6f2ec;
-  color: #1d6b56;
+  background: var(--tone-green-bg);
+  color: var(--tone-green-fg);
 }
 
 .restock-empty strong {
@@ -739,7 +739,7 @@ g:hover .chart-bar {
 }
 
 .card-link:hover {
-  color: var(--brand);
+  color: var(--brand-ink);
 }
 
 .category-list {
@@ -845,10 +845,10 @@ g:hover .chart-bar {
   border-radius: 10px;
 }
 
-.recent-icon.tone-green { background: #e6f2ec; color: #1d6b56; }
-.recent-icon.tone-amber { background: #fbefd9; color: #996318; }
-.recent-icon.tone-blue { background: #e8f1f7; color: #2c668b; }
-.recent-icon.tone-purple { background: #eeeaf8; color: #6755a0; }
+.recent-icon.tone-green { background: var(--tone-green-bg); color: var(--tone-green-fg); }
+.recent-icon.tone-amber { background: var(--tone-amber-bg); color: var(--tone-amber-fg); }
+.recent-icon.tone-blue { background: var(--tone-blue-bg); color: var(--tone-blue-fg); }
+.recent-icon.tone-purple { background: var(--tone-purple-bg); color: var(--tone-purple-fg); }
 
 .recent-info {
   display: flex;
@@ -918,11 +918,11 @@ g:hover .chart-bar {
   padding: 42px 44px;
   overflow: hidden;
   border-radius: 27px;
-  color: #fff;
+  color: var(--on-brand);
   background:
-    radial-gradient(520px 360px at 85% 28%, rgba(231, 162, 60, 0.22), transparent 67%),
-    linear-gradient(135deg, #133f35 0%, #0c2d26 100%);
-  box-shadow: 0 24px 54px -32px rgba(10, 45, 35, 0.85);
+    radial-gradient(520px 360px at 85% 28%, rgba(var(--accent-rgb), 0.22), transparent 67%),
+    linear-gradient(135deg, var(--hero) 0%, var(--hero-deep) 100%);
+  box-shadow: 0 24px 54px -32px rgba(var(--brand-rgb), 0.85);
 }
 
 .empty-hero::before {
@@ -945,7 +945,7 @@ g:hover .chart-bar {
 
 .empty-hero-copy h1 {
   margin: 14px 0 14px;
-  color: #fff;
+  color: var(--on-brand);
   font-size: clamp(30px, 3.2vw, 45px);
   font-weight: 800;
   line-height: 1.24;
@@ -1006,7 +1006,7 @@ g:hover .chart-bar {
   align-items: center;
   justify-content: center;
   border-radius: 16px;
-  background: #fffdf8;
+  background: var(--surface);
   box-shadow: 0 16px 36px -16px rgba(0, 0, 0, 0.55);
 }
 
@@ -1064,7 +1064,7 @@ g:hover .chart-bar {
   gap: 5px;
   padding: 6px 10px;
   border-radius: 9px;
-  background: #fff;
+  background: var(--surface);
   color: var(--ink);
   font-size: 10.5px;
   font-weight: 650;
@@ -1075,14 +1075,14 @@ g:hover .chart-bar {
 .tag-in {
   top: 5%;
   left: 2%;
-  color: #1a6d57;
+  color: var(--success-fg);
   transform: rotate(-4deg);
 }
 
 .tag-out {
   right: -2%;
   bottom: 5%;
-  color: #8d5e17;
+  color: var(--warning-fg);
   transform: rotate(3deg);
 }
 
@@ -1141,7 +1141,7 @@ g:hover .chart-bar {
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.62);
+  background: var(--surface-glass);
 }
 
 .inventory-summary > div {
@@ -1181,7 +1181,7 @@ g:hover .chart-bar {
 }
 
 .inventory-summary .has-warning strong {
-  color: #96621a;
+  color: var(--warning-fg);
 }
 
 .inventory-summary i {
@@ -1243,7 +1243,7 @@ g:hover .chart-bar {
   height: 18px;
   padding: 0 5px;
   border-radius: 6px;
-  background: rgba(24, 38, 35, 0.055);
+  background: var(--tint-soft);
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: 9.5px;
@@ -1252,13 +1252,13 @@ g:hover .chart-bar {
 
 .status-tab.is-active {
   background: var(--brand);
-  color: #fff;
-  box-shadow: 0 6px 14px -8px rgba(16, 58, 48, 0.68);
+  color: var(--on-brand);
+  box-shadow: 0 6px 14px -8px rgba(var(--brand-rgb), 0.68);
 }
 
 .status-tab.is-active > span {
   background: rgba(255, 255, 255, 0.18);
-  color: #fff;
+  color: var(--on-brand);
 }
 
 .status-tab.has-alert:not(.is-active) > span {
@@ -1304,7 +1304,7 @@ g:hover .chart-bar {
   min-height: 40px;
   padding-left: 35px;
   padding-right: 32px;
-  background: rgba(255, 255, 255, 0.78);
+  background: var(--surface-translucent);
   font-size: 12.5px;
 }
 
@@ -1338,7 +1338,7 @@ g:hover .chart-bar {
   min-width: 102px;
   height: 36px;
   min-height: 36px;
-  background-color: rgba(255, 255, 255, 0.78);
+  background-color: var(--surface-translucent);
   font-size: 12px;
 }
 
@@ -1413,15 +1413,15 @@ g:hover .chart-bar {
 }
 
 .inventory-row:hover {
-  background: #fbfaf6;
+  background: var(--surface-warm);
 }
 
 .inventory-row.needs-attention {
-  background: linear-gradient(90deg, rgba(251, 239, 216, 0.46), transparent 45%);
+  background: var(--attention-row-bg);
 }
 
 .inventory-row.needs-attention:hover {
-  background: #fbf7ee;
+  background: var(--attention-row-hover);
 }
 
 .inventory-row.is-archived {
@@ -1547,7 +1547,7 @@ g:hover .chart-bar {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: #62a591;
+  background: var(--meter-fill);
 }
 
 .stock-meter span.is-low { background: var(--accent); }
@@ -1677,8 +1677,8 @@ g:hover .chart-bar {
 }
 
 .drawer-tab.is-active {
-  border-bottom-color: var(--brand);
-  color: var(--brand);
+  border-bottom-color: var(--brand-ink);
+  color: var(--brand-ink);
   font-weight: 700;
 }
 
@@ -1814,7 +1814,7 @@ g:hover .chart-bar {
 
 .drawer-link:hover {
   border-color: var(--line-strong);
-  background: #fff;
+  background: var(--surface);
 }
 
 .drawer-link > svg:first-child {
@@ -2044,8 +2044,8 @@ g:hover .chart-bar {
   font-size: 12px;
 }
 
-.adjust-preview.is-up { background: #eaf5f0; color: #1b6c56; }
-.adjust-preview.is-down { background: #fbefd9; color: #8f5d17; }
+.adjust-preview.is-up { background: var(--tone-green-bg); color: var(--tone-green-fg); }
+.adjust-preview.is-down { background: var(--tone-amber-bg); color: var(--warning-fg); }
 
 .adjust-preview span {
   color: var(--muted);
@@ -2093,7 +2093,7 @@ g:hover .chart-bar {
   width: 175px;
   height: 175px;
   border-radius: 50%;
-  background: var(--method-tint, rgba(24, 75, 63, 0.06));
+  background: var(--method-tint, color-mix(in srgb, var(--brand-3) 8%, transparent));
   pointer-events: none;
 }
 
@@ -2103,10 +2103,10 @@ g:hover .chart-bar {
   transform: translateY(-3px);
 }
 
-.method-forest { --method-accent: #1d6b57; --method-tint: rgba(29, 107, 87, 0.07); }
-.method-amber { --method-accent: #d3922f; --method-tint: rgba(231, 162, 60, 0.105); }
-.method-blue { --method-accent: #3a7da0; --method-tint: rgba(58, 125, 160, 0.085); }
-.method-plum { --method-accent: #7b68aa; --method-tint: rgba(123, 104, 170, 0.09); }
+.method-forest { --method-accent: var(--success-fg); --method-tint: color-mix(in srgb, var(--success-fg) 10%, transparent); }
+.method-amber { --method-accent: var(--accent); --method-tint: color-mix(in srgb, var(--accent) 10%, transparent); }
+.method-blue { --method-accent: var(--info); --method-tint: color-mix(in srgb, var(--info) 9%, transparent); }
+.method-plum { --method-accent: var(--purple); --method-tint: color-mix(in srgb, var(--purple) 9%, transparent); }
 
 .method-top {
   position: relative;
@@ -2199,7 +2199,7 @@ g:hover .chart-bar {
   padding-top: 13px;
   margin-top: auto;
   border-top: 1px solid var(--line-soft);
-  color: var(--brand);
+  color: var(--brand-ink);
   font-size: 12.5px;
   font-weight: 700;
 }
@@ -2217,7 +2217,7 @@ g:hover .chart-bar {
 
 .method-card:hover .method-arrow {
   background: var(--method-accent);
-  color: #fff;
+  color: var(--on-brand);
   transform: translateX(3px);
 }
 
@@ -2263,13 +2263,13 @@ g:hover .chart-bar {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: #e6f2ec;
-  color: #1d6b56;
+  background: var(--tone-green-bg);
+  color: var(--tone-green-fg);
 }
 
 .inbound-recent-icon.outbound {
-  background: #fbefd9;
-  color: #996318;
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
 }
 
 .inbound-recent-main {
@@ -2519,7 +2519,7 @@ g:hover .chart-bar {
   gap: 7px;
   padding: 9px 11px;
   margin: 10px 0;
-  border: 1px solid #d6e8e0;
+  border: 1px solid var(--success-border);
   border-radius: 10px;
   background: var(--brand-mist);
   color: var(--ink-3);
@@ -2534,8 +2534,8 @@ g:hover .chart-bar {
 }
 
 .preview-merge-note.warning {
-  border-color: #ecd8b2;
-  background: #fdf7ea;
+  border-color: var(--warning-border);
+  background: var(--warning-bg-soft);
 }
 
 .preview-merge-note.warning svg {
@@ -2703,9 +2703,9 @@ g:hover .chart-bar {
   gap: 10px;
   padding: 11px 13px;
   margin-bottom: 13px;
-  border: 1px solid #d5e6de;
+  border: 1px solid var(--success-border);
   border-radius: 14px;
-  background: linear-gradient(120deg, #f1f8f4, #fbf9f1);
+  background: linear-gradient(120deg, var(--brand-mist), var(--surface-warm));
 }
 
 .lcsc-assist-icon {
@@ -2714,9 +2714,9 @@ g:hover .chart-bar {
   flex-shrink: 0;
   width: 36px;
   height: 36px;
-  border: 1px solid #d5e6de;
+  border: 1px solid var(--success-border);
   border-radius: 11px;
-  background: #fff;
+  background: var(--surface);
   color: var(--brand-3);
 }
 
@@ -2761,9 +2761,9 @@ g:hover .chart-bar {
   gap: 7px;
   padding: 8px 11px;
   margin-bottom: 11px;
-  border: 1px solid #c9e2d7;
+  border: 1px solid var(--success-border);
   border-radius: 10px;
-  background: #eef7f3;
+  background: var(--success-bg-soft);
   color: var(--ink-3);
   font-size: 11.5px;
   line-height: 1.6;
@@ -2773,7 +2773,7 @@ g:hover .chart-bar {
   display: inline-flex;
   flex-shrink: 0;
   margin-top: 1px;
-  color: #1f7c65;
+  color: var(--tone-green-fg);
 }
 
 .lookup-result strong {
@@ -2810,11 +2810,11 @@ g:hover .chart-bar {
   height: 25px;
   border-radius: 8px;
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 650;
-  box-shadow: 0 4px 10px -5px rgba(16, 58, 48, 0.55);
+  box-shadow: 0 4px 10px -5px rgba(var(--brand-rgb), 0.55);
 }
 
 .outbound-step-head > div {
@@ -2919,7 +2919,7 @@ g:hover .chart-bar {
   width: 152px;
   height: 42px;
   padding: 0 12px;
-  border: 1px solid #d8d1c3;
+  border: 1px solid var(--input-border);
   border-radius: 11px;
   background: var(--surface);
   transition: border-color 0.15s, box-shadow 0.15s;
@@ -2927,12 +2927,12 @@ g:hover .chart-bar {
 
 .qty-input-wrap:focus-within {
   border-color: var(--brand-3);
-  box-shadow: 0 0 0 3px rgba(44, 125, 104, 0.14);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .qty-input-wrap.has-error {
   border-color: var(--danger);
-  box-shadow: 0 0 0 3px rgba(196, 74, 56, 0.1);
+  box-shadow: 0 0 0 3px var(--danger-ring-soft);
 }
 
 .qty-input-wrap input {
@@ -3015,7 +3015,7 @@ g:hover .chart-bar {
   height: 28px;
   border: 1px solid var(--line);
   border-radius: 50%;
-  background: #fff;
+  background: var(--surface);
   color: var(--brand-3);
 }
 

@@ -22,6 +22,7 @@ const DataCenter = lazy(() => import('@/pages/DataCenter'));
 const SyncCenter = lazy(() => import('@/pages/SyncCenter'));
 const ServerStorage = lazy(() => import('@/pages/ServerStorage'));
 const Settings = lazy(() => import('@/pages/Settings'));
+const About = lazy(() => import('@/pages/About'));
 
 function NotFound() {
   return (
@@ -61,6 +62,7 @@ export default function App() {
         <Route path="sync" element={<SyncCenter />} />
         <Route path="storage" element={<ServerStorage />} />
         <Route path="settings" element={<Settings />} />
+        <Route path="about" element={<About />} />
         <Route path="*" element={<NotFound />} />
       </Route>
     </Routes>

@@ -6,6 +6,7 @@ import {
   ArrowUpFromLine,
   CloudCog,
   DatabaseBackup,
+  Info,
   LayoutDashboard,
   PackageSearch,
   Search,
@@ -84,7 +85,8 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       { id: 'page-history', title: '出入库流水', subtitle: '完整审计记录与撤销冲正', keywords: '流水 记录 历史 单据 审计 history', to: '/history', icon: <DatabaseBackup size={17} />, group: '页面' },
       { id: 'page-sync', title: '多端同步', subtitle: '连接 Git 私有仓库，多设备安全同步', keywords: '同步 云 多端 sync', to: '/sync', icon: <CloudCog size={17} />, group: '页面' },
       { id: 'page-storage', title: '团队服务器', subtitle: '将库存集中保存在团队自己的服务器', keywords: '团队 服务器 集中 存储 server storage team', to: '/storage', icon: <Server size={17} />, group: '页面' },
-      { id: 'page-settings', title: '设置', subtitle: '工作区、默认值、演示数据与备份', keywords: '设置 偏好 工作区 settings', to: '/settings', icon: <Settings2 size={17} />, group: '页面' }
+      { id: 'page-settings', title: '设置', subtitle: '外观主题、工作区默认值与本地数据', keywords: '设置 偏好 工作区 主题 配色 深色 外观 theme dark settings', to: '/settings', icon: <Settings2 size={17} />, group: '页面' },
+      { id: 'page-about', title: '关于 LanStock', subtitle: '版本信息、核心能力与技术栈', keywords: '关于 版本 信息 技术栈 about version info', to: '/about', icon: <Info size={17} />, group: '页面' }
     ],
     []
   );

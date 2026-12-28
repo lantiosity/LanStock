@@ -5,6 +5,7 @@ import {
   ChevronRight,
   CloudCog,
   DatabaseBackup,
+  Info,
   LayoutDashboard,
   Loader2,
   PackageSearch,
@@ -33,7 +34,8 @@ const MAIN_NAV = [
 const SYSTEM_NAV = [
   { to: '/sync', label: '多端同步', icon: CloudCog },
   { to: '/storage', label: '团队服务器', icon: Server },
-  { to: '/settings', label: '设置', icon: Settings2 }
+  { to: '/settings', label: '设置', icon: Settings2 },
+  { to: '/about', label: '关于', icon: Info }
 ];
 
 export function Sidebar() {

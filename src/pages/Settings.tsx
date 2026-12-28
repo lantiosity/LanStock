@@ -27,6 +27,7 @@ import { Button, buttonClass } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Field';
 import { Badge } from '@/components/ui/Badge';
 import { BrandMark } from '@/components/layout/Logo';
+import { ThemeSettingsCard } from '@/components/settings/ThemeSettingsCard';
 import { formatDateTime, formatNumber } from '@/lib/format';
 import { inventoryTotals } from '@/lib/selectors';
 
@@ -187,11 +188,12 @@ export default function Settings() {
       <PageHeader
         eyebrow="SETTINGS"
         title="设置"
-        description="管理工作区信息、默认值、演示数据与数据存储方式。工作区设置只保存在当前设备，不会同步到其他设备。"
+        description="管理外观与主题、工作区信息、默认值、演示数据与数据存储方式。外观与工作区设置只保存在当前设备，不会同步到其他设备。"
       />
 
       <div className="settings-grid">
         <div className="settings-main">
+          <ThemeSettingsCard />
           <form className="card settings-card" onSubmit={handleSave} noValidate>
             <div className="data-card-head">
               <div>
@@ -326,6 +328,9 @@ export default function Settings() {
               <div><span>工作区 ID</span><code>{settings.deviceId.slice(0, 8)}…</code></div>
               <div><span>同步设备</span><strong>{connected || serverMode ? `${devices.length} 台已登记` : '未连接'}</strong></div>
             </div>
+            <Link to="/about" className="about-more-link">
+              查看关于页面 <ArrowRight size={14} />
+            </Link>
           </div>
 
           <div className="card settings-links-card">
@@ -351,6 +356,11 @@ export default function Settings() {
             <Link to="/history" className="settings-link-row">
               <span className="settings-link-icon amber"><HardDrive size={18} /></span>
               <span><strong>出入库流水</strong><small>查看、导出与撤销冲正</small></span>
+              <ArrowRight size={16} />
+            </Link>
+            <Link to="/about" className="settings-link-row">
+              <span className="settings-link-icon green"><Info size={18} /></span>
+              <span><strong>关于 LanStock</strong><small>版本、技术栈、核心能力与应用信息</small></span>
               <ArrowRight size={16} />
             </Link>
           </div>

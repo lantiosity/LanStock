@@ -2,7 +2,7 @@
 
 本说明介绍 LanStock 独立软件的安装、运行、签名与从源码构建发布的方法。独立软件与 Web/PWA 共用同一套界面和本地优先引擎：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接；各端可在本地模式通过专用 Git 私有仓库交换 `lanstock-sync.json`（启用端到端加密时使用 AES-256-GCM），也可以连接团队自己的 LanStock 服务器集中保存库存。
 
-当前源码版本为 **0.1.3**，更新说明：**兼容了更多格式的库存记录导入**。数据中心现在可从 `components / inventory_items / storage_locations` 多表库存备份及其衍生格式导入物料、库位与库存数量；详细操作见[用户指南 §6.1](USER_GUIDE.md#61-导入库存)。本版本同时修复 Android 端点击 GitHub App 安装等外部链接无响应（改为拉起系统浏览器）以及应用顶部被系统状态栏 / 通知栏遮挡的问题。
+当前源码版本为 **0.1.3**，更新说明：**兼容了更多格式的库存记录导入**。数据中心现在可从 `components / inventory_items / storage_locations` 多表库存备份及其衍生格式导入物料、库位与库存数量；详细操作见[用户指南 §6.1](USER_GUIDE.md#61-导入库存)。本版本同时新增森林绿 / 海湾蓝 / 紫罗兰 / 赤陶橙四套主题配色、浅色 / 深色 / 跟随系统显示模式与独立的「关于 LanStock」页面，并修复 Android 端点击 GitHub App 安装等外部链接无响应（改为拉起系统浏览器）以及应用顶部被系统状态栏 / 通知栏遮挡的问题。
 
 ## 目录
 
