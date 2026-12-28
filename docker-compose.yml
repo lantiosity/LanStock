@@ -1,0 +1,10 @@
+services:
+  lanstock:
+    build: .
+    container_name: lanstock
+    ports:
+      - "8787:8787"
+    restart: unless-stopped
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
