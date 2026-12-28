@@ -4,6 +4,8 @@
 
 本说明对应 `release/<version>/` 下的可分发独立软件。它们是同一套 LanStock 源码的原生封装：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接。各端数据仍保存在本地（IndexedDB），通过同一个 Git 私有仓库中的 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密同步。
 
+> 本说明与验证记录对应 **v0.1.0 发布构建**（tag `v0.1.0` 及其 `release/0.1.0/` 产物）。主分支后续新增的功能（例如 GitHub/GitLab OAuth 直接登录授权）不包含在这些 0.1.0 二进制中；从源码运行或重新构建后可用，当前主分支测试覆盖情况见 [README](../README.md#测试与质量)。
+
 ## 1. 交付物
 
 发布目录按版本归档：顶层 [release/README.md](../release/README.md) 是版本索引，`release/LATEST` 标记最新版本；当前 `0.1.0` 的入口是 [release/0.1.0/README.md](../release/0.1.0/README.md)，机器可读清单见 [release/0.1.0/manifest.json](../release/0.1.0/manifest.json)，校验值汇总见 [release/0.1.0/SHA256SUMS.txt](../release/0.1.0/SHA256SUMS.txt)。

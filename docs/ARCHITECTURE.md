@@ -220,6 +220,20 @@ for attempt in 1..3:
 - 客户端仅接受 `private === true` 的仓库，公开仓库拒绝绑定；
 - 客户端在创建前允许指定仓库名；同名仓库存在时返回「同名仓库已存在，可直接绑定已有仓库」提示，引导切换绑定已有仓库。
 
+### 3.7 直接登录授权（OAuth 2.0 设备授权，`server/oauth.ts`）
+
+- **支持平台**：GitHub 与 GitLab（GitLab 17.1+ 的 Device Authorization Grant）。Gitee 无设备授权流程，继续使用访问令牌。GitHub 设备流需要在 OAuth App 设置中启用 Device Flow；两种平台都只使用公开的 Client ID，不发送也不接收 Client Secret，适用于桌面、Android 与浏览器等公共客户端。
+- **一次性代码流程**：
+  1. 前端 `GET /api/git/oauth/status` 获取各平台是否已在部署环境预配置 Client ID（只返回布尔值）。
+  2. `POST /api/git/oauth/start` 携带 `{ provider: 'github' | 'gitlab', clientId? }`；OAuth 服务选择 Client ID（环境配置优先，回退请求中的本机 Client ID），向上游请求设备码：GitHub `POST https://github.com/login/device/code`（`scope=repo`），GitLab `POST https://gitlab.com/oauth/authorize_device`（`scope=api`）。响应规范化为 `{ provider, deviceCode, userCode, verificationUri, verificationUriComplete, expiresIn, interval }`。
+  3. 前端打开系统浏览器/外部页面（Web/桌面使用 `window.open`，Electron 由协议窗口的 `setWindowOpenHandler` 交给系统浏览器；Android 使用 `@capacitor/browser` 的 `Browser.open`），面板显示一次性代码、倒计时、复制代码、重新打开授权页与取消操作。授权页地址只接受对应平台 `https://github.com` / `https://gitlab.com` 域名。
+  4. 前端按 `interval` 秒调用 `POST /api/git/oauth/poll`（`{ provider, deviceCode, clientId? }`）；服务向上游令牌端点发送 `client_id`、`device_code`、`grant_type=urn:ietf:params:oauth:grant-type:device_code`：GitHub `POST https://github.com/login/oauth/access_token`，GitLab `POST https://gitlab.com/oauth/token`。
+  5. 上游 `authorization_pending` → `{status:'pending'}`；`slow_down` → `{status:'slow_down', interval}`（前端在当前间隔上再加 5 秒并重排定时器）；`expired_token` → `expired`；`access_denied` → `denied`；成功返回 `{status:'success', token}`（仅在此时返回访问令牌）。未知 OAuth 错误统一映射为 `502 UPSTREAM` 中文提示；网络/超时映射为 `502 NETWORK`；错误中不透传上游响应体、令牌或设备码。
+  6. 前端拿到令牌后调用既有 `POST /api/git/verify` 完成账号验证并写入 `syncConfig`，与手动令牌流程共用后续创建/绑定仓库与加密同步逻辑。取消、切换平台、一次码过期或组件卸载会清理轮询定时器。
+- **Client ID 配置**：部署级由 Node 入口读取 `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` / `LANSTOCK_GITLAB_OAUTH_CLIENT_ID`（`server/index.ts`、`desktop/main.ts`）；Android 构建时由 Vite 从 `.env.android.local`（已忽略）读取 `VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID` 并注入桥接；设备级可在同步页配置，保存在当前设备 `localStorage`（`lanstock.oauth.clientId.<provider>`），经请求 `clientId` 传入。Client ID 校验为 8–128 位字母/数字/点/下划线/短横线；不写入日志，不出现在 status 响应中。
+- **错误处理**：未配置 Client ID → `503 OAUTH_NOT_CONFIGURED`；请求校验失败 / Gitee → `400 BAD_REQUEST`；429 → `RATE_LIMIT`；其他上游错误 → `UPSTREAM`；超时 20 秒。`GitErrorCode` 增加 `OAUTH_NOT_CONFIGURED`，由既有 `GitServiceError` 中间件统一输出 `{ error: { code, message } }`。
+- **边界**：当前不实现 refresh token 自动续期；访问令牌有效期由 GitHub/GitLab 与 OAuth App 配置决定，过期后需重新授权或改用访问令牌。Android 桥接复用同一 `server/oauth.ts`，经 `CapacitorHttp` 直接请求上游，路由与校验与桌面/Web 一致。
+
 ## 4. 服务端 API
 
 所有 API 返回 JSON；错误统一为 `{ "error": { "code": "...", "message": "中文消息" } }`。
@@ -234,6 +248,9 @@ for attempt in 1..3:
 | POST | `/api/git/repo/get` | `{ provider, token, owner, repo, repoId? }` | `{ repo }` |
 | POST | `/api/git/file/get` | `{ provider, token, repo, path }` | `{ file: { exists, content, version, revision } }` |
 | POST | `/api/git/file/put` | `{ provider, token, repo, path, message, contentBase64, version?, revision? }` | `{ version, revision, commit }` |
+| GET | `/api/git/oauth/status` | — | `{ providers: { github: { enabled }, gitee: { enabled:false }, gitlab: { enabled } } }` |
+| POST | `/api/git/oauth/start` | `{ provider: 'github' \| 'gitlab', clientId? }` | `{ provider, deviceCode, userCode, verificationUri, verificationUriComplete, expiresIn, interval }`；未配置 503 `OAUTH_NOT_CONFIGURED` |
+| POST | `/api/git/oauth/poll` | `{ provider, deviceCode, clientId? }` | `{ status: 'pending' \| 'slow_down' \| 'success' \| 'expired' \| 'denied', token?, interval? }` |
 
 ### 4.1 立创代理实现
 
@@ -262,6 +279,7 @@ for attempt in 1..3:
 | 库存、流水、单据、设置 | 浏览器 IndexedDB | 同源策略；本地设备安全 |
 | 同步口令 | 浏览器 IndexedDB `meta.syncConfig` | 不上传；仅用于本地派生密钥；遗失不可恢复 |
 | Git 访问令牌 | 浏览器 IndexedDB `meta.syncConfig` | 不上传至 LanStock 服务端存储；经本地代理转发给对应 Git 平台；错误与日志脱敏 |
+| OAuth 授权访问令牌 / 一次性设备码 | 设备码仅在当前页面内存与本地请求中短期存在；换取后的访问令牌写入 IndexedDB `meta.syncConfig` | 设备流不发送 Client Secret；授权页仅允许对应平台 HTTPS 域名；上游错误体不回传；令牌保存方式与手动令牌相同 |
 | 远端同步快照 | Git 私有仓库 `lanstock-sync.json` | 私有仓库 + 可选（默认）AES-256-GCM 加密；密文含完整性校验 |
 | 桌面端运行时 | Electron 用户数据目录（Windows `%APPDATA%\LanStock` / Linux `~/.config/LanStock`） | 稳定 `lanstock://app` 来源的 IndexedDB；渲染进程关闭 Node 集成、开启 `contextIsolation` 与沙箱；`nodeIntegration: false`、`webSecurity: true` |
 | Android 端运行时 | 应用私有 WebView 存储（`allowBackup=false`） | `https://localhost` 安全来源；正式包关闭 WebView 调试、不允许明文 HTTP；仅申请 INTERNET 与 CAMERA（`required=false`）；APK 使用本地自签名发布密钥 |
@@ -272,6 +290,7 @@ for attempt in 1..3:
 - 明文模式仅依赖 Git 私有仓库权限，不建议在真实工作区使用。
 - 服务端是自托管单用户代理；若部署到公网，请置于 HTTPS 反向代理与访问控制之后（尤其当允许任意人访问代理接口时）。
 - 应用不收集遥测，不向任何第三方发送库存内容（立创搜索请求只包含查询关键词；同步请求只发给用户选定平台）。
+- OAuth Client ID 为公开信息，可在部署环境或设备本地配置；不要配置 Client Secret。设备码与访问令牌只在授权/登录请求中使用，不写入日志或同步仓库。
 
 ## 6. 独立软件封装
 
@@ -289,10 +308,12 @@ for attempt in 1..3:
 
 - **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37，版本名 0.1.0）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
 - **原生 HTTP 适配**（`src/lib/native/native-http.ts`）：`createCapacitorFetch` 把 `CapacitorHttp.request` 包装成标准 `fetch`（支持 GET/POST/PUT、表单与 JSON 字符串请求体、超时、`AbortSignal`、状态码与响应头；原生层把 JSON 自动解析为对象时重新序列化为 `Response` 文本，供服务端逻辑继续用 `.text()` / `.json()` 解析）。`connectTimeout`/`readTimeout` 设为 25 秒兜底，上层服务（Git 20 秒、立创 15 秒）自带 `AbortController` 超时。
-- **API 桥接**（`src/lib/native/android-bridge.ts`）：`createAndroidBridge` 直接在 WebView 内实例化与桌面相同的 `createGitService` / `createLcscService`，并复刻 `server/app.ts` 的请求校验与错误映射：
+- **API 桥接**（`src/lib/native/android-bridge.ts`）：`createAndroidBridge` 直接在 WebView 内实例化与桌面相同的 `createGitService` / `createGitOAuthService` / `createLcscService`，并复刻 `server/app.ts` 的请求校验与错误映射：
   - `GET /api/health`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`；
   - `POST /api/git/verify`、`/api/git/repo/create`、`/api/git/repo/get`、`/api/git/file/get`、`/api/git/file/put`。
+  - `GET /api/git/oauth/status`、`POST /api/git/oauth/start`、`POST /api/git/oauth/poll`。
   `installAndroidBridge()` 在渲染 React 前替换 `window.fetch`，只接管同源 `/api`（`https://localhost/api/*`），其它请求原样交给 WebView。错误统一为 `{ error: { code, message } }`，不泄露令牌。因直接复用 `server/git.ts`，三平台协议、加密前合并、冲突重试与桌面/Web 完全一致。
+- **浏览器授权页**：Android 通过 `@capacitor/browser` 的 `Browser.open` 打开 GitHub/GitLab 官方授权页（不用 WebView 内嵌登录），Web/桌面使用 `window.open` / Electron 外部浏览器；授权完成后回到应用自动轮询换令牌。
 - **可移植性改造**：`server/git.ts` 的 `decodeBase64Utf8` 改为 `atob` + `TextDecoder`，不再依赖 Node `Buffer`；`server/lcsc.ts` 本就只依赖标准 `fetch` / `AbortController` / `URL` 与注入的 `fetchImpl`。Android 生产构建不设置任何 Git 基址覆盖，所有请求直连官方 API。
 - **权限与清单**：`INTERNET`、`CAMERA`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。
 - **构建与签名**：`scripts/build-android.mjs` 串联图标生成 → Vite（android 模式）→ `cap sync android` → `./gradlew assembleRelease` → 复制并 `apksigner` 校验。首次构建用 `keytool` 生成 RSA 2048 / PKCS12 发布密钥与随机口令，保存在被 Git 忽略的 `android/keystore/` 与 `android/keystore.properties`。R8 开启。
@@ -307,11 +328,11 @@ for attempt in 1..3:
 | 层 | 工具 | 位置 | 覆盖重点 |
 | --- | --- | --- | --- |
 | 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据 |
-| 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、静态托管、CSP、脱敏 |
-| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、PWA 离线、移动端、在线立创搜索 |
-| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、立创搜索/详情参数、Git 验证与文件读取、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
+| 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、OAuth 设备授权开始/轮询/错误映射/配置优先级/超时、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
+| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（一次性代码、轮询、登录、Client ID 配置）、PWA 离线、移动端、在线立创搜索 |
+| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、立创搜索/详情参数、Git 验证与文件读取、OAuth 状态/开始/轮询与原生 HTTP 请求形状、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
 | 桌面打包后运行 | Playwright Electron / 解压最终 ZIP | 人工与脚本验收（操作与记录见 `docs/RELEASE.md`） | 最终 Windows x64 ZIP 启动、在线立创、13 条库存重启持久化；Windows arm64 与 Linux 各架构做二进制/归档静态校验 |
 | 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化 |
 | 发布产物 | Node（yauzl / tar-stream）+ `apksigner` | `scripts/verify-release.mjs`、`scripts/build-android.mjs` | SHA-256/大小、PE/ELF 架构、Linux 权限位、APK 签名与正式配置、桥接路由完整性 |
 
-最近一次结果（2026-12-28）：`pnpm test` 13 个文件、329 个用例全部通过；Web E2E 15 个场景通过；跨端演练 9 个步骤通过；发布校验 6 个产物通过。测试总数与后续运行结果以实际命令输出为准；在线立创与跨端演练依赖外网/模拟器/本地工具链。
+最近一次结果（2026-12-28，当前 `main`）：`pnpm test` 15 个文件、352 个用例全部通过；Web E2E 17 个场景通过。`release/0.1.0/` 发布产物及其 6 项发布校验、跨端演练 9 个步骤仍在 0.1.0 发布构建上有效；OAuth 直登为后续主分支功能，尚未重建发布二进制。测试总数与后续运行结果以实际命令输出为准；在线立创与跨端演练依赖外网/模拟器/本地工具链。

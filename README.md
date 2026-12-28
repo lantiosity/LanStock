@@ -39,7 +39,7 @@ LanStock 是一套**本地优先、多端同步**的电子元器件库存工作�
 | 出库 | ① 手动出库（按比例快捷填数、实时预览）② 扫码出库（LanStock 标签直达，立创包装码找库存，多批次可选）③ BOM 配料（缺料分析、FIFO、手动改选、允许部分出库）④ 批量出库（CSV/Excel/粘贴） |
 | 流水 | 单据级时间线、按类型/日期/关键词筛选、展开明细、CSV / Excel 导出；撤销入库/出库/调整时追加冲正单，不删除原记录 |
 | 数据中心 | CSV / Excel / JSON 库存导入（列映射、三种导入方式、逐行校验预览）；CSV / Excel / JSON 导出；四类模板下载；完整本地备份与恢复 |
-| 多端同步 | GitHub / Gitee / GitLab 账号验证；创建私有仓库或绑定已有私有仓库；拒绝公开仓库；端到端加密或明文模式；手动同步 + 自动同步；设备列表；同步日志；安全设置与口令更正；断开同步 |
+| 多端同步 | GitHub / GitLab OAuth 设备授权直接登录（可选，无需手动令牌）或访问令牌；Gitee 访问令牌；创建私有仓库或绑定已有私有仓库；拒绝公开仓库；端到端加密或明文模式；手动同步 + 自动同步；设备列表；同步日志；安全设置与口令更正；断开同步 |
 | 全局体验 | `Ctrl+K` 全局搜索（物料与功能）、Toast、确认对话框、响应式适配、PWA 离线外壳、深色侧栏 + 纸张质感视觉系统 |
 | 独立软件 | Windows x64/arm64 与 Linux x64/arm64/armv7l 便携桌面软件；Android 通用 APK；桌面与 Android 共用本地优先引擎和同一 AES-256-GCM 同步协议 |
 
@@ -68,9 +68,9 @@ LanStock 是一套**本地优先、多端同步**的电子元器件库存工作�
 | --- | --- |
 | ![库存管理](docs/screenshots/inventory.png) | ![立创商城搜索](docs/screenshots/lcsc-search.png) |
 
-| BOM 配料出库（缺料分析） | 多端同步 |
+| BOM 配料出库（缺料分析） | 直接登录授权（OAuth 设备授权） |
 | --- | --- |
-| ![BOM 配料](docs/screenshots/bom-outbound.png) | ![多端同步](docs/screenshots/sync-connected.png) |
+| ![BOM 配料](docs/screenshots/bom-outbound.png) | ![直接登录授权](docs/screenshots/oauth-login.png) |
 
 | Windows 桌面独立版 | Android 独立版（多端同步） |
 | --- | --- |
@@ -126,6 +126,10 @@ pnpm run dev
 | --- | --- | --- |
 | `PORT` | `8787` | 服务监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址；设为 `127.0.0.1` 可仅允许本机访问 |
+| `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` | 空（未启用） | 可选。GitHub OAuth App 的公开 Client ID；配置后启用 GitHub 直接登录授权。无需 Client Secret；Android 构建对应 `.env.android.local` 中的 `VITE_GITHUB_OAUTH_CLIENT_ID` |
+| `LANSTOCK_GITLAB_OAUTH_CLIENT_ID` | 空（未启用） | 可选。GitLab OAuth Application 的公开 Application ID（需要 GitLab 17.1+）；Android 构建对应 `.env.android.local` 中的 `VITE_GITLAB_OAUTH_CLIENT_ID` |
+
+> OAuth Client ID 是公开信息而不是密钥，**不要**把 Client Secret 写入项目或提交到仓库。未在部署环境配置时，也可在同步中心的本机配置入口填写 Client ID（仅保存在当前设备）；部署级配置优先。详见下方[直接登录授权](#直接登录授权github--gitlab)。
 
 ### 可选：Docker 部署
 
@@ -319,9 +323,24 @@ pnpm run release:organize
 5. 访问令牌与同步口令仅保存在当前浏览器本地存储（IndexedDB 的 meta 表）中，不写入仓库，不发送给 LanStock 服务端存储；服务端代理仅转发当前请求；
 6. 仓库必须为 **Private（私有）**；公开仓库会被拒绝绑定。
 
+### 直接登录授权（GitHub / GitLab）
+
+GitHub 与 GitLab（17.1+）支持 **OAuth 2.0 设备授权（Device Authorization Grant）** 直接登录，无需手动创建/粘贴访问令牌，也不需要 Client Secret：
+
+1. 在“多端同步 → 选择平台并登录”中点击「使用 GitHub / GitLab 授权登录」；
+2. 浏览器会打开平台授权页面（GitLab 的链接可自动带出用户码）；页面内显示一次性代码与倒计时，可在应用内复制代码、重新打开授权页或取消；
+3. 在浏览器中确认授权后，应用自动轮询并换取访问令牌，验证账号后进入下一步（创建 / 绑定私有仓库）。授权被拒绝、代码过期或网络异常时会给出中文提示并可重新发起。
+
+首次使用需要一个 OAuth App 的公开 Client ID，可任选一种方式配置：
+
+- **部署级配置（推荐）**：GitHub 在 [OAuth Apps](https://github.com/settings/developers) 新建应用并勾选 **Enable Device Flow**；GitLab 在 [Applications](https://gitlab.com/-/user_settings/applications) 新建应用（Redirect URI 可填 `http://localhost`，scopes 选择 `api`）。Web/桌面端将 Client ID 写入 `.env` 的 `LANSTOCK_GITHUB_OAUTH_CLIENT_ID` / `LANSTOCK_GITLAB_OAUTH_CLIENT_ID`；Android 构建时写入 `.env.android.local`（已忽略、不提交）的 `VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID`。部署/构建级配置优先于本机配置。
+- **设备级配置（无需重启服务或重构建 Android）**：在同步页展开「管理员：配置 OAuth Client ID」，粘贴公开的 Client ID 并保存；它只保存在当前设备的 `localStorage`，随 start / poll 请求传给本地服务或 Android 桥接。可随时在面板中移除。
+- 未配置时直接登录按钮保持禁用并显示配置入口，仍可使用访问令牌；**Gitee 暂不支持设备授权，请继续使用个人访问令牌**。
+- **权限与安全**：GitHub 请求 `repo`，GitLab 请求 `api`；Client Secret 不参与也不应存放在应用或仓库中。访问令牌通过本地代理/Android 原生桥接换取后与手动令牌保存在同一本地位置（IndexedDB），不写入仓库、不记录日志。GitHub/GitLab 令牌有效期由平台及 OAuth App 设置决定，过期后需重新授权或使用访问令牌（当前不自动刷新令牌）。
+
 ### 三步开启（第一台设备）
 
-1. **选择平台并登录**：GitHub / Gitee / GitLab，填写访问令牌；
+1. **选择平台并登录**：GitHub / GitLab 可直接点击「使用 … 授权登录」完成 OAuth 设备授权，或填写访问令牌；Gitee 请填写访问令牌；
    - GitHub：推荐 Classic Personal Access Token，勾选 `repo`；[创建令牌](https://github.com/settings/tokens/new?scopes=repo&description=LanStock%20Sync)
    - Gitee：私人令牌，勾选 `projects`；[创建令牌](https://gitee.com/profile/personal_access_tokens)
    - GitLab：Personal Access Token，勾选 `api`；[创建令牌](https://gitlab.com/-/user_settings/personal_access_tokens)
@@ -471,8 +490,8 @@ pnpm run test:cross-device
 
 当前覆盖：
 
-- **单元与服务端测试**：13 个文件、329 个用例，覆盖二维码 / 订单 / BOM / 表格解析、加权成本、FIFO 分配、缺货与部分出库、撤销冲正、仓储集成、HLC、AES-GCM 加解密、合并与并发超卖校正、同步引擎冲突重试、LCEDA 映射与参数补全、旧版搜索页解析兼容、三平台 Git 请求 / 错误映射、Express 路由与静态托管、安全头与错误脱敏、`.env` 加载、桌面内嵌服务访问令牌、Android 原生 HTTP 适配与桥接路由/校验/错误映射/Base64 解码/Git 基址覆盖；
-- **Web 端到端测试**：15 个 Playwright 场景，覆盖工作台 / 库存筛选 / 详情、手动入库→编辑→盘点→手动出库→撤销→归档恢复、订单导入与防重复（含 CSV 上传）、扫码入库 / 重复扫码 / 撤销重扫、BOM 缺料与部分出库 / 撤销、批量出库、数据中心列映射 / 三种导入方式 / 三格式导出 / 备份恢复、全局搜索、标签打印、PWA 离线重载、移动端布局与无横向溢出、模拟双端加密同步（创建 / 加入 / 离线双向合并 / 设备列表 / 错误口令更正）、在线立创 NE555 搜索 / 翻页 / 阶梯价入库；
+- **单元与服务端测试**：15 个文件、352 个用例，覆盖二维码 / 订单 / BOM / 表格解析、加权成本、FIFO 分配、缺货与部分出库、撤销冲正、仓储集成、HLC、AES-GCM 加解密、合并与并发超卖校正、同步引擎冲突重试、LCEDA 映射与参数补全、旧版搜索页解析兼容、三平台 Git 请求 / 错误映射、GitHub/GitLab OAuth 设备授权（开始、轮询、错误/过期/拒绝、配置优先级、超时与脱敏）、OAuth 路由与桌面访问令牌、Express 路由与静态托管、安全头与错误脱敏、`.env` 加载、Android 原生 HTTP 适配与 OAuth/Git/立创桥接路由/校验/错误映射/Base64 解码/Git 基址覆盖；
+- **Web 端到端测试**：17 个 Playwright 场景，覆盖工作台 / 库存筛选 / 详情、手动入库→编辑→盘点→手动出库→撤销→归档恢复、订单导入与防重复（含 CSV 上传）、扫码入库 / 重复扫码 / 撤销重扫、BOM 缺料与部分出库 / 撤销、批量出库、数据中心列映射 / 三种导入方式 / 三格式导出 / 备份恢复、全局搜索、标签打印、PWA 离线重载、移动端布局与无横向溢出、模拟双端加密同步（创建 / 加入 / 离线双向合并 / 设备列表 / 错误口令更正）、在线立创 NE555 搜索 / 翻页 / 阶梯价入库、GitHub OAuth 直登（一次性代码/轮询/账户登录）与本机 Client ID 配置；
 - **跨端真实同步演练**：`scripts/e2e-cross-device.mjs` 在本机模拟 GitHub REST 上游上驱动 Windows Electron 与 Android 16 模拟器，9 个检查步骤全部通过（两端最终 15 条库存、离线新增互相同步、远端加密长度 34–38 KB 且全程不含明文型号/口令、Android 强制停止重启后仍保留 15 条库存与同步配置）；
 - **桌面成品实测**：最终 `windows-x64` 发布 ZIP 解压后运行通过（Electron 45.8.2、在线立创搜索、写入 13 条库存后关闭重启仍保留）；其余架构见发布校验与[发布说明](docs/RELEASE.md)；
 - **发布校验**：`verify:release` 通过 6 个独立软件产物的 SHA-256、大小、架构（PE `x86-64`/`ARM64`、ELF `x86-64`/`AArch64`/`ARM`、Android 通用 APK）、Linux 可执行/SUID 权限位、APK 正式配置与桥接路由完整性检查。
@@ -491,9 +510,10 @@ pnpm run test:cross-device
 8. **浏览器与设备兼容**：摄像头扫码依赖 `getUserMedia` 与 ZXing，需要安全上下文；Android 正式应用为 `https://localhost` 安全上下文并声明了相机权限（`required=false`），但模拟器未进行真实摄像头/条码扫描实测；系统文件选择、打印和导出已在桌面/Web 路径实现，Android 物理机上的打印、相机对焦与厂商 WebView 差异未逐一实测。iOS 浏览器对 PWA 安装、摄像头与后台行为有系统限制；Android 应用最低 API 26（Android 8.0）。
 9. **独立软件的验证范围**：Windows x64 最终发布包已实际运行；Windows arm64 仅完成构建与 PE 架构校验（开发机为 x64）；Linux x64/arm64/armv7l 仅完成构建、ELF 架构、归档结构与权限校验（无 Linux 运行环境），其中 armv7l 使用 Electron 40.10.6（Electron 45 不再发布 Linux armv7l 预编译包）；Android 在 Android 16 x86_64 模拟器完成运行、重启持久化与跨端同步验证，其中跨端同步使用开启 WebView 调试与本地模拟 Git 上游的联调测试包，正式包另行核验了关闭调试、禁用明文、签名与启动。未交付 macOS/iOS 构建。
 10. **签名、分发与更新**：Windows/Linux 桌面包未做商业代码签名（Windows SmartScreen 会提示）；Android 正式 APK 由本机自动生成的发布密钥自签名（证书 SHA-256 `ce55f9d5d2c79e6f7c38643a6971c3c990c01f1ed9b566b52eb437faa988d607`，仅可安装/升级同签名包），未上架任何应用商店；不包含自动更新。升级 Android 需妥善保管 `android/keystore/` 与 `android/keystore.properties`（已被 Git 忽略），丢失后无法覆盖升级已安装版本。
-11. **桌面安全模型**：内嵌 HTTP 服务仅绑定 `127.0.0.1` 随机端口，全部请求需携带每次启动随机生成、仅保存在主进程内存中的 `X-LanStock-Client` 令牌；界面通过 `lanstock://app` 稳定来源加载，启用 `contextIsolation`、沙箱并关闭 Node 集成。桌面端不提供 Web 服务的接管或账号登录入口。
-12. **不做的事**：不执行采购下单、支付、收货、发票动作；不保存立创账号密码，也不抓取用户个人订单接口（订单通过导出文件 / 粘贴导入）。
-13. **Docker**：配置已提供但未在本机验证（本机无 Docker）。
+11. **桌面安全模型**：内嵌 HTTP 服务仅绑定 `127.0.0.1` 随机端口，全部请求需携带每次启动随机生成、仅保存在主进程内存中的 `X-LanStock-Client` 令牌；界面通过 `lanstock://app` 稳定来源加载，启用 `contextIsolation`、沙箱并关闭 Node 集成。桌面端不提供 Web 服务的接管入口；Git 账号登录由同步中心自行发起并只保存于本地。
+12. **直接登录授权（OAuth）**：GitHub / GitLab 设备授权需要先在对应平台注册 OAuth App/Application 并配置公开的 Client ID（GitHub 需启用 Device Flow，GitLab 需 17.1+）；Gitee 暂不支持设备授权。本环境未注册真实 OAuth App，因此上游授权交互通过单元测试和模拟上游端到端场景验证，**未使用真实 GitHub/GitLab 账号完成在线 OAuth 授权**。授权得到的访问令牌与手动令牌保存在同一本地位置，当前不会自动刷新；令牌过期后需重新授权或改用访问令牌。当前 `release/` 中的 0.1.0 发布二进制构建于本功能加入之前，不包含直接登录授权界面；从源码运行或重新构建后可用。
+13. **不做的事**：不执行采购下单、支付、收货、发票动作；不保存立创账号密码，也不抓取用户个人订单接口（订单通过导出文件 / 粘贴导入）。
+14. **Docker**：配置已提供但未在本机验证（本机无 Docker）。
 
 ## 文档
 
