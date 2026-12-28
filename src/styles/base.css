@@ -62,6 +62,8 @@
 *::before,
 *::after {
   box-sizing: border-box;
+  /* 移除 Android WebView / 移动浏览器点击控件时叠加的系统蓝色高亮，保留组件自身的按压反馈。 */
+  -webkit-tap-highlight-color: transparent;
 }
 
 html {

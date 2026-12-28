@@ -90,4 +90,26 @@ test.describe('移动端布局', () => {
     await expect(page).toHaveURL(/\/inbound$/);
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('入库工作台');
   });
+
+  test('点击按钮、链接及其子元素不叠加 Android/移动端系统蓝色点击高亮', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.locator('.mobile-nav-item').first()).toBeVisible();
+    const samples = await page.evaluate(() => {
+      const selectors = ['.mobile-nav-item', '.mobile-nav-item *', '.topbar-search', '.topbar-mobile-brand'];
+      return selectors.map((selector) => {
+        const element = document.querySelector(selector);
+        return {
+          selector,
+          present: Boolean(element),
+          tapHighlight: element
+            ? getComputedStyle(element).getPropertyValue('-webkit-tap-highlight-color').trim()
+            : null
+        };
+      });
+    });
+    for (const sample of samples) {
+      expect(sample.present, sample.selector).toBe(true);
+      expect(sample.tapHighlight, sample.selector).toMatch(/^(transparent|rgba\(0, 0, 0, 0\))$/);
+    }
+  });
 });
