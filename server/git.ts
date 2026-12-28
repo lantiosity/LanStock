@@ -1,0 +1,897 @@
+/**
+ * GitHub / Gitee / GitLab 同步代理。
+ *
+ * 设计要点：
+ * - 所有请求带 User-Agent: LanStock/<应用版本>；
+ * - 访问令牌只出现在发往上游的请求头 / 查询串 / 表单里，绝不写入日志或错误信息；
+ * - 上游非 2xx 响应统一映射为 GitServiceError { status, code, message }，
+ *   message 为中文可操作提示（附带已脱敏的上游简短原始信息）。
+ */
+import type {
+  GitCreateRepoRequest,
+  GitCreateRepoResponse,
+  GitErrorCode,
+  GitFileInfo,
+  GitGetFileRequest,
+  GitGetFileResponse,
+  GitGetRepoRequest,
+  GitGetRepoResponse,
+  GitProviderId,
+  GitPutFileRequest,
+  GitPutFileResponse,
+  GitRepoInfo,
+  GitVerifyRequest,
+  GitVerifyResponse
+} from '../shared/contracts';
+import { APP_VERSION } from '../shared/version';
+
+export const GIT_USER_AGENT = `LanStock/${APP_VERSION}`;
+export const GIT_REQUEST_TIMEOUT_MS = 20_000;
+
+export const GIT_API_BASES: Record<GitProviderId, string> = {
+  github: 'https://api.github.com',
+  gitee: 'https://gitee.com/api/v5',
+  gitlab: 'https://gitlab.com/api/v4'
+};
+
+export const GIT_PROVIDER_NAMES: Record<GitProviderId, string> = {
+  github: 'GitHub',
+  gitee: 'Gitee',
+  gitlab: 'GitLab'
+};
+
+export const GIT_DEFAULT_BRANCHES: Record<GitProviderId, string> = {
+  github: 'main',
+  gitee: 'master',
+  gitlab: 'main'
+};
+
+const REPO_EXISTS_MESSAGE = '同名仓库已存在，可直接绑定已有仓库';
+const FILE_CONFLICT_MESSAGE = '远程文件已发生变化或同名文件已存在，请先拉取最新数据后再重试';
+
+/** Git 代理统一错误：status / code 供路由直接映射到 HTTP 响应。 */
+export class GitServiceError extends Error {
+  readonly status: number;
+  readonly code: GitErrorCode;
+
+  constructor(status: number, code: GitErrorCode, message: string) {
+    super(message);
+    this.name = 'GitServiceError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** 仅依赖最小 fetch 形状，便于测试注入。 */
+export type GitFetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+export interface GitServiceOptions {
+  /** 单次上游请求超时，默认 20s */
+  timeoutMs?: number;
+  /**
+   * 可选的各平台 API 根地址覆盖（仅用于本地联调 / 跨端同步自动化测试）。
+   * 未提供时使用 GitHub / Gitee / GitLab 官方 API 地址。
+   */
+  baseUrls?: Partial<Record<GitProviderId, string>>;
+}
+
+export interface GitService {
+  verify(request: GitVerifyRequest): Promise<GitVerifyResponse>;
+  createRepo(request: GitCreateRepoRequest): Promise<GitCreateRepoResponse>;
+  getRepo(request: GitGetRepoRequest): Promise<GitGetRepoResponse>;
+  getFile(request: GitGetFileRequest): Promise<GitGetFileResponse>;
+  putFile(request: GitPutFileRequest): Promise<GitPutFileResponse>;
+}
+
+/* ------------------------------ 基础工具 ------------------------------ */
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function text(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return '';
+}
+
+function badRequest(message: string): GitServiceError {
+  return new GitServiceError(400, 'BAD_REQUEST', message);
+}
+
+function truncate(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, Math.max(0, max - 1))}…` : value;
+}
+
+function decodeBase64Utf8(value: unknown): string {
+  // 使用标准 Web API（atob + TextDecoder），让同一份服务代码既能在 Node 服务端运行，
+  // 也能被 Android WebView 的原生桥接打包复用；Git 平台返回的是标准 Base64（可能带换行）。
+  const binary = atob(text(value).replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+function encodeRepoPath(filePath: string): string {
+  return filePath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
+/* ------------------------------ 入参校验 ------------------------------ */
+
+function requireObject(value: unknown): Record<string, unknown> {
+  const obj = asRecord(value);
+  if (!obj) throw badRequest('请求参数必须为对象');
+  return obj;
+}
+
+function normalizeProvider(value: unknown): GitProviderId {
+  if (value === 'github' || value === 'gitee' || value === 'gitlab') return value;
+  if (value === undefined || value === null || value === '') throw badRequest('缺少 Git 平台 provider');
+  throw badRequest('不支持的 Git 平台，provider 仅支持 github、gitee 或 gitlab');
+}
+
+function requireToken(value: unknown): string {
+  if (typeof value !== 'string') throw badRequest('缺少访问令牌 token');
+  const token = value.trim();
+  if (!token) throw badRequest('缺少访问令牌 token');
+  if (/[\s\u0000-\u001f\u007f]/.test(token)) {
+    throw badRequest('访问令牌 token 格式不正确（请只粘贴令牌本身，不要包含空格、换行或 Bearer 前缀）');
+  }
+  if (token.length > 4096) throw badRequest('访问令牌 token 过长');
+  return token;
+}
+
+function validateName(value: unknown, label: string, allowSlash: boolean): string {
+  if (typeof value !== 'string' || value.trim() === '') throw badRequest(`缺少${label}`);
+  const name = value.trim();
+  if (name.length > 255) throw badRequest(`${label}过长`);
+  if (/[\u0000-\u001f\u007f]/.test(name)) throw badRequest(`${label}包含非法字符`);
+  if (allowSlash) {
+    const segments = name.split('/');
+    if (name.startsWith('/') || name.endsWith('/') || segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+      throw badRequest(`${label}不合法`);
+    }
+  } else if (name.includes('/') || name === '.' || name === '..') {
+    throw badRequest(`${label}不能包含斜杠`);
+  }
+  return name;
+}
+
+function optionalId(value: unknown, label: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value !== 'string') throw badRequest(`${label} 格式不正确`);
+  const id = value.trim();
+  if (!id) return null;
+  if (id.length > 300 || /[\u0000-\u001f\u007f]/.test(id)) throw badRequest(`${label} 格式不正确`);
+  return id;
+}
+
+function optionalText(value: unknown, label: string): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') throw badRequest(`${label} 必须为字符串`);
+  return value.trim();
+}
+
+function validateFilePath(value: unknown): string {
+  if (typeof value !== 'string') throw badRequest('缺少文件路径 path');
+  const normalized = value.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized) throw badRequest('缺少文件路径 path');
+  if (normalized.length > 1024) throw badRequest('文件路径 path 过长');
+  if (/[\u0000-\u001f\u007f]/.test(normalized)) throw badRequest('文件路径 path 包含非法字符');
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    throw badRequest('文件路径 path 不合法（不能包含空段、"." 或 ".."）');
+  }
+  return segments.join('/');
+}
+
+function validateCommitMessage(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '') throw badRequest('缺少提交说明 message');
+  const message = value.trim();
+  if (message.length > 2000) throw badRequest('提交说明 message 过长（最多 2000 个字符）');
+  return message;
+}
+
+function normalizeContentBase64(value: unknown): string {
+  if (typeof value !== 'string') throw badRequest('缺少文件内容 contentBase64');
+  const cleaned = value.replace(/\s+/g, '');
+  if (cleaned.length > 0 && (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) || cleaned.length % 4 !== 0)) {
+    throw badRequest('文件内容 contentBase64 不是有效的 Base64 编码');
+  }
+  return cleaned;
+}
+
+interface RepoRef {
+  provider: GitProviderId;
+  owner: string;
+  name: string;
+  branch: string;
+  id: string;
+}
+
+function validateRepo(provider: GitProviderId, rawRepo: unknown): RepoRef {
+  const repo = asRecord(rawRepo);
+  if (!repo) throw badRequest('缺少仓库信息 repo');
+  if (repo.provider !== provider) throw badRequest('仓库信息 repo.provider 与当前请求的 provider 不一致');
+  const owner = validateName(repo.owner, '仓库所有者 repo.owner', provider === 'gitlab');
+  const name = validateName(repo.name, '仓库名称 repo.name', false);
+  const branch = optionalText(repo.branch, '仓库分支 repo.branch') || GIT_DEFAULT_BRANCHES[provider];
+  if (branch.length > 250 || /[\s\u0000-\u001f\u007f]/.test(branch) || branch.startsWith('/') || branch.endsWith('/')) {
+    throw badRequest('仓库分支 repo.branch 不合法');
+  }
+  const id = text(repo.id).trim();
+  return { provider, owner, name, branch, id: id.length <= 300 ? id : '' };
+}
+
+/* ------------------------------ 上游错误信息提取与脱敏 ------------------------------ */
+
+const MESSAGE_KEYS = ['message', 'error_description', 'error', 'msg', 'detail', 'errors', 'error_msg', 'errorMessage'];
+const NON_MESSAGE_KEYS = new Set(['documentation_url', 'documentationUrl', 'status', 'code', 'resource', 'field']);
+
+function collectMessages(value: unknown, out: string[], depth: number): void {
+  if (depth > 5 || out.length >= 8) return;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+    return;
+  }
+  if (typeof value !== 'object' || value === null) return;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (depth > 5 || out.length >= 8) break;
+      collectMessages(item, out, depth + 1);
+    }
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).filter((key) => !NON_MESSAGE_KEYS.has(key));
+  const preferred = keys
+    .filter((key) => MESSAGE_KEYS.includes(key))
+    .sort((a, b) => MESSAGE_KEYS.indexOf(a) - MESSAGE_KEYS.indexOf(b));
+  const rest = keys.filter((key) => !MESSAGE_KEYS.includes(key));
+
+  let found = false;
+  for (const key of preferred) {
+    const before = out.length;
+    collectMessages(obj[key], out, depth + 1);
+    if (out.length > before) found = true;
+  }
+  if (!found) {
+    // 有些平台把信息放在任意字段下（例如 GitLab: { message: { name: ['has already been taken'] } }）。
+    for (const key of rest) {
+      collectMessages(obj[key], out, depth + 1);
+    }
+  }
+}
+
+function decodeBasicEntities(value: string): string {
+  return value
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&amp;/gi, '&');
+}
+
+function cleanUpstreamText(value: string): string {
+  return decodeBasicEntities(
+    value
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<[^>]*>/g, ' ')
+  )
+    .replace(/[\u00a0\u200b-\u200d\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * 从上游错误响应体提取简短可读信息：
+ * JSON 的 message / error.message / errors[] / error_description 等，或纯文本 / HTML 片段。
+ * 不包含任何令牌脱敏逻辑（由 redactGitSecrets 负责）。
+ */
+export function extractGitErrorMessage(bodyText: string): string {
+  if (typeof bodyText !== 'string') return '';
+  const raw = bodyText.trim();
+  if (!raw) return '';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return truncate(cleanUpstreamText(raw), 600);
+  }
+  const parts: string[] = [];
+  collectMessages(parsed, parts, 0);
+  if (parts.length > 0) return truncate(cleanUpstreamText(parts.join('；')), 600);
+  return truncate(cleanUpstreamText(raw), 600);
+}
+
+/**
+ * 从任意文本中移除令牌：当前令牌原文及其 URL 编码形式、常见键值对（access_token=...）、
+ * Bearer 头以及常见平台令牌前缀。错误信息输出前必须经过此函数。
+ */
+export function redactGitSecrets(input: string, token?: string | null): string {
+  let out = typeof input === 'string' ? input : '';
+  if (token) {
+    out = out.split(token).join('***');
+    const encoded = encodeURIComponent(token);
+    if (encoded !== token) out = out.split(encoded).join('***');
+  }
+  out = out
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 ***')
+    .replace(
+      /\b(PRIVATE-TOKEN|access_token|private_token|refresh_token|oauth_token|token)\b(\s*[:=]\s*)[^\s&"'<>;,]+/gi,
+      '$1$2***'
+    )
+    .replace(/([?&](?:access_token|private_token|refresh_token|oauth_token)=)[^&\s"'<>]+/gi, '$1***')
+    .replace(
+      /\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|gldt-[A-Za-z0-9_-]{8,})\b/g,
+      '***'
+    );
+  return out;
+}
+
+/* ------------------------------ HTTP 调用与错误映射 ------------------------------ */
+
+interface GitContext {
+  fetchImpl: GitFetchLike;
+  timeoutMs: number;
+  apiBases: Record<GitProviderId, string>;
+}
+
+interface GitCallSpec {
+  method: 'GET' | 'POST' | 'PUT';
+  url: string;
+  headers: Record<string, string>;
+  body?: string;
+}
+
+interface GitHttpResult {
+  status: number;
+  ok: boolean;
+  data: unknown;
+  /** 已脱敏、截断的上游错误信息（仅非 2xx 时非空） */
+  message: string;
+}
+
+function timeoutError(provider: GitProviderId): GitServiceError {
+  return new GitServiceError(502, 'NETWORK', `请求 ${GIT_PROVIDER_NAMES[provider]} 超时，请检查网络后重试`);
+}
+
+function withDetail(hint: string, detail: string): string {
+  return detail ? `${hint}（${detail}）` : hint;
+}
+
+/** 把上游 HTTP 状态映射为对外错误（中文提示 + 已清理的上游信息）。 */
+export function mapGitHttpStatus(provider: GitProviderId, status: number, detail = ''): GitServiceError {
+  const name = GIT_PROVIDER_NAMES[provider];
+  if (status === 401) {
+    return new GitServiceError(401, 'AUTH', withDetail(`${name} 身份验证失败，请检查访问令牌是否有效或已过期`, detail));
+  }
+  if (status === 403) {
+    return new GitServiceError(403, 'FORBIDDEN', withDetail(`没有权限执行该操作，请检查 ${name} 访问令牌的权限范围`, detail));
+  }
+  if (status === 404) {
+    return new GitServiceError(404, 'NOT_FOUND', withDetail(`未找到对应的 ${name} 仓库或文件，请检查仓库名称与访问权限`, detail));
+  }
+  if (status === 429) {
+    return new GitServiceError(429, 'RATE_LIMIT', withDetail(`${name} 请求过于频繁，已触发限流，请稍后重试`, detail));
+  }
+  if (status === 409) {
+    return new GitServiceError(409, 'CONFLICT', withDetail(`${name} 远程内容已发生变化，请先拉取最新数据后重试`, detail));
+  }
+  if (status === 400 || status === 422) {
+    return new GitServiceError(400, 'VALIDATION', withDetail(`${name} 拒绝了本次请求，请检查填写内容后重试`, detail));
+  }
+  return new GitServiceError(502, 'UPSTREAM', withDetail(`${name} 服务暂时不可用，请稍后重试`, detail));
+}
+
+async function callGitApi(
+  ctx: GitContext,
+  provider: GitProviderId,
+  token: string | null,
+  spec: GitCallSpec
+): Promise<GitHttpResult> {
+  const name = GIT_PROVIDER_NAMES[provider];
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  // AbortController 让真实 fetch 及时取消；Promise.race 保证注入的 fetch 超时也生效。
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(timeoutError(provider));
+    }, ctx.timeoutMs);
+  });
+
+  const work = (async (): Promise<GitHttpResult> => {
+    let response: Response;
+    try {
+      response = await ctx.fetchImpl(spec.url, {
+        method: spec.method,
+        headers: spec.headers,
+        body: spec.body,
+        redirect: 'follow',
+        signal: controller.signal
+      });
+    } catch {
+      if (controller.signal.aborted) throw timeoutError(provider);
+      throw new GitServiceError(502, 'NETWORK', `无法连接 ${name}，请检查网络后重试`);
+    }
+
+    let raw = '';
+    try {
+      raw = await response.text();
+    } catch {
+      if (controller.signal.aborted) throw timeoutError(provider);
+      throw new GitServiceError(502, 'NETWORK', `读取 ${name} 的响应失败，请检查网络后重试`);
+    }
+
+    let data: unknown = null;
+    if (raw) {
+      try {
+        data = JSON.parse(raw) as unknown;
+      } catch {
+        data = null;
+      }
+    }
+
+    const ok = response.status >= 200 && response.status < 300;
+    const message = ok ? '' : truncate(redactGitSecrets(extractGitErrorMessage(raw), token), 280);
+    return { status: response.status, ok, data, message };
+  })();
+
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+type ConflictDetector = (res: GitHttpResult) => string | null;
+
+/** 2xx 返回 JSON 对象；非 2xx 先看是否满足冲突条件，否则按统一规则映射。 */
+function ensureOk(provider: GitProviderId, res: GitHttpResult, detectConflict?: ConflictDetector): Record<string, unknown> {
+  if (res.ok) {
+    const obj = asRecord(res.data);
+    if (!obj) {
+      throw new GitServiceError(502, 'UPSTREAM', `${GIT_PROVIDER_NAMES[provider]} 返回的数据格式异常，请稍后重试`);
+    }
+    return obj;
+  }
+  const conflictHint = detectConflict?.(res) ?? null;
+  if (conflictHint) throw new GitServiceError(409, 'CONFLICT', withDetail(conflictHint, res.message));
+  throw mapGitHttpStatus(provider, res.status, res.message);
+}
+
+/* ------------------------------ 各平台请求头 ------------------------------ */
+
+function githubHeaders(token: string, jsonBody = false): Record<string, string> {
+  return {
+    'User-Agent': GIT_USER_AGENT,
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...(jsonBody ? { 'Content-Type': 'application/json' } : {})
+  };
+}
+
+function giteeHeaders(contentType?: string): Record<string, string> {
+  return {
+    'User-Agent': GIT_USER_AGENT,
+    Accept: 'application/json',
+    ...(contentType ? { 'Content-Type': contentType } : {})
+  };
+}
+
+function gitlabHeaders(token: string, jsonBody = false): Record<string, string> {
+  return {
+    'User-Agent': GIT_USER_AGENT,
+    'PRIVATE-TOKEN': token,
+    Accept: 'application/json',
+    ...(jsonBody ? { 'Content-Type': 'application/json' } : {})
+  };
+}
+
+/* ------------------------------ 仓库信息归一化 ------------------------------ */
+
+export interface RepoFallback {
+  owner?: string;
+  name?: string;
+}
+
+/** GitHub 仓库响应 -> GitRepoInfo。 */
+export function normalizeGitHubRepo(input: unknown, fallback: RepoFallback = {}): GitRepoInfo {
+  const repo = asRecord(input) ?? {};
+  const ownerObj = asRecord(repo.owner);
+  const owner = text(ownerObj?.login).trim() || (fallback.owner ?? '').trim();
+  const name = text(repo.name).trim() || (fallback.name ?? '').trim();
+  return {
+    provider: 'github',
+    id: text(repo.id).trim(),
+    owner,
+    name,
+    fullName: text(repo.full_name).trim() || (owner && name ? `${owner}/${name}` : ''),
+    branch: text(repo.default_branch).trim() || GIT_DEFAULT_BRANCHES.github,
+    url: text(repo.html_url).trim(),
+    private: Boolean(repo.private),
+    description: text(repo.description).trim()
+  };
+}
+
+/** Gitee 仓库响应 -> GitRepoInfo（owner 优先 owner.login，其次 namespace.path；name 优先 path）。 */
+export function normalizeGiteeRepo(input: unknown, fallback: RepoFallback = {}): GitRepoInfo {
+  const repo = asRecord(input) ?? {};
+  const ownerObj = asRecord(repo.owner);
+  const namespaceObj = asRecord(repo.namespace);
+  const owner =
+    text(ownerObj?.login).trim() || text(namespaceObj?.path).trim() || (fallback.owner ?? '').trim();
+  const name = text(repo.path).trim() || text(repo.name).trim() || (fallback.name ?? '').trim();
+  return {
+    provider: 'gitee',
+    id: text(repo.id).trim(),
+    owner,
+    name,
+    fullName: text(repo.full_name).trim() || (owner && name ? `${owner}/${name}` : ''),
+    branch: text(repo.default_branch).trim() || GIT_DEFAULT_BRANCHES.gitee,
+    url: text(repo.html_url).trim(),
+    private: Boolean(repo.private),
+    description: text(repo.description).trim()
+  };
+}
+
+/** GitLab 项目响应 -> GitRepoInfo（owner 优先 namespace.full_path，其次从 path_with_namespace 截取）。 */
+export function normalizeGitLabRepo(input: unknown, fallback: RepoFallback = {}): GitRepoInfo {
+  const repo = asRecord(input) ?? {};
+  const namespaceObj = asRecord(repo.namespace);
+  const name = text(repo.path).trim() || text(repo.name).trim() || (fallback.name ?? '').trim();
+  const fullFromPath = text(repo.path_with_namespace).trim();
+  const fullName = fullFromPath || [fallback.owner, name].filter(Boolean).join('/');
+
+  let owner = text(namespaceObj?.full_path).trim();
+  if (!owner) {
+    if (fullFromPath && name && fullFromPath.toLowerCase().endsWith(`/${name.toLowerCase()}`)) {
+      owner = fullFromPath.slice(0, -(name.length + 1));
+    } else if (fullFromPath.includes('/')) {
+      owner = fullFromPath.slice(0, fullFromPath.lastIndexOf('/'));
+    } else {
+      owner = (fallback.owner ?? '').trim();
+    }
+  }
+
+  return {
+    provider: 'gitlab',
+    id: text(repo.id).trim(),
+    owner,
+    name,
+    fullName,
+    branch: text(repo.default_branch).trim() || GIT_DEFAULT_BRANCHES.gitlab,
+    url: text(repo.web_url).trim(),
+    private: repo.visibility === 'private',
+    description: text(repo.description).trim()
+  };
+}
+
+function gitlabProjectRef(repo: RepoRef): string {
+  return repo.id || `${repo.owner}/${repo.name}`;
+}
+
+/* ------------------------------ 业务操作 ------------------------------ */
+
+async function verifyAccount(ctx: GitContext, rawReq: unknown): Promise<GitVerifyResponse> {
+  const req = requireObject(rawReq);
+  const provider = normalizeProvider(req.provider);
+  const token = requireToken(req.token);
+  const base = ctx.apiBases[provider];
+
+  if (provider === 'github') {
+    const res = await callGitApi(ctx, provider, token, {
+      method: 'GET',
+      url: `${base}/user`,
+      headers: githubHeaders(token)
+    });
+    const data = ensureOk(provider, res);
+    const login = text(data.login).trim();
+    return {
+      account: {
+        provider,
+        login,
+        name: text(data.name).trim() || login,
+        avatarUrl: text(data.avatar_url).trim(),
+        htmlUrl: text(data.html_url).trim()
+      }
+    };
+  }
+
+  if (provider === 'gitee') {
+    const res = await callGitApi(ctx, provider, token, {
+      method: 'GET',
+      url: `${base}/user?access_token=${encodeURIComponent(token)}`,
+      headers: giteeHeaders()
+    });
+    const data = ensureOk(provider, res);
+    const login = text(data.login).trim();
+    return {
+      account: {
+        provider,
+        login,
+        name: text(data.name).trim() || login,
+        avatarUrl: text(data.avatar_url).trim(),
+        htmlUrl: text(data.html_url).trim()
+      }
+    };
+  }
+
+  const res = await callGitApi(ctx, provider, token, {
+    method: 'GET',
+    url: `${base}/user`,
+    headers: gitlabHeaders(token)
+  });
+  const data = ensureOk(provider, res);
+  const login = text(data.username).trim();
+  return {
+    account: {
+      provider,
+      login,
+      name: text(data.name).trim() || login,
+      avatarUrl: text(data.avatar_url).trim(),
+      htmlUrl: text(data.web_url).trim()
+    }
+  };
+}
+
+async function createRepository(ctx: GitContext, rawReq: unknown): Promise<GitCreateRepoResponse> {
+  const req = requireObject(rawReq);
+  const provider = normalizeProvider(req.provider);
+  const token = requireToken(req.token);
+  const name = validateName(req.name, '仓库名称 name', false);
+  const description = optionalText(req.description, '仓库描述 description');
+  const base = ctx.apiBases[provider];
+
+  if (provider === 'github') {
+    const res = await callGitApi(ctx, provider, token, {
+      method: 'POST',
+      url: `${base}/user/repos`,
+      headers: githubHeaders(token, true),
+      body: JSON.stringify({ name, description, private: true, auto_init: true })
+    });
+    const data = ensureOk(provider, res, (r) =>
+      r.status === 422 && /already exists/i.test(r.message) ? REPO_EXISTS_MESSAGE : null
+    );
+    return { repo: normalizeGitHubRepo(data) };
+  }
+
+  if (provider === 'gitee') {
+    const form = new URLSearchParams({
+      access_token: token,
+      name,
+      description,
+      private: 'true',
+      auto_init: 'true'
+    }).toString();
+    const res = await callGitApi(ctx, provider, token, {
+      method: 'POST',
+      url: `${base}/user/repos`,
+      headers: giteeHeaders('application/x-www-form-urlencoded'),
+      body: form
+    });
+    const data = ensureOk(provider, res, (r) =>
+      (r.status === 422 || r.status === 400) &&
+      /already (?:exists|exist|been taken)|已存在|已经存在|同名|冲突/i.test(r.message)
+        ? REPO_EXISTS_MESSAGE
+        : null
+    );
+    return { repo: normalizeGiteeRepo(data, { name }) };
+  }
+
+  const res = await callGitApi(ctx, provider, token, {
+    method: 'POST',
+    url: `${base}/projects`,
+    headers: gitlabHeaders(token, true),
+    body: JSON.stringify({
+      name,
+      path: name,
+      description,
+      visibility: 'private',
+      initialize_with_readme: true
+    })
+  });
+  const data = ensureOk(provider, res, (r) =>
+    r.status === 400 && /already been taken|already exists/i.test(r.message) ? REPO_EXISTS_MESSAGE : null
+  );
+  return { repo: normalizeGitLabRepo(data, { name }) };
+}
+
+async function getRepository(ctx: GitContext, rawReq: unknown): Promise<GitGetRepoResponse> {
+  const req = requireObject(rawReq);
+  const provider = normalizeProvider(req.provider);
+  const token = requireToken(req.token);
+  const owner = validateName(req.owner, '仓库所有者 owner', provider === 'gitlab');
+  const repoName = validateName(req.repo, '仓库名称 repo', false);
+  const repoId = optionalId(req.repoId, '仓库 ID repoId');
+  const base = ctx.apiBases[provider];
+
+  if (provider === 'github') {
+    const res = await callGitApi(ctx, provider, token, {
+      method: 'GET',
+      url: `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`,
+      headers: githubHeaders(token)
+    });
+    return { repo: normalizeGitHubRepo(ensureOk(provider, res)) };
+  }
+
+  if (provider === 'gitee') {
+    const res = await callGitApi(ctx, provider, token, {
+      method: 'GET',
+      url: `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}?access_token=${encodeURIComponent(token)}`,
+      headers: giteeHeaders()
+    });
+    return { repo: normalizeGiteeRepo(ensureOk(provider, res), { owner, name: repoName }) };
+  }
+
+  const projectRef = repoId ?? `${owner}/${repoName}`;
+  const res = await callGitApi(ctx, provider, token, {
+    method: 'GET',
+    url: `${base}/projects/${encodeURIComponent(projectRef)}`,
+    headers: gitlabHeaders(token)
+  });
+  return { repo: normalizeGitLabRepo(ensureOk(provider, res), { owner, name: repoName }) };
+}
+
+const MISSING_FILE: GitFileInfo = { exists: false, content: null, version: null, revision: null };
+
+async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitGetFileResponse> {
+  const req = requireObject(rawReq);
+  const provider = normalizeProvider(req.provider);
+  const token = requireToken(req.token);
+  const repo = validateRepo(provider, req.repo);
+  const filePath = validateFilePath(req.path);
+  const base = ctx.apiBases[provider];
+
+  if (provider === 'github') {
+    const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}?ref=${encodeURIComponent(repo.branch)}`;
+    const res = await callGitApi(ctx, provider, token, { method: 'GET', url, headers: githubHeaders(token) });
+    if (res.status === 404) return { file: { ...MISSING_FILE } };
+    const data = ensureOk(provider, res);
+    const sha = text(data.sha).trim() || null;
+    return { file: { exists: true, content: decodeBase64Utf8(data.content), version: sha, revision: sha } };
+  }
+
+  if (provider === 'gitee') {
+    const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}?access_token=${encodeURIComponent(token)}&ref=${encodeURIComponent(repo.branch)}`;
+    const res = await callGitApi(ctx, provider, token, { method: 'GET', url, headers: giteeHeaders() });
+    if (res.status === 404) return { file: { ...MISSING_FILE } };
+    const data = ensureOk(provider, res);
+    const sha = text(data.sha).trim() || null;
+    return { file: { exists: true, content: decodeBase64Utf8(data.content), version: sha, revision: sha } };
+  }
+
+  const url = `${base}/projects/${encodeURIComponent(gitlabProjectRef(repo))}/repository/files/${encodeURIComponent(filePath)}?ref=${encodeURIComponent(repo.branch)}`;
+  const res = await callGitApi(ctx, provider, token, { method: 'GET', url, headers: gitlabHeaders(token) });
+  if (res.status === 404) return { file: { ...MISSING_FILE } };
+  const data = ensureOk(provider, res);
+  return {
+    file: {
+      exists: true,
+      content: decodeBase64Utf8(data.content),
+      version: text(data.blob_id).trim() || null,
+      revision: text(data.last_commit_id).trim() || null
+    }
+  };
+}
+
+const SHA_CONFLICT_RE = /\bsha\b|already exists|does not match/i;
+
+async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitPutFileResponse> {
+  const req = requireObject(rawReq);
+  const provider = normalizeProvider(req.provider);
+  const token = requireToken(req.token);
+  const repo = validateRepo(provider, req.repo);
+  const filePath = validateFilePath(req.path);
+  const message = validateCommitMessage(req.message);
+  const content = normalizeContentBase64(req.contentBase64);
+  const version = optionalId(req.version, '文件版本 version');
+  const revision = optionalId(req.revision, '文件修订 revision');
+  const base = ctx.apiBases[provider];
+
+  if (provider === 'github') {
+    const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}`;
+    const body: Record<string, unknown> = { message, content, branch: repo.branch };
+    if (version) body.sha = version;
+    const res = await callGitApi(ctx, provider, token, {
+      method: 'PUT',
+      url,
+      headers: githubHeaders(token, true),
+      body: JSON.stringify(body)
+    });
+    const data = ensureOk(provider, res, (r) =>
+      (r.status === 409 || (r.status === 422 && SHA_CONFLICT_RE.test(r.message))) ? FILE_CONFLICT_MESSAGE : null
+    );
+    const newVersion = text(asRecord(data.content)?.sha).trim() || null;
+    return {
+      version: newVersion,
+      revision: newVersion,
+      commit: text(asRecord(data.commit)?.sha).trim() || null
+    };
+  }
+
+  if (provider === 'gitee') {
+    const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}`;
+    const form = new URLSearchParams({ access_token: token, content, message, branch: repo.branch });
+    if (version) form.set('sha', version);
+    const method = version ? 'PUT' : 'POST';
+    const res = await callGitApi(ctx, provider, token, {
+      method,
+      url,
+      headers: giteeHeaders('application/x-www-form-urlencoded'),
+      body: form.toString()
+    });
+    const data = ensureOk(provider, res, (r) =>
+      (r.status === 409 || r.status === 422 || r.status === 400) &&
+      /sha|already exists|already exist|already been taken|冲突|已存在|已经存在|conflict/i.test(r.message)
+        ? FILE_CONFLICT_MESSAGE
+        : null
+    );
+    const newVersion = text(asRecord(data.content)?.sha).trim() || text(data.sha).trim() || null;
+    return {
+      version: newVersion,
+      revision: newVersion,
+      commit: text(asRecord(data.commit)?.sha).trim() || null
+    };
+  }
+
+  const url = `${base}/projects/${encodeURIComponent(gitlabProjectRef(repo))}/repository/files/${encodeURIComponent(filePath)}`;
+  const body: Record<string, unknown> = { branch: repo.branch, content, commit_message: message };
+  if (revision) body.last_commit_id = revision;
+  const method = version ? 'PUT' : 'POST';
+  const res = await callGitApi(ctx, provider, token, {
+    method,
+    url,
+    headers: gitlabHeaders(token, true),
+    body: JSON.stringify(body)
+  });
+  const data = ensureOk(provider, res, (r) =>
+    (r.status === 400 || r.status === 409) && /changed|already exists|already been taken|conflict/i.test(r.message)
+      ? FILE_CONFLICT_MESSAGE
+      : null
+  );
+  return {
+    version: text(data.blob_id).trim() || version || null,
+    revision: text(data.last_commit_id).trim() || revision || null,
+    commit: text(data.commit_id).trim() || null
+  };
+}
+
+/* ------------------------------ 服务工厂 ------------------------------ */
+
+const defaultGitFetch: GitFetchLike = (url, init) => globalThis.fetch(url, init);
+
+/**
+ * 创建 Git 同步服务。fetchImpl 默认使用原生 fetch，可注入假实现做单测；
+ * 返回对象完全不依赖真实网络即可测试。
+ */
+export function createGitService(fetchImpl: GitFetchLike = defaultGitFetch, options: GitServiceOptions = {}): GitService {
+  const rawTimeout = Number(options.timeoutMs);
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.floor(rawTimeout) : GIT_REQUEST_TIMEOUT_MS;
+  const apiBases: Record<GitProviderId, string> = { ...GIT_API_BASES };
+  for (const provider of ['github', 'gitee', 'gitlab'] as const) {
+    const override = options.baseUrls?.[provider]?.trim();
+    if (override) apiBases[provider] = override.replace(/\/+$/, '');
+  }
+  const ctx: GitContext = { fetchImpl, timeoutMs, apiBases };
+  return {
+    verify: (request) => verifyAccount(ctx, request),
+    createRepo: (request) => createRepository(ctx, request),
+    getRepo: (request) => getRepository(ctx, request),
+    getFile: (request) => getRepositoryFile(ctx, request),
+    putFile: (request) => putRepositoryFile(ctx, request)
+  };
+}
