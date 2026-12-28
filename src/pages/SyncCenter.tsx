@@ -312,7 +312,7 @@ function SetupWizard() {
     try {
       await openAuthPage(oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri);
     } catch {
-      setOAuthError('无法自动打开浏览器，请复制授权页面链接到浏览器打开');
+      setOAuthError('无法自动打开系统浏览器，请复制授权页面链接后手动在浏览器中打开');
     }
   };
 
@@ -473,7 +473,7 @@ function SetupWizard() {
             <span className="wizard-num">01</span>
             <div>
               <h3>选择 Git 平台并登录</h3>
-              <p>LanStock 不运营中心服务器，仓库创建在你的 Git 账号下。访问令牌只保存在当前浏览器，用于向对应平台发起请求。</p>
+              <p>LanStock 不运营中心服务器，仓库创建在你的 Git 账号下。GitHub / GitLab 可直接授权登录，也可手动填写个人访问令牌；登录得到的访问令牌只保存在当前设备本地，用于向对应平台发起请求。</p>
             </div>
           </div>
           <div className="provider-grid" role="radiogroup" aria-label="选择 Git 平台">
@@ -516,7 +516,7 @@ function SetupWizard() {
                       disabled={!oauthAvailable || oauthBusy || verifying || oauthFlow?.status === 'waiting'}
                       onClick={() => void handleOAuthStart()}
                     >
-                      {oauthFlow?.status === 'waiting' ? '等待浏览器授权…' : `使用 ${providerInfo.name} 授权登录`}
+                      {oauthFlow?.status === 'waiting' ? '等待授权确认…' : `使用 ${providerInfo.name} 授权登录`}
                     </Button>
                   </div>
                   {!oauthEnvEnabled && !runtimeClientId ? (
@@ -567,7 +567,7 @@ function SetupWizard() {
                         <>
                           <div className="oauth-flow-head">
                             <div>
-                              <strong>在浏览器中完成 {providerInfo.name} 授权</strong>
+                              <strong>在系统浏览器中完成 {providerInfo.name} 授权</strong>
                               <p>复制下方一次性代码，在 {providerInfo.name} 授权页面中输入并确认；完成后本页会自动登录。</p>
                             </div>
                             <span className="oauth-timer"><Clock size={13} /> {formatCountdown(oauthRemaining)}</span>
@@ -581,7 +581,7 @@ function SetupWizard() {
                           <p className="oauth-url">
                             授权页面：<a href={oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri} target="_blank" rel="noreferrer noopener">{oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri}</a>
                           </p>
-                          <div className="oauth-waiting"><Loader2 size={14} className="spin" /> 等待授权确认… 如浏览器未自动打开，请点击“打开授权页面”。</div>
+                          <div className="oauth-waiting"><Loader2 size={14} className="spin" /> 等待授权确认… 如系统浏览器未自动打开，请点击“打开授权页面”。</div>
                         </>
                       ) : (
                         <>
@@ -804,24 +804,24 @@ function SetupWizard() {
         <div className="card sync-explain-card">
           <h3><History size={18} /> 智能合并，而不是覆盖</h3>
           <ul>
-            <li><strong>流水与单据只增不减</strong><span>两台设备离线各自入库、出库，重连后按唯一 ID 取并集，不会丢单。</span></li>
+            <li><strong>流水与单据只增不减</strong><span>多台设备离线各自入库、出库，重连后按唯一 ID 取并集，不会丢单。</span></li>
             <li><strong>物料信息按最新修改</strong><span>名称、库位、备注等元数据用混合逻辑时钟判断先后，避免旧覆盖新。</span></li>
             <li><strong>库存由流水重新计算</strong><span>同步后按合并的流水重放库存与移动加权成本，两端结果一致。</span></li>
-            <li><strong>并发超卖自动校正</strong><span>极端情况下两台设备离线把同一批库存出超，合并时会生成可审计的“同步冲突校正”调整单。</span></li>
+            <li><strong>并发超卖自动校正</strong><span>极端情况下多台设备离线把同一批库存出超，合并时会生成可审计的“同步冲突校正”调整单。</span></li>
           </ul>
         </div>
         <div className="card sync-explain-card secure">
           <h3><Lock size={18} /> 你的数据，只属于你</h3>
           <ul className="plain-list">
-            <li><CheckCircle2 size={15} /><span>库存保存在当前浏览器 IndexedDB，不经过 LanStock 服务器。</span></li>
-            <li><CheckCircle2 size={15} /><span>访问令牌只保存在本机浏览器，只发送给对应的 Git 平台。</span></li>
+            <li><CheckCircle2 size={15} /><span>库存保存在当前设备本地的 IndexedDB，不经过 LanStock 服务器。</span></li>
+            <li><CheckCircle2 size={15} /><span>访问令牌（含 OAuth 授权所得）只保存在当前设备本地，只发送给对应的 Git 平台。</span></li>
             <li><CheckCircle2 size={15} /><span>端到端加密口令不会离开设备，仓库里只有 AES-256-GCM 密文。</span></li>
             <li><CheckCircle2 size={15} /><span>仓库必须为 Private；公开仓库会被拒绝绑定。</span></li>
           </ul>
         </div>
         <div className="sync-help-note">
           <Info size={15} />
-          <span>手机端也可以通过同一地址打开 LanStock，登录同一 Git 账号并绑定已有仓库；安装为 PWA 后可像原生应用一样使用。</span>
+          <span>电脑、手机与平板均可作为同步设备：可安装 Windows / Linux / Android 独立软件，或在浏览器中使用 Web/PWA；登录同一 Git 账号并绑定已有仓库即可同步。</span>
         </div>
       </aside>
     </div>
@@ -875,7 +875,7 @@ function ConnectedSync() {
     ? /口令|解密|加密/.test(config.lastError)
       ? '请检查“安全设置”中的同步口令是否与其它设备一致，然后重试。'
       : /令牌|认证|权限|AUTH|FORBIDDEN|401|403/i.test(config.lastError)
-        ? '访问令牌可能已失效或权限不足，请断开同步后重新连接并更新令牌。'
+        ? '当前授权可能已失效或权限不足，请断开同步后重新连接并更新访问令牌；如使用直接登录授权，请重新授权。'
         : '请检查当前设备的网络连接、仓库是否可访问，然后重试。'
     : '';
 
@@ -888,7 +888,7 @@ function ConnectedSync() {
       await navigator.clipboard.writeText(config.repoUrl);
       toast.success('仓库地址已复制', config.repoUrl);
     } catch {
-      toast.error('复制失败', '浏览器未允许访问剪贴板。');
+      toast.error('复制失败', '无法访问剪贴板，请检查系统或应用权限。');
     }
   };
 
@@ -914,7 +914,7 @@ function ConnectedSync() {
   const handleDisconnect = async () => {
     const ok = await confirm({
       title: '断开多端同步？',
-      description: '断开后，本机将删除保存在浏览器中的访问令牌、同步口令和同步记录，不再自动同步。本机库存数据与云端仓库中的同步文件都会保留；如需重连，需要重新输入令牌与口令。',
+      description: '断开后，当前设备将删除本地保存的访问令牌、同步口令和同步记录，不再自动同步。本机库存数据与云端仓库中的同步文件都会保留；如需重连，需要重新验证令牌或重新授权，并输入同步口令。',
       confirmText: '确认断开同步',
       tone: 'danger'
     });
@@ -1104,7 +1104,7 @@ function ConnectedSync() {
             {sortedDevices.length <= 1 && (
               <div className="device-empty-hint">
                 <Smartphone size={17} />
-                <span>还没有其他设备加入。在手机或另一台电脑打开 LanStock，绑定同一仓库并输入相同口令，完成一次同步后就会出现在这里。</span>
+                <span>还没有其他设备加入。在手机、平板或另一台电脑上打开 LanStock（或安装 Windows / Linux / Android 独立软件），绑定同一仓库并输入相同口令，完成一次同步后就会出现在这里。</span>
               </div>
             )}
           </div>
@@ -1112,7 +1112,7 @@ function ConnectedSync() {
             <Info size={15} />
             <div>
               <strong>如何添加一台新设备？</strong>
-              <span>在新设备打开 LanStock → 多端同步 → 使用同一 Git 账号验证 → 选择“绑定已有仓库”并填写 <code>{config.owner}/{config.repo}</code> → 输入相同同步口令 → 首次同步拉取全部数据。</span>
+              <span>在新设备打开 LanStock（或安装 Windows / Linux / Android 独立软件）→ 多端同步 → 使用同一 Git 账号授权登录或验证访问令牌 → 选择“绑定已有仓库”并填写 <code>{config.owner}/{config.repo}</code> → 输入相同同步口令 → 首次同步拉取全部数据。</span>
             </div>
           </div>
         </div>
@@ -1158,12 +1158,12 @@ function ConnectedSync() {
         <div className="card sync-info-tile">
           <span className="sync-info-icon"><ShieldCheck size={20} /></span>
           <h3>流水并集，不丢操作</h3>
-          <p>每笔入库、出库、盘点与撤销都是追加式记录。两台设备即使同时离线操作，再次同步时也会把流水合并，再由流水重新计算库存与成本。</p>
+          <p>每笔入库、出库、盘点与撤销都是追加式记录。多台设备即使同时离线操作，再次同步时也会把流水合并，再由流水重新计算库存与成本。</p>
         </div>
         <div className="card sync-info-tile">
           <span className="sync-info-icon amber"><AlertTriangle size={20} /></span>
           <h3>并发超卖会自动校正</h3>
-          <p>如果两台设备离线把同一批库存出超，合并后系统会追加一张“同步冲突校正”调整单补足差额并保留说明，库存不会变成负数。</p>
+          <p>如果多台设备离线把同一批库存出超，合并后系统会追加一张“同步冲突校正”调整单补足差额并保留说明，库存不会变成负数。</p>
         </div>
         <div className="card sync-info-tile">
           <span className="sync-info-icon blue"><Lock size={20} /></span>
@@ -1226,7 +1226,7 @@ function ConnectedSync() {
           <div className="security-modal-note">
             <KeyRound size={15} />
             <span>
-              口令只保存在本机浏览器中。修改口令时，当前设备会用旧口令读取远端数据，再用新口令重新加密；<strong>其它设备必须同时改为新口令</strong>才能继续同步。若忘记口令，只能新建一个同步仓库重新开始。
+              口令只保存在当前设备本地。修改口令时，当前设备会用旧口令读取远端数据，再用新口令重新加密；<strong>其它设备必须同时改为新口令</strong>才能继续同步。若忘记口令，只能新建一个同步仓库重新开始。
             </span>
           </div>
         </div>
@@ -1247,7 +1247,7 @@ export default function SyncCenter() {
           <PageHeader
             eyebrow="MULTI-DEVICE SYNC"
             title="多端同步"
-            description="通过 GitHub、Gitee 或 GitLab 的专用私有仓库，在电脑与手机之间安全同步库存。无需公网 IP、NAS 或中心服务器，数据端到端加密。"
+            description="通过 GitHub、Gitee 或 GitLab 的专用私有仓库，在电脑、手机与平板等多台设备之间安全同步库存。无需公网 IP、NAS 或中心服务器，数据端到端加密；GitHub / GitLab 支持直接登录授权。"
             actions={
               <Link to="/settings" className={buttonClass('secondary', 'md')}>
                 <Settings2 size={16} />

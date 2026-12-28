@@ -47,7 +47,7 @@ export function computeDataSignature(items: Item[], movements: Movement[], opera
 function describeError(err: unknown): string {
   if (err instanceof SyncCryptoError) return err.message;
   if (err instanceof Error) {
-    if (/Failed to fetch|NetworkError|Load failed/i.test(err.message)) return '网络连接失败，请检查网络或本地服务是否运行';
+    if (/Failed to fetch|NetworkError|Load failed/i.test(err.message)) return '网络连接失败，请检查网络后重试；Web / 桌面版请确认本地服务正在运行';
     return err.message;
   }
   return '同步时发生未知错误';

@@ -16,7 +16,7 @@ type QrScannerProps = {
 function friendlyCameraError(err: unknown): string {
   const name = err instanceof DOMException ? err.name : '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return '摄像头权限被拒绝。请在浏览器地址栏的站点权限中允许摄像头，或改用图片识别 / 扫码枪。';
+    return '摄像头权限被拒绝。请在浏览器站点权限或系统/应用权限设置中允许使用摄像头，或改用图片识别 / 扫码枪。';
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
     return '没有检测到可用的摄像头设备，请改用图片识别或扫码枪输入。';
@@ -25,7 +25,7 @@ function friendlyCameraError(err: unknown): string {
     return '摄像头可能正被其他应用占用，请关闭占用程序后重试。';
   }
   if (!window.isSecureContext) {
-    return '当前页面不是安全上下文。浏览器仅在 HTTPS 或 localhost 下允许调用摄像头，请改用图片识别或扫码枪。';
+    return '当前环境不支持摄像头采集（需要 HTTPS 或 localhost 安全上下文）。请改用图片识别或扫码枪。';
   }
   return '无法启动摄像头，请检查权限与设备后重试，或改用图片识别 / 扫码枪。';
 }
@@ -225,7 +225,7 @@ export function QrScanner({ active, onActiveChange, onDetected, busy = false, cl
 
       {!secureContext && (
         <div className="qr-note">
-          当前页面无法调用摄像头（需要通过 HTTPS 或 localhost 访问）。你仍然可以使用图片识别，或连接 USB 扫码枪 / 粘贴二维码内容。
+          当前环境无法调用摄像头（需要 HTTPS 或 localhost 安全上下文）。你仍然可以使用图片识别，或连接 USB 扫码枪 / 粘贴二维码内容。
         </div>
       )}
       {error && (

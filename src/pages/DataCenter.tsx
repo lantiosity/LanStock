@@ -667,7 +667,7 @@ export default function DataCenter() {
               <div>
                 <span className="eyebrow">BACKUP &amp; RESTORE</span>
                 <h2>完整本地备份</h2>
-                <p>包含所有物料、流水与单据的完整快照，可迁移到新浏览器或新电脑。不含同步令牌与口令。</p>
+                <p>包含所有物料、流水与单据的完整快照，可迁移到新设备或新浏览器（Windows / Linux / Android / Web）。不含访问令牌与口令。</p>
               </div>
               <span className="backup-icon"><DatabaseBackup size={22} /></span>
             </div>

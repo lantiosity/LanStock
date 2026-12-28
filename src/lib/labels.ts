@@ -11,7 +11,7 @@ import { formatDateTime } from '@/lib/format';
 export async function printItemLabels(items: Item[]): Promise<number> {
   if (items.length === 0) throw new Error('请先选择要打印标签的物料');
   const printable = window.open('', '_blank', 'width=980,height=1000');
-  if (!printable) throw new Error('打印窗口被浏览器拦截，请允许本站弹出窗口后重试');
+  if (!printable) throw new Error('打印窗口被拦截，请允许 LanStock 打开弹出窗口后重试');
   printable.document.write(
     '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>LanStock 物料标签</title><style>body{font-family:"Microsoft YaHei",sans-serif;padding:24px;color:#555}</style></head><body><p>正在生成物料标签，请稍候…</p></body></html>'
   );

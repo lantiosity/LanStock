@@ -290,7 +290,7 @@ export default function Inventory() {
       const count = await printItemLabels(selectedVisible);
       toast.success(`已生成 ${count} 张物料标签`, '在打印窗口中选择打印机，或另存为 PDF。');
     } catch (err) {
-      toast.error('无法生成标签', err instanceof Error ? err.message : '请允许浏览器弹出窗口后重试');
+      toast.error('无法生成标签', err instanceof Error ? err.message : '请允许 LanStock 打开弹出窗口后重试');
     } finally {
       setPrinting(false);
     }
@@ -301,7 +301,7 @@ export default function Inventory() {
       await printItemLabels([item]);
       toast.success('已生成标签打印窗口', '在打印窗口中选择打印机，或另存为 PDF。');
     } catch (err) {
-      toast.error('无法生成标签', err instanceof Error ? err.message : '请允许浏览器弹出窗口后重试');
+      toast.error('无法生成标签', err instanceof Error ? err.message : '请允许 LanStock 打开弹出窗口后重试');
     }
   };
 
@@ -310,7 +310,7 @@ export default function Inventory() {
       await navigator.clipboard.writeText(item.lcscCode);
       toast.success('已复制立创编号', item.lcscCode);
     } catch {
-      toast.error('复制失败', '浏览器未允许访问剪贴板。');
+      toast.error('复制失败', '无法访问剪贴板，请检查系统或应用权限。');
     }
   };
 

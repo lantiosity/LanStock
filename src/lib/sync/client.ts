@@ -49,7 +49,7 @@ async function requestJson<T>(path: string, init: RequestInit, timeoutMs = 60_00
     const aborted = err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
     throw new GitProxyError(
       aborted ? 'TIMEOUT' : 'NETWORK',
-      aborted ? '请求超时，请检查网络后重试' : '无法连接 LanStock 服务，请确认服务正在运行',
+      aborted ? '请求超时，请检查网络后重试' : '无法连接 LanStock 本地服务，请检查网络后重试；Web / 桌面版请确认服务正在运行。',
       0
     );
   }
@@ -164,7 +164,7 @@ export const GIT_PROVIDERS: Array<{
     host: 'github.com',
     color: '#1f2328',
     tokenUrl: 'https://github.com/settings/tokens/new?scopes=repo&description=LanStock%20Sync',
-    tokenHint: '推荐创建 Classic Personal Access Token，并勾选 repo 权限（用于创建私有仓库与读写同步文件）。',
+    tokenHint: '手动方式：创建 Classic Personal Access Token 并勾选 repo 权限；若上方直接登录授权可用，优先使用授权登录。',
     scopes: 'repo'
   },
   {
@@ -174,7 +174,7 @@ export const GIT_PROVIDERS: Array<{
     host: 'gitee.com',
     color: '#c71d23',
     tokenUrl: 'https://gitee.com/profile/personal_access_tokens',
-    tokenHint: '创建私人令牌，并勾选 projects 权限（用于创建私有仓库与读写同步文件）。',
+    tokenHint: 'Gitee 暂不支持设备授权：请创建私人令牌并勾选 projects 权限（用于创建私有仓库与读写同步文件）。',
     scopes: 'projects'
   },
   {
@@ -184,7 +184,7 @@ export const GIT_PROVIDERS: Array<{
     host: 'gitlab.com',
     color: '#e2432a',
     tokenUrl: 'https://gitlab.com/-/user_settings/personal_access_tokens',
-    tokenHint: '创建 Personal Access Token，并勾选 api 权限（用于创建私有项目与读写同步文件）。',
+    tokenHint: '手动方式：创建 Personal Access Token 并勾选 api 权限；若上方直接登录授权可用，优先使用授权登录。',
     scopes: 'api'
   }
 ];

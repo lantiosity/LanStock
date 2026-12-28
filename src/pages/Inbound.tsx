@@ -168,7 +168,7 @@ export default function InboundHub() {
           </ol>
           <div className="inbound-guide-note">
             <ShieldCheck size={17} />
-            <span>库存数据保存在本机浏览器；接入 Git 私有仓库后才会端到端加密同步。</span>
+            <span>库存数据保存在当前设备本地；连接 Git 私有仓库后即可多端端到端加密同步。</span>
           </div>
         </div>
       </div>

@@ -20,7 +20,7 @@ async function getJson<T>(url: string, timeoutMs: number): Promise<T> {
     const aborted = err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
     throw new LcscClientError(
       aborted ? 'LCSC_TIMEOUT' : 'LCSC_NETWORK',
-      aborted ? '立创查询超时，请稍后重试' : '无法连接本地服务或立创数据源，请确认服务已启动且网络正常',
+      aborted ? '立创查询超时，请稍后重试' : '无法连接 LanStock 本地服务或立创数据源，请检查网络后重试；Web / 桌面版请确认服务已启动。',
       0
     );
   }

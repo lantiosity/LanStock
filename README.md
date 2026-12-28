@@ -316,11 +316,11 @@ pnpm run release:organize
 
 ### 工作原理
 
-1. 每台设备独立运行 LanStock（浏览器本地 IndexedDB），不需要公网 IP、NAS 或中心服务器；
+1. 每台设备独立运行 LanStock（数据保存在当前设备本地的 IndexedDB：Web 为浏览器站点存储，Windows / Linux / Android 独立软件为应用存储），不需要公网 IP、NAS 或中心服务器；
 2. 在一个 Git 平台创建**专用私有仓库**，数据交换文件为仓库根目录下的 `lanstock-sync.json`；
 3. 启用端到端加密时，文件内容为 AES-256-GCM 密文；密钥由同步口令经 PBKDF2-HMAC-SHA256（310,000 次迭代、随机盐）派生；
 4. 每次同步：读取远端 → 用口令解密 → 与本地合并（并集 + HLC LWW + 流水重算库存）→ 写回本地 → 重新加密 / 打包并提交远端；若提交冲突，自动重读远端并重试，最多 3 次；
-5. 访问令牌与同步口令仅保存在当前浏览器本地存储（IndexedDB 的 meta 表）中，不写入仓库，不发送给 LanStock 服务端存储；服务端代理仅转发当前请求；
+5. 访问令牌与同步口令仅保存在当前设备本地的 IndexedDB（meta 表）中，不写入仓库，不发送给 LanStock 服务端存储；服务端代理仅转发当前请求；
 6. 仓库必须为 **Private（私有）**；公开仓库会被拒绝绑定。
 
 ### 直接登录授权（GitHub / GitLab）
@@ -349,9 +349,9 @@ GitHub 与 GitLab（17.1+）支持 **OAuth 2.0 设备授权（Device Authorizati
 
 ### 接入其他设备
 
-在新设备（电脑或手机）打开同一个 LanStock 地址：
+在新设备（电脑、手机或平板）打开同一个 LanStock 地址，或安装 Windows / Linux / Android 独立软件：
 
-1. 多端同步 → 用**同一个 Git 账号**验证访问令牌；
+1. 多端同步 → 用**同一个 Git 账号**直接授权登录（GitHub / GitLab）或验证访问令牌；
 2. 选择「绑定已有仓库」，填写 `owner/repo`（例如 `lan-dev/lanstock-sync`）；
 3. 输入**完全相同的同步口令** → 开始同步，即可拉取全部物料、流水与单据。
 
@@ -391,7 +391,7 @@ GitHub 与 GitLab（17.1+）支持 **OAuth 2.0 设备授权（Device Authorizati
 - 同一局域网内，手机可访问启动日志里打印的 `http://<电脑局域网 IP>:8787`；
 - **浏览器只在 HTTPS 或 localhost 下允许调用摄像头**（PWA 安装通常也要求 HTTPS，localhost 除外）。手机通过局域网 HTTP 打开时，扫码页会提示无法调用摄像头，但仍可用「从图片识别」、扫码枪或粘贴内容完成扫码；
 - 要在手机上使用摄像头与安装 PWA，请通过带 HTTPS 的反向代理（Caddy、Nginx、Cloudflare Tunnel、Tailscale Serve 等）暴露 8787 端口，或仅在电脑本机 `http://localhost:8787` 使用；
-- 每台设备的浏览器数据互相独立；请通过多端同步保持一致，不要清除浏览器站点数据（会同时清除本地库存、令牌与口令）。
+- 每台设备的本地数据互相独立（Web 为浏览器站点存储，桌面与 Android 为各自应用数据）；请通过多端同步保持一致，不要清除浏览器站点数据、删除桌面用户数据目录或清除 Android 应用数据（会同时清除本地库存、令牌与口令）。
 
 ## 技术架构
 

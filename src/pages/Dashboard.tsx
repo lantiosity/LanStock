@@ -179,7 +179,7 @@ function EmptyDashboard({ onSeed, seeding }: { onSeed: () => void; seeding: bool
           <h1>把每一颗元件，<br />放在看得见的地方。</h1>
           <p>
             从立创订单、包装二维码到 BOM 配料，一套为电子工程师打造的本地优先库存工作台。
-            数据保存在你的设备上，通过 Git 私有仓库端到端加密同步。
+            数据保存在当前设备，通过 Git 私有仓库在 Windows、Linux、Android 与 Web 之间端到端加密同步。
           </p>
           <div className="empty-hero-actions">
             <Button variant="accent" size="lg" icon={<Sparkles size={17} />} loading={seeding} onClick={onSeed}>

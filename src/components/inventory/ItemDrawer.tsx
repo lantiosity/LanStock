@@ -258,7 +258,7 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
       await printItemLabels([item]);
       toast.success('已打开标签打印窗口', '共 1 张标签；在打印对话框中选择打印机或另存为 PDF。');
     } catch (err) {
-      toast.error('无法打印标签', err instanceof Error ? err.message : '请允许浏览器弹出窗口后重试');
+      toast.error('无法打印标签', err instanceof Error ? err.message : '请允许 LanStock 打开弹出窗口后重试');
     } finally {
       setPrinting(false);
     }

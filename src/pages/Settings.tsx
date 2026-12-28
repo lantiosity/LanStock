@@ -287,11 +287,11 @@ export default function Settings() {
                 <small>本地优先的元器件库存工作台 · v{APP_VERSION}</small>
               </div>
             </div>
-            <p>为电子工程师与小团队打造的轻量库存软件：把立创订单、包装二维码与 BOM 配料串成一条清晰、可追溯的库存流水。</p>
+            <p>为电子工程师与小团队打造的本地优先库存软件：把立创订单、包装二维码与 BOM 配料串成清晰、可追溯的库存流水；支持 Windows、Linux、Android 独立软件与 Web/PWA，多端加密同步。</p>
             <div className="about-tags">
               <Badge tone="green">本地优先</Badge>
               <Badge tone="blue">端到端加密同步</Badge>
-              <Badge tone="amber">离线可用 PWA</Badge>
+              <Badge tone="amber">多端独立软件</Badge>
             </div>
             <div className="about-meta">
               <div><span>工作区 ID</span><code>{settings.deviceId.slice(0, 8)}…</code></div>
@@ -321,9 +321,9 @@ export default function Settings() {
           <div className="card settings-note-card">
             <h3><ShieldCheck size={18} /> 数据存在哪里？</h3>
             <ul>
-              <li><CheckCircle2 size={15} /><span>库存、流水与设置保存在当前浏览器的 IndexedDB，不会自动上传到任何服务器。</span></li>
-              <li><CheckCircle2 size={15} /><span>清除浏览器站点数据会丢失本地库存，请定期在“数据中心”导出完整备份。</span></li>
-              <li><CheckCircle2 size={15} /><span>访问令牌与同步口令只在本机浏览器中保存；启用端到端加密后，Git 仓库中只有密文。</span></li>
+              <li><CheckCircle2 size={15} /><span>库存、流水与设置保存在当前设备本地的 IndexedDB（Web/PWA 为浏览器站点存储，桌面与 Android 为应用存储），不会自动上传到任何服务器。</span></li>
+              <li><CheckCircle2 size={15} /><span>清除浏览器站点数据、删除桌面用户数据目录或清除 Android 应用数据会丢失本地库存，请定期在“数据中心”导出完整备份。</span></li>
+              <li><CheckCircle2 size={15} /><span>访问令牌（含 OAuth 授权所得）与同步口令只保存在当前设备本地；启用端到端加密后，Git 仓库中只有密文。</span></li>
               <li><CheckCircle2 size={15} /><span>多端同步采用追加式流水并集，不依赖中心服务器，也不会上传同步令牌。</span></li>
             </ul>
             <div className="settings-note-foot">
