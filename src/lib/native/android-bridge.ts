@@ -15,6 +15,7 @@ import type {
   GitCreateRepoResponse,
   GitGetFileResponse,
   GitGetRepoResponse,
+  GitOAuthProviderId,
   GitProviderId,
   GitPutFileResponse,
   GitRepoInfo,
@@ -24,6 +25,7 @@ import type {
   LcscSearchResponse
 } from '@shared/contracts';
 import { createGitService, GitServiceError, type GitFetchLike, type GitService } from '../../../server/git';
+import { createGitOAuthService, type GitOAuthService } from '../../../server/oauth';
 import {
   createLcscService,
   LCSC_MAX_PAGE,
@@ -46,8 +48,12 @@ export interface AndroidBridgeDeps {
   lcsc?: LcscRouteService;
   /** Git 服务（测试可注入桩） */
   git?: GitService;
+  /** Git OAuth 直接登录授权服务（测试可注入桩） */
+  oauth?: GitOAuthService;
   /** 可选的 Git API 根地址覆盖（仅用于跨端联调自动化测试） */
   gitBaseUrls?: Partial<Record<GitProviderId, string>>;
+  /** 构建时预配置的 OAuth Client ID（当前支持 github / gitlab） */
+  oauthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
 }
 
 export interface AndroidApiBridge {
@@ -135,6 +141,7 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
   const nativeFetch: GitFetchLike = createCapacitorFetch(deps.http);
   const lcsc = deps.lcsc ?? createLcscService({ fetchImpl: nativeFetch });
   const git = deps.git ?? createGitService(nativeFetch, { baseUrls: deps.gitBaseUrls });
+  const oauth = deps.oauth ?? createGitOAuthService({ fetchImpl: nativeFetch, clientIds: deps.oauthClientIds });
 
   async function handleLcscGet(url: URL): Promise<Response> {
     if (url.pathname === '/api/lcsc/search') {
@@ -163,6 +170,12 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
   }
 
   async function handleGitPost(pathname: string, body: JsonObject): Promise<Response> {
+    if (pathname === '/api/git/oauth/start') {
+      return json(200, await oauth.start(body));
+    }
+    if (pathname === '/api/git/oauth/poll') {
+      return json(200, await oauth.poll(body));
+    }
     if (pathname === '/api/git/verify') {
       const response: GitVerifyResponse = await git.verify({
         provider: requireProviderField(body),
@@ -247,6 +260,9 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
           const body: HealthResponse = { ok: true, version: APP_VERSION, time: new Date().toISOString() };
           return json(200, body);
         }
+        if (method === 'GET' && url.pathname === '/api/git/oauth/status') {
+          return json(200, oauth.status());
+        }
         if (method === 'GET' && url.pathname.startsWith('/api/lcsc/')) {
           return await handleLcscGet(url);
         }
@@ -276,7 +292,11 @@ export function installAndroidBridge(deps: AndroidBridgeDeps = {}): void {
     ...(import.meta.env.VITE_GIT_API_BASE_GITEE ? { gitee: import.meta.env.VITE_GIT_API_BASE_GITEE } : {}),
     ...(import.meta.env.VITE_GIT_API_BASE_GITLAB ? { gitlab: import.meta.env.VITE_GIT_API_BASE_GITLAB } : {})
   };
-  const bridge = createAndroidBridge({ gitBaseUrls, ...deps });
+  const oauthClientIds: Partial<Record<GitOAuthProviderId, string>> = {
+    ...(import.meta.env.VITE_GITHUB_OAUTH_CLIENT_ID ? { github: import.meta.env.VITE_GITHUB_OAUTH_CLIENT_ID } : {}),
+    ...(import.meta.env.VITE_GITLAB_OAUTH_CLIENT_ID ? { gitlab: import.meta.env.VITE_GITLAB_OAUTH_CLIENT_ID } : {})
+  };
+  const bridge = createAndroidBridge({ gitBaseUrls, oauthClientIds, ...deps });
   const originalFetch = window.fetch.bind(window);
   window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     let url: URL;
