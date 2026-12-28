@@ -1,0 +1,716 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  Archive,
+  ArchiveRestore,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Filter,
+  MoreHorizontal,
+  PackageOpen,
+  Plus,
+  Printer,
+  RotateCcw,
+  Search,
+  Sparkles,
+  X
+} from 'lucide-react';
+import type { Item } from '@/types';
+import { repo } from '@/db/repository';
+import { seedDemoData } from '@/db/demo';
+import { useApp } from '@/context/AppContext';
+import { useConfirm } from '@/context/ConfirmContext';
+import { useToast } from '@/context/ToastContext';
+import { PageHeader, EmptyState } from '@/components/ui/Misc';
+import { Button, buttonClass } from '@/components/ui/Button';
+import { Badge } from '@/components/ui/Badge';
+import { Input, Select } from '@/components/ui/Field';
+import {
+  Dropdown,
+  DropdownContent,
+  DropdownItem,
+  DropdownLabel,
+  DropdownSeparator,
+  DropdownTrigger
+} from '@/components/ui/Dropdown';
+import { ItemGlyph } from '@/components/ui/ItemGlyph';
+import { StockStatusBadge } from '@/components/ui/StockStatusBadge';
+import { ItemDrawer } from '@/components/inventory/ItemDrawer';
+import { cn } from '@/lib/cn';
+import { formatMoney, formatNumber, formatShortDateTime, formatUnitPrice } from '@/lib/format';
+import { itemStockState } from '@/lib/inventory';
+import { inventoryTotals, restockItemsOf } from '@/lib/selectors';
+import { exportInventory, type InventoryExportFormat } from '@/lib/exporters';
+import { printItemLabels } from '@/lib/labels';
+
+type StatusFilter = 'all' | 'restock' | 'ok' | 'archived';
+type SortKey = 'smart' | 'updated' | 'stock-asc' | 'stock-desc' | 'value-desc' | 'name';
+
+const SORT_LABELS: Record<SortKey, string> = {
+  smart: '需补货优先',
+  updated: '最近更新',
+  'stock-asc': '库存从少到多',
+  'stock-desc': '库存从多到少',
+  'value-desc': '估值从高到低',
+  name: '按型号 A → Z'
+};
+
+function stateRank(item: Item): number {
+  const state = itemStockState(item);
+  return state === 'out' ? 0 : state === 'low' ? 1 : 2;
+}
+
+function matchesQuery(item: Item, query: string): boolean {
+  if (!query) return true;
+  const hay = `${item.mpn} ${item.lcscCode} ${item.brand} ${item.pkg} ${item.description} ${item.category} ${item.location} ${item.batch} ${item.notes} ${item.supplier}`.toLowerCase();
+  return query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((word) => hay.includes(word));
+}
+
+function stockBarPercent(item: Item): number {
+  if (item.stock <= 0) return 0;
+  if (item.minStock > 0) return Math.min(100, Math.round((item.stock / (item.minStock * 2)) * 100));
+  return 100;
+}
+
+function ItemRowMenu({
+  item,
+  onOpen,
+  onPrint,
+  onArchive,
+  onRestore,
+  onCopy,
+  compact = false
+}: {
+  item: Item;
+  onOpen: () => void;
+  onPrint: () => void;
+  onArchive: () => void;
+  onRestore: () => void;
+  onCopy: () => void;
+  compact?: boolean;
+}) {
+  return (
+    <Dropdown>
+      <DropdownTrigger>
+        <button
+          type="button"
+          className={cn('icon-btn', compact && 'on-light')}
+          aria-label={`${item.mpn} 更多操作`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <MoreHorizontal size={18} />
+        </button>
+      </DropdownTrigger>
+      <DropdownContent>
+        <DropdownLabel>物料操作</DropdownLabel>
+        <DropdownItem icon={<PackageOpen size={15} />} onSelect={onOpen}>查看详情</DropdownItem>
+        <DropdownItem icon={<Printer size={15} />} onSelect={() => setTimeout(onPrint, 10)}>打印标签</DropdownItem>
+        {item.lcscCode && (
+          <DropdownItem icon={<FileText size={15} />} onSelect={onCopy}>复制立创编号</DropdownItem>
+        )}
+        <DropdownSeparator />
+        {item.deletedAt ? (
+          <DropdownItem icon={<ArchiveRestore size={15} />} onSelect={onRestore}>恢复物料</DropdownItem>
+        ) : (
+          <DropdownItem
+            icon={<Archive size={15} />}
+            danger
+            disabled={item.stock !== 0}
+            onSelect={onArchive}
+          >
+            {item.stock !== 0 ? '归档（需库存为 0）' : '归档物料'}
+          </DropdownItem>
+        )}
+      </DropdownContent>
+    </Dropdown>
+  );
+}
+
+export default function Inventory() {
+  const { items, settings, refresh } = useApp();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [query, setQuery] = useState(searchParams.get('q') ?? '');
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [exporting, setExporting] = useState<InventoryExportFormat | null>(null);
+  const [printing, setPrinting] = useState(false);
+  const [seeding, setSeeding] = useState(false);
+
+  const statusParam = searchParams.get('status') ?? 'all';
+  const status: StatusFilter = ['all', 'restock', 'ok', 'archived'].includes(statusParam) ? (statusParam as StatusFilter) : 'all';
+  const category = searchParams.get('category') ?? 'all';
+  const location = searchParams.get('location') ?? 'all';
+  const sortParam = searchParams.get('sort') ?? 'smart';
+  const sort: SortKey = sortParam in SORT_LABELS ? (sortParam as SortKey) : 'smart';
+  const drawerId = searchParams.get('item');
+
+  const totals = useMemo(() => inventoryTotals(items), [items]);
+  const restock = useMemo(() => restockItemsOf(items), [items]);
+  const categories = useMemo(
+    () => Array.from(new Set(items.map((i) => i.category).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    [items]
+  );
+  const locations = useMemo(
+    () => Array.from(new Set(items.map((i) => i.location).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    [items]
+  );
+
+  const filtered = useMemo(() => {
+    let list = items.filter((item) => {
+      if (status === 'archived') {
+        if (!item.deletedAt) return false;
+      } else {
+        if (item.deletedAt) return false;
+        const st = itemStockState(item);
+        if (status === 'restock' && st === 'ok') return false;
+        if (status === 'ok' && st !== 'ok') return false;
+      }
+      if (category !== 'all' && item.category !== category) return false;
+      if (location !== 'all' && item.location !== location) return false;
+      return matchesQuery(item, query.trim());
+    });
+    const byCreated = (a: Item, b: Item) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+    list = list.slice();
+    if (sort === 'smart') {
+      if (status === 'archived') list.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '') || a.id.localeCompare(b.id));
+      else {
+        list.sort((a, b) => {
+          const r = stateRank(a) - stateRank(b);
+          if (r !== 0) return r;
+          const ra = a.minStock > 0 ? a.stock / a.minStock : Number.POSITIVE_INFINITY;
+          const rb = b.minStock > 0 ? b.stock / b.minStock : Number.POSITIVE_INFINITY;
+          if (ra !== rb) return ra - rb;
+          return byCreated(a, b);
+        });
+      }
+    } else if (sort === 'updated') {
+      list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    } else if (sort === 'stock-asc') {
+      list.sort((a, b) => a.stock - b.stock || a.mpn.localeCompare(b.mpn));
+    } else if (sort === 'stock-desc') {
+      list.sort((a, b) => b.stock - a.stock || a.mpn.localeCompare(b.mpn));
+    } else if (sort === 'value-desc') {
+      list.sort((a, b) => b.stock * b.unitCost - a.stock * a.unitCost || a.mpn.localeCompare(b.mpn));
+    } else {
+      list.sort((a, b) => a.mpn.localeCompare(b.mpn, 'zh-CN') || byCreated(a, b));
+    }
+    return list;
+  }, [items, status, category, location, query, sort]);
+
+  const selectedVisible = useMemo(() => filtered.filter((i) => selected.has(i.id)), [filtered, selected]);
+  const allVisibleSelected = filtered.length > 0 && filtered.every((i) => selected.has(i.id));
+  const hasActiveFilter = status !== 'all' || category !== 'all' || location !== 'all' || query.trim() !== '' || sort !== 'smart';
+  const filteredValue = useMemo(
+    () => filtered.reduce((sum, item) => sum + (item.deletedAt ? 0 : item.stock * item.unitCost), 0),
+    [filtered]
+  );
+
+  // 清理失效的 drawer 参数（例如物料已不存在）
+  useEffect(() => {
+    if (drawerId && items.length > 0 && !items.some((i) => i.id === drawerId)) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('item');
+      setSearchParams(next, { replace: true });
+    }
+  }, [drawerId, items, searchParams, setSearchParams]);
+
+  const updateParam = (key: string, value: string, defaultValue = 'all') => {
+    const next = new URLSearchParams(searchParams);
+    if (!value || value === defaultValue) next.delete(key);
+    else next.set(key, value);
+    setSearchParams(next, { replace: true });
+  };
+
+  const openDrawer = (itemId: string) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('item', itemId);
+    setSearchParams(next, { replace: true });
+  };
+  const closeDrawer = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('item');
+    setSearchParams(next, { replace: true });
+  };
+
+  const resetFilters = () => {
+    setQuery('');
+    const next = new URLSearchParams();
+    const id = searchParams.get('item');
+    if (id) next.set('item', id);
+    setSearchParams(next, { replace: true });
+  };
+
+  const toggleSelected = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const toggleSelectAll = () => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) for (const item of filtered) next.delete(item.id);
+      else for (const item of filtered) next.add(item.id);
+      return next;
+    });
+  };
+
+  const handleExport = async (format: InventoryExportFormat) => {
+    if (filtered.length === 0) {
+      toast.info('当前列表为空', '调整筛选条件后再导出。');
+      return;
+    }
+    setExporting(format);
+    try {
+      const base = status === 'archived' ? 'lanstock-archived' : status === 'restock' ? 'lanstock-restock' : 'lanstock-inventory';
+      await exportInventory(filtered, format, base);
+      toast.success(`已导出 ${filtered.length} 条物料`, `格式：${format === 'csv' ? 'CSV（UTF-8，可直接用 Excel 打开）' : format === 'xlsx' ? 'Excel 工作簿' : 'JSON 数据文件'}`);
+    } catch (err) {
+      toast.error('导出失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const handlePrintSelected = async () => {
+    if (selectedVisible.length === 0) {
+      toast.info('请先勾选要打印标签的物料', '使用列表左侧的复选框选择物料。');
+      return;
+    }
+    setPrinting(true);
+    try {
+      const count = await printItemLabels(selectedVisible);
+      toast.success(`已生成 ${count} 张物料标签`, '在打印窗口中选择打印机，或另存为 PDF。');
+    } catch (err) {
+      toast.error('无法生成标签', err instanceof Error ? err.message : '请允许浏览器弹出窗口后重试');
+    } finally {
+      setPrinting(false);
+    }
+  };
+
+  const handlePrintOne = async (item: Item) => {
+    try {
+      await printItemLabels([item]);
+      toast.success('已生成标签打印窗口', '在打印窗口中选择打印机，或另存为 PDF。');
+    } catch (err) {
+      toast.error('无法生成标签', err instanceof Error ? err.message : '请允许浏览器弹出窗口后重试');
+    }
+  };
+
+  const handleCopyCode = async (item: Item) => {
+    try {
+      await navigator.clipboard.writeText(item.lcscCode);
+      toast.success('已复制立创编号', item.lcscCode);
+    } catch {
+      toast.error('复制失败', '浏览器未允许访问剪贴板。');
+    }
+  };
+
+  const handleArchive = async (item: Item) => {
+    if (item.stock !== 0) {
+      toast.warning('暂时不能归档', '请先将库存出库或盘点调整为 0，再归档此物料。');
+      return;
+    }
+    const ok = await confirm({
+      title: `归档 ${item.mpn}？`,
+      description: '归档后不会出现在入库与出库候选中，历史流水仍会保留，可在“已归档”中恢复。',
+      confirmText: '确认归档',
+      tone: 'danger'
+    });
+    if (!ok) return;
+    try {
+      await repo.archiveItem(item.id);
+      await refresh();
+      setSelected((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+      toast.success('物料已归档');
+    } catch (err) {
+      toast.error('归档失败', err instanceof Error ? err.message : '请稍后重试');
+    }
+  };
+
+  const handleRestore = async (item: Item) => {
+    try {
+      await repo.restoreItem(item.id);
+      await refresh();
+      toast.success('物料已恢复', '可以继续入库、出库或编辑。');
+    } catch (err) {
+      toast.error('恢复失败', err instanceof Error ? err.message : '请稍后重试');
+    }
+  };
+
+  const handleSeed = async () => {
+    setSeeding(true);
+    try {
+      const res = await seedDemoData(repo);
+      await refresh();
+      toast.success('演示数据已就绪', `已生成 ${res.items} 个库存条目，可随时在设置或工作台清除。`);
+    } catch (err) {
+      toast.error('载入演示数据失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  const statusTabs: Array<{ id: StatusFilter; label: string; count: number }> = [
+    { id: 'all', label: '全部在库', count: totals.skuCount },
+    { id: 'restock', label: '待补货', count: totals.restockCount },
+    { id: 'ok', label: '库存正常', count: totals.skuCount - totals.restockCount },
+    { id: 'archived', label: '已归档', count: totals.archivedCount }
+  ];
+
+  return (
+    <div className="inventory-page">
+      <PageHeader
+        eyebrow="INVENTORY"
+        title="库存管理"
+        description={`${settings.workspaceName} 的全部库存条目，按物料 × 库位 × 批次管理，支持多格式导出与标签打印。`}
+        actions={
+          <>
+            <Link to="/data" className={buttonClass('secondary', 'md')}>
+              <Download size={16} />
+              <span className="btn-label">导入数据</span>
+            </Link>
+            <Link to="/inbound/manual" className={buttonClass('primary', 'md')}>
+              <Plus size={16} />
+              <span className="btn-label">新建入库</span>
+            </Link>
+          </>
+        }
+      />
+
+      <div className="inventory-summary">
+        <div><span>在库条目</span><strong>{totals.skuCount}<small> 条</small></strong></div>
+        <div><span>库存总量</span><strong>{formatNumber(totals.totalUnits)}<small> 件</small></strong></div>
+        <div><span>库存估值</span><strong>{formatMoney(totals.totalValue)}</strong></div>
+        <div className={cn(totals.restockCount > 0 && 'has-warning')}>
+          <span>待补货</span>
+          <strong>{totals.restockCount}<small> 项</small></strong>
+          {totals.restockCount > 0 && <i>{totals.outCount} 项缺货</i>}
+        </div>
+      </div>
+
+      <div className="inventory-toolbar card">
+        <div className="status-tabs" role="tablist" aria-label="库存状态筛选">
+          {statusTabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={status === tab.id}
+              className={cn('status-tab', status === tab.id && 'is-active', tab.id === 'restock' && tab.count > 0 && 'has-alert')}
+              onClick={() => updateParam('status', tab.id)}
+            >
+              {tab.label}
+              <span>{tab.count}</span>
+            </button>
+          ))}
+        </div>
+        <div className="toolbar-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<Printer size={15} />}
+            loading={printing}
+            onClick={handlePrintSelected}
+            disabled={selectedVisible.length === 0}
+            title={selectedVisible.length === 0 ? '先勾选要打印标签的物料' : '打印所选物料标签'}
+          >
+            {selectedVisible.length > 0 ? `打印标签 (${selectedVisible.length})` : '打印标签'}
+          </Button>
+          <Dropdown>
+            <DropdownTrigger>
+              <button type="button" className="btn btn-secondary btn-sm" disabled={filtered.length === 0 || exporting !== null}>
+                <Download size={15} />
+                <span className="btn-label">{exporting ? '正在导出…' : '导出当前列表'}</span>
+              </button>
+            </DropdownTrigger>
+            <DropdownContent>
+              <DropdownLabel>导出 {filtered.length} 条物料</DropdownLabel>
+              <DropdownItem icon={<FileSpreadsheet size={15} />} onSelect={() => void handleExport('xlsx')}>Excel 工作簿（.xlsx）</DropdownItem>
+              <DropdownItem icon={<FileText size={15} />} onSelect={() => void handleExport('csv')}>CSV 表格（UTF-8）</DropdownItem>
+              <DropdownItem icon={<FileText size={15} />} onSelect={() => void handleExport('json')}>JSON 数据（可再次导入）</DropdownItem>
+            </DropdownContent>
+          </Dropdown>
+        </div>
+      </div>
+
+      <div className="inventory-filters">
+        <div className="filter-search">
+          <Search size={16} />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索型号、立创编号、描述、库位、批次…"
+            aria-label="搜索库存"
+          />
+          {query && (
+            <button type="button" className="filter-clear" onClick={() => setQuery('')} aria-label="清空搜索">
+              <X size={14} />
+            </button>
+          )}
+        </div>
+        <div className="filter-selects">
+          <span className="filter-icon"><Filter size={15} /></span>
+          <Select aria-label="按分类筛选" value={category} onChange={(e) => updateParam('category', e.target.value)}>
+            <option value="all">全部分类</option>
+            {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+          </Select>
+          <Select aria-label="按库位筛选" value={location} onChange={(e) => updateParam('location', e.target.value)}>
+            <option value="all">全部库位</option>
+            {locations.map((l) => <option key={l} value={l}>{l}</option>)}
+          </Select>
+          <Select aria-label="排序方式" value={sort} onChange={(e) => updateParam('sort', e.target.value, 'smart')}>
+            {Object.entries(SORT_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </Select>
+          {hasActiveFilter && (
+            <Button variant="ghost" size="sm" icon={<RotateCcw size={14} />} onClick={resetFilters}>
+              重置
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {items.length === 0 ? (
+        <div className="card inventory-empty-card">
+          <EmptyState
+            icon={<PackageOpen size={30} />}
+            title="库存还是空的"
+            description="从立创订单、包装二维码、立创商城搜索或手动录入开始建立你的元件库。也可以先载入一份演示数据看看完整效果。"
+            actions={
+              <>
+                <Link to="/inbound" className={buttonClass('primary', 'md')}>
+                  <Plus size={16} /> <span className="btn-label">选择入库方式</span>
+                </Link>
+                <Button variant="secondary" icon={<Sparkles size={16} />} loading={seeding} onClick={handleSeed}>
+                  载入演示数据
+                </Button>
+              </>
+            }
+          />
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="card inventory-empty-card">
+          <EmptyState
+            compact
+            icon={<Search size={26} />}
+            title="没有符合条件的物料"
+            description="试试调整关键词、分类或状态筛选。归档的物料可以在“已归档”标签下查看。"
+            actions={
+              <Button variant="secondary" icon={<RotateCcw size={15} />} onClick={resetFilters}>
+                清除全部筛选
+              </Button>
+            }
+          />
+        </div>
+      ) : (
+        <>
+          <div className="inventory-result-meta">
+            <span>
+              显示 <strong>{filtered.length}</strong> / {status === 'archived' ? totals.archivedCount : totals.skuCount} 条
+              {status !== 'archived' && <> · 合计 {formatNumber(filtered.reduce((s, i) => s + i.stock, 0))} 件 · 估值 {formatMoney(filteredValue)}</>}
+            </span>
+            {selected.size > 0 && (
+              <button type="button" className="text-link" onClick={() => setSelected(new Set())}>
+                已选 {selected.size} 项 · 取消选择
+              </button>
+            )}
+          </div>
+
+          <div className="card inventory-table-card">
+            <div className="inventory-table-wrap">
+              <table className="inventory-table">
+                <thead>
+                  <tr>
+                    <th className="col-check">
+                      <input
+                        type="checkbox"
+                        aria-label="全选当前列表"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAll}
+                      />
+                    </th>
+                    <th>物料</th>
+                    <th>分类 / 封装</th>
+                    <th>库存状态</th>
+                    <th>库位 / 批次</th>
+                    <th className="num">库存单价</th>
+                    <th className="num">库存估值</th>
+                    <th className="col-menu"><span className="sr-only">操作</span></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((item) => {
+                    const state = itemStockState(item);
+                    return (
+                      <tr
+                        key={item.id}
+                        className={cn('inventory-row', item.deletedAt && 'is-archived', state !== 'ok' && !item.deletedAt && 'needs-attention')}
+                        onClick={() => openDrawer(item.id)}
+                      >
+                        <td className="col-check" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            aria-label={`选择 ${item.mpn}`}
+                            checked={selected.has(item.id)}
+                            onChange={() => toggleSelected(item.id)}
+                          />
+                        </td>
+                        <td>
+                          <div className="item-cell">
+                            <ItemGlyph category={item.category} size="md" />
+                            <div className="item-cell-main">
+                              <button
+                                type="button"
+                                className="item-mpn-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDrawer(item.id);
+                                }}
+                              >
+                                {item.mpn}
+                              </button>
+                              <div className="item-cell-sub">
+                                {item.lcscCode && <span className="code-tag small">{item.lcscCode}</span>}
+                                <span>{item.brand || '未知品牌'}</span>
+                                {item.deletedAt && <Badge tone="neutral">已归档</Badge>}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <div className="cell-stack">
+                            <span className="cell-category">{item.category || '其他'}</span>
+                            <small className="mono">{item.pkg || '—'}</small>
+                          </div>
+                        </td>
+                        <td>
+                          <div className="stock-cell">
+                            <div className="stock-cell-top">
+                              <strong className={cn(state === 'out' && 'is-out', state === 'low' && 'is-low')}>
+                                {formatNumber(item.stock)}<small> 件</small>
+                              </strong>
+                              <StockStatusBadge item={item} short />
+                            </div>
+                            <div className="stock-meter" title={item.minStock > 0 ? `安全库存 ${item.minStock}` : '未设置安全库存'}>
+                              <span
+                                className={cn(state === 'out' && 'is-out', state === 'low' && 'is-low')}
+                                style={{ width: `${Math.max(2, stockBarPercent(item))}%` }}
+                              />
+                            </div>
+                            <small className="stock-min">
+                              {item.minStock > 0 ? `安全库存 ${formatNumber(item.minStock)} 件` : '未设置安全库存'}
+                            </small>
+                          </div>
+                        </td>
+                        <td>
+                          <div className="cell-stack">
+                            <span className="location-chip">{item.location}</span>
+                            <small className="mono">{item.batch || '无批次'}</small>
+                          </div>
+                        </td>
+                        <td className="num">
+                          <span className="money-cell">{formatUnitPrice(item.unitCost)}</span>
+                          <small className="cell-sub">{item.moq > 0 ? `MOQ ${formatNumber(item.moq)}` : '—'}</small>
+                        </td>
+                        <td className="num">
+                          <span className="money-cell strong">{formatMoney(item.stock * item.unitCost)}</span>
+                          <small className="cell-sub">{formatShortDateTime(item.updatedAt)}</small>
+                        </td>
+                        <td className="col-menu" onClick={(e) => e.stopPropagation()}>
+                          <ItemRowMenu
+                            item={item}
+                            onOpen={() => openDrawer(item.id)}
+                            onPrint={() => void handlePrintOne(item)}
+                            onArchive={() => void handleArchive(item)}
+                            onRestore={() => void handleRestore(item)}
+                            onCopy={() => void handleCopyCode(item)}
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="inventory-cards">
+              {filtered.map((item) => {
+                const state = itemStockState(item);
+                return (
+                  <article
+                    key={item.id}
+                    className={cn('inv-card', item.deletedAt && 'is-archived', state !== 'ok' && !item.deletedAt && 'needs-attention')}
+                    onClick={() => openDrawer(item.id)}
+                  >
+                    <div className="inv-card-head">
+                      <span onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          aria-label={`选择 ${item.mpn}`}
+                          checked={selected.has(item.id)}
+                          onChange={() => toggleSelected(item.id)}
+                        />
+                      </span>
+                      <ItemGlyph category={item.category} size="md" />
+                      <div className="inv-card-title">
+                        <strong>{item.mpn}</strong>
+                        <span>{item.lcscCode || '无编号'} · {item.brand || '未知品牌'}</span>
+                      </div>
+                      <span onClick={(e) => e.stopPropagation()}>
+                        <ItemRowMenu
+                          compact
+                          item={item}
+                          onOpen={() => openDrawer(item.id)}
+                          onPrint={() => void handlePrintOne(item)}
+                          onArchive={() => void handleArchive(item)}
+                          onRestore={() => void handleRestore(item)}
+                          onCopy={() => void handleCopyCode(item)}
+                        />
+                      </span>
+                    </div>
+                    <div className="inv-card-mid">
+                      <div>
+                        <span>当前库存</span>
+                        <strong className={cn(state === 'out' && 'is-out', state === 'low' && 'is-low')}>
+                          {formatNumber(item.stock)} <small>件</small>
+                        </strong>
+                      </div>
+                      <div>
+                        <span>安全库存</span>
+                        <strong>{item.minStock > 0 ? `${formatNumber(item.minStock)} 件` : '未设置'}</strong>
+                      </div>
+                      <div>
+                        <span>库存估值</span>
+                        <strong>{formatMoney(item.stock * item.unitCost)}</strong>
+                      </div>
+                    </div>
+                    <div className="inv-card-foot">
+                      <span className="location-chip">{item.location}</span>
+                      {item.batch && <span className="mono">{item.batch}</span>}
+                      <span className="inv-card-spacer" />
+                      <StockStatusBadge item={item} short />
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+
+      <ItemDrawer itemId={drawerId} onClose={closeDrawer} />
+    </div>
+  );
+}
