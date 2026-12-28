@@ -1,0 +1,64 @@
+# 依赖与构建产物（可由源码重新生成，不纳入版本库）
+node_modules/
+dist/
+dist-*/
+dev-dist/
+build/
+build-resources/
+cache/
+coverage/
+playwright-report/
+test-results/
+research/
+*.tsbuildinfo
+
+# 发布产物（桌面与 Android 二进制保留在工作区 release/，不提交到 Git）
+release/
+
+# 环境变量与敏感凭据：绝不提交
+.env
+.env.*
+!.env.example
+!.env.android
+!.env.electron
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+credentials*.json
+google-services.json
+GoogleService-Info.plist
+id_rsa*
+id_ed25519*
+android/keystore/
+android/keystore.properties
+android/local.properties
+
+# Android 生成目录与 Gradle 本地缓存
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/
+android/capacitor.settings.gradle
+android/app/capacitor.build.gradle
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+android/app/src/main/res/xml/config.xml
+
+# 日志与本机验证原始输出（可能包含本机绝对路径/用户名，不提交）
+*.log
+docs/verification/*.log
+docs/verification/*.json
+
+# 操作系统与 IDE 本地文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
