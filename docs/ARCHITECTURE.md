@@ -1,0 +1,317 @@
+# LanStock 架构与同步协议
+
+## 1. 总体架构
+
+LanStock 是**本地优先（local-first）**应用：库存数据只存在当前运行时的 IndexedDB，Node 逻辑只做静态资源托管与外部 API 代理。同一套前端与服务逻辑可运行在 Web 服务、Electron 桌面壳（Windows / Linux）与 Capacitor Android WebView 中；桌面内嵌 Node 服务，Android 通过原生 HTTP 桥接直连上游。
+
+```text
+Browser / installed PWA
+  React UI  ──►  Contexts (App / Sync / Toast / Confirm)
+       │
+       ▼
+  InventoryRepository (src/db/repository.ts)
+       │  dataWriteMutex ← 所有写操作 + 同步“读取→合并→落库”共用
+       ▼
+  Dexie / IndexedDB: items · movements · operations · devices · meta
+       │
+       ├──► /api/lcsc/*  ──► LCEDA 公开搜索接口 + 可选商品详情页
+       └──► /api/git/*   ──► GitHub / Gitee / GitLab REST API（私有仓库）
+```
+
+渲染进程负责：解析（订单 / BOM / 二维码 / 表格）、FIFO 规划、成本计算、加密合并、IndexedDB 读写。
+服务端只负责：网络抓取与解析（LCSC）、令牌转发、错误归一化、静态文件与 PWA 资源、安全响应头。
+
+运行时拓扑（详见第 6 节）：
+
+```text
+Web/PWA ──► 独立 Node/Express (pnpm start) ──► LCEDA / Git 平台
+Desktop  ──► Electron 主进程 lanstock:// 协议 ──► 进程内 Express（127.0.0.1 随机端口 + 随机令牌）──► 上游
+Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► CapacitorHttp 原生请求 ──► 上游
+```
+
+## 2. 前端工程
+
+| 层 | 位置 | 说明 |
+| --- | --- | --- |
+| 路由 / 装配 | `src/App.tsx`, `src/main.tsx` | React Router，页面级懒加载；Provider 顺序：Router → Toast → Confirm → App → Sync |
+| 数据与状态 | `src/context/*` | `AppContext` 读取全部实体并订阅仓储变更；`SyncContext` 管理手动 / 自动同步与互斥 |
+| 持久化 | `src/db/db.ts`, `src/db/repository.ts` | 单一写锁、事务内聚合、输入规范化、HLC 生成、撤销与导入等业务 |
+| 领域核心 | `src/lib/inventory.ts`, `src/lib/cost.ts`, `src/lib/selectors.ts` | 纯函数：条目匹配、FIFO 规划、成本、撤销判断、统计口径 |
+| 解析 / 导出 | `src/lib/parsers/*`, `src/lib/exporters.ts` | 二维码、订单、BOM、批量出库、库存导入、CSV / XLSX / JSON 导出 |
+| 同步引擎 | `src/lib/sync/*` | HLC、AES-GCM + PBKDF2、合并、负库存校正、冲突重试、Git 代理客户端 |
+| PWA | `vite.config.ts`, `public/` | vite-plugin-pwa 生成 Service Worker / Manifest；`autoUpdate` |
+
+### 2.1 数据模型（IndexedDB `lanstock` v1）
+
+**items**（库存条目 = 物料 × 库位 × 批次）
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | UUID；离线新增时生成，跨设备唯一 |
+| `lcscCode`, `mpn`, `brand`, `pkg`, `category`, `description`, `params`, `datasheetUrl`, `productUrl`, `imageUrl`, `supplier` | 物料档案 |
+| `location`, `batch` | 库位与批次；与物料共同构成入库匹配键 |
+| `stock`, `unitCost` | 缓存：库存数量与移动加权均价；同步后由流水重算 |
+| `minStock`, `moq` | 安全库存、最小起订量 |
+| `notes` | 备注 |
+| `createdAt`, `updatedAt`, `deletedAt` | 创建 / 最近信息修改 / 归档时间 |
+| `lww` | HLC 字符串；用于同步时物料元数据的新旧比较 |
+| `isDemo` | 演示数据标记（本地规则，清除演示数据时按此删除） |
+
+**movements**（只追加流水）
+
+| 字段 | 说明 |
+| --- | --- |
+| `id`, `operationId`, `itemId` | UUID 及关联 |
+| `itemLabel`, `itemMeta` | 物料与库位 / 批次的快照，用于历史展示 |
+| `type` | `in` / `out` / `adjust` |
+| `delta` | 有符号整数（入库 +，出库 −，调整 ±） |
+| `unitCost` | 该笔变动的成本单价（人民币） |
+| `source` | `order` / `scan` / `lcsc` / `manual` / `import` / `quick` / `bom` / `bulk` / `count` / `system` |
+| `sourceKey` | 入库去重键：`pdi:<pdi>` 或 `order:<orderKey>:<lineNo>:<part>` |
+| `isReversal`, `reversesOperationId` | 冲正标记及被冲正原单 |
+| `project`, `note`, `actor`, `createdAt` | 用途与审计信息 |
+
+**operations**（只追加单据）
+
+| 字段 | 说明 |
+| --- | --- |
+| `id`, `kind` (`inbound` / `outbound` / `adjust` / `reversal`), `method`, `title` | 单据头 |
+| `ref`, `project`, `actor`, `note`, `sourceFile`, `createdAt` | 关联单号 / 项目 / 人员 / 备注 / 来源 |
+| `reversesOperationId` | 冲正单指向原单；判断「已冲正」仅需检查是否存在此引用 |
+
+**devices**：设备 ID、名称、首次登记与最近同步时间（同步快照的一部分，用于设备列表）。
+**meta**（仅本地，不同步）：`settings`、`syncConfig`（含令牌 / 口令）、`syncLogs`、`hlcLast`。
+
+### 2.2 库存规则
+
+- 入库匹配：`findExistingItem` = 有效条目中，同库位、同批次，优先立创编号相同；其次型号相同且双方编号不冲突；否则新建条目。
+- 移动加权平均：`applyStockCost(stock, avg, delta, cost)`；冲减时按原成本扣减并修正剩余均价；清零后保留最后均价。实现位于 `src/lib/cost.ts`。
+- 入库元数据：只补空字段，不覆盖用户已填写的信息；只有元数据真正变化时才推进 `lww` 与 `updatedAt`。库存 / 成本变化不推进 `lww`（由流水重算）。
+- 出库规划：`planOutbound(items, requirements)`（`src/lib/inventory.ts`）
+1. 对需求行确定候选：首选手动 `preferredItemId`；否则立创编号；编号无有货条目时回退型号（需求行没有编号时直接用型号）。
+2. 候选按 `createdAt`（再按 id）FIFO 排序；同一批需求顺序占用库存，不会重复分配。
+3. 每条需求生成 `allocations[]`、`available`、`fulfilled`、`shortage`、`status`（`full` / `partial` / `shortage` / `unmatched`）。
+4. 提交时校验：全部无货 / 有缺料且未开启部分出库时抛错，不写入任何数据。
+- 撤销：`undoOperation` 校验是否已冲正、是否冲正单、逐条反向应用 `applyStockCost`；入库冲正需库存足够扣回，归档物料不可冲正；生成新冲正单与反向流水，原单和原流水不变。
+- 盘点：`adjustStock` 计算差额并写入 `adjust` 流水；盘点导入（`stocktakeRows`）对已有条目写差额、新条目按表格数量建账并写 `in` 流水，汇总为一张调整单，可整体撤销。
+
+### 2.3 入库来源
+
+- 订单解析（`src/lib/parsers/orders.ts`）：在表头前 40 行内按别名计分定位表头；支持中文 / 英文列名、元数据行中的订单号与日期、金额 ÷ 数量反推单价、忽略小计 / 合计行；无表头时逐行文本兜底。
+- 二维码解析（`src/lib/parsers/qr.ts`）：`lanstock://item/<id>`、`LANSTOCK:ITEM:<id>`、立创 URL、纯 C 编号、标准 JSON、`{key:value,...}`（兼容值内含逗号）、`pc=…;qty=…` 键值文本。
+- 订单去重：`orderKey = 订单号 || "FILE-" + shortHash(源文件字节/粘贴文本)`；`sourceKey = order:<orderKey>:<行号>:<编号或型号>`。有效入库单（未被冲正）的 `sourceKey` 集合用于预览标记与写入时拦截。
+- 扫码去重：`sourceKey = pdi:<pdi>`；相同逻辑。
+
+### 2.4 导入 / 导出
+
+- 表格读取：`papaparse` 解析 CSV / TSV（UTF-8 / UTF-16 BOM / GB18030 自动解码）；`exceljs` 动态加载读取与生成 `.xlsx`。
+- 库存导入：支持 raw table（自动 / 手动列映射）与 JSON；三种模式（`merge` / `stocktake` / `metadata`）。合并模式数量 >0 走统一 `inbound`，=0 只更新物料档案；盘点模式写调整流水；元数据模式不改库存。
+- 导出：所有导出复用列定义 `ExportColumn<T>`；CSV 带 BOM；Excel 带表头样式、冻结首行、自动筛选、列宽与数字格式；JSON 为可再导入结构。
+- 完整备份：`{format:'lanstock-backup', version:1, data:{items, movements, operations}}`，不包含本地配置与凭据；恢复先校验结构，再调用合并引擎重算库存 / 成本并替换当前数据。
+
+## 3. 同步协议
+
+### 3.1 HLC
+
+`ppppppppppppp:cccccc:<deviceId>`：13 位十六进制毫秒 + 6 位十六进制逻辑计数 + 设备 ID；字典序即时间先后。`observe()` 吸收远端最大值，本地 `tick()` 在物理时间不前进时递增计数。文件位于 `src/lib/sync/hlc.ts`。
+
+### 3.2 快照信封 `lanstock-sync.json`
+
+同步文件固定为 `lanstock-sync.json`，放在专用私有仓库默认分支根目录。
+
+**明文模式**
+
+```json
+{
+  "format": "lanstock-sync",
+  "version": 1,
+  "encrypted": false,
+  "updatedAt": "2026-12-28T10:00:00.000Z",
+  "deviceId": "…",
+  "data": {
+    "schemaVersion": 1,
+    "generatedAt": "…",
+    "items": [],
+    "movements": [],
+    "operations": [],
+    "devices": []
+  }
+}
+```
+
+**加密模式（默认）**
+
+```json
+{
+  "format": "lanstock-sync",
+  "version": 1,
+  "encrypted": true,
+  "updatedAt": "…",
+  "deviceId": "…",
+  "kdf": { "name": "PBKDF2", "hash": "SHA-256", "iterations": 310000, "salt": "base64(16B)" },
+  "cipher": { "name": "AES-GCM", "iv": "base64(12B)", "tagLength": 128 },
+  "payload": "base64(ciphertext || 16-byte GCM tag)"
+}
+```
+
+口令不存储于快照中，通过 `PBKDF2-SHA256` 派生 256 位 AES-GCM 密钥；每次写入使用新的随机盐与 IV。`kdf` / `cipher` 元数据不包含明文业务信息。
+
+### 3.3 合并算法（`src/lib/sync/merge.ts`）
+
+输入本地与远端 `SyncData`：
+
+1. **items**：同 id 比较 `lww`，较大者胜；完全相同 `lww` 时以稳定 JSON 字符串较大者作为确定性 tie-break；
+2. **movements / operations**：按 id 取并集；同 id 内容不同时选择稳定 JSON 字典序较大者（仅异常情况）；
+3. **devices**：同 id 取 `lastSeenAt` 较新者；
+4. **负库存校正**：按 item 汇总流水 delta；若为负：
+   - 取该物料现有流水 id 排序 + 负余额计算稳定哈希，生成确定性 `syncfix-op-…` / `syncfix-mv-…`；
+   - 生成 `adjust` 类型、`source:'system'`、金额为补足数量的校正流水与单据，说明文字记录负余额；校正成本取重放后的当前均价，保证成本不被扰动；
+   - 因为校正 id 仅依赖合并后的流水集合，两端独立合并会生成同一张校正单；再次合并具有幂等性。
+5. **重放库存 / 成本**：按 `(createdAt, id)` 对所有流水排序，使用 `replayStockCost` 从 0 重放；有流水的条目以重放结果覆盖 `stock` 与 `unitCost`，无流水的条目保留其值。
+6. 统计 `itemsAdded / itemsUpdated / itemsKeptLocal / movementsAdded / operationsAdded / devicesUpdated / corrections` 供同步日志使用。
+
+### 3.4 一次同步（`src/lib/sync/engine.ts`）
+
+```text
+for attempt in 1..3:
+  file = gitClient.getFile(repo, "lanstock-sync.json")
+  remote = file.exists ? decodeSyncEnvelope(parseSyncEnvelope(file.content), passphrase) : null
+  withLock:                                  # 与所有本地库存写操作共用互斥锁
+    local = touchDevice(loadLocal(), currentDevice, now)
+    {merged, stats} = remote ? mergeSyncData(local, remote) : {merged: local, stats: 0}
+    applyMerged(merged)                      # 事务写入 items/movements/operations/devices + 推进时钟
+  envelope = encodeSyncData(merged, encryption, newPassphrase)
+  try:
+    gitClient.putFile(path, base64(envelope), version=file.version, revision=file.revision)
+    return result
+  catch CONFLICT:
+    if attempt < 3: continue               # 重读远端后重新合并，避免覆盖其他设备
+    throw
+```
+
+- 先落本地再推远端：若推送失败，本地已包含合并结果并保留待推送状态；下次同步会再次尝试。
+- 并发保护：`withLock` 使用与库存写入相同的异步互斥队列；读取远端网络请求在锁外进行，重新读取本地、合并、落库在锁内完成。
+- 口令修改：`decodePassphrase` 可独立于 `passphrase`。已成功同步过的配置在安全设置改口令时用旧口令解码、新口令编码；尚未成功同步的首次绑定（输错口令）可用新输入口令解码。
+- 冲突识别：后端将 409 / 422 / 400 冲突响应归一化为 `CONFLICT`，引擎只对该类错误重试。
+- 成功后 `SyncContext` 更新 `syncConfig`（最近同步时间、状态、摘要、远端版本 / 修订）并追加本地同步日志（最多 30 条）。
+
+### 3.5 自动同步
+
+- 启动：首次进入应用且已连接并开启自动同步时，1.5 秒后执行一次同步；
+- 变更：`computeDataSignature(items, movements, operations)` 对条目库存 / HLC / 删除时间 / 更新时间和实体数量、操作 id 生成签名；签名与上次同步完成时不同则延迟 8 秒自动同步；
+- 同步成功后会刷新签名，避免由自己同步引起的二次触发；
+- 所有手动与自动同步共用 `runningRef` 互斥，不会并发写远端。
+
+### 3.6 Git 代理（`server/git.ts`）
+
+| 动作 | GitHub | Gitee | GitLab |
+| --- | --- | --- | --- |
+| 验证账号 | `GET /user` | `GET /user?access_token=…` | `GET /user`（`PRIVATE-TOKEN`） |
+| 创建私有仓库 | `POST /user/repos` `{private:true, auto_init:true}` | `POST /user/repos` 表单 `private=true&auto_init=true` | `POST /projects` `{visibility:'private', initialize_with_readme:true}` |
+| 获取仓库 | `GET /repos/{owner}/{repo}` | 同左 + token 查询 | `GET /projects/{id 或 encoded path}` |
+| 读取文件 | `GET /repos/{owner}/{repo}/contents/{path}?ref={branch}` | 同左 + token 查询 | `GET /projects/{id}/repository/files/{encodedPath}?ref={branch}` |
+| 写入文件 | `PUT /contents/{path}` JSON（含 `sha` 时更新） | 首次 `POST`，更新 `PUT` 表单（含 `sha`） | 首次 `POST`，更新 `PUT` JSON（含 `last_commit_id`） |
+
+统一行为：
+
+- `resolvePath` 使用 `encodeURIComponent` 处理各路径段；GitLab 文件路径整体 URL 编码；
+- 响应错误提取上游 `message` / `error` 并脱敏（不包含令牌或带令牌 URL）；映射到中文可操作的 `GitServiceError`（`AUTH` / `FORBIDDEN` / `NOT_FOUND` / `CONFLICT` / `VALIDATION` / `RATE_LIMIT` / `UPSTREAM`）；
+- 用户端只能通过本机代理访问平台，代理不存储任何请求数据；
+- 客户端仅接受 `private === true` 的仓库，公开仓库拒绝绑定；
+- 客户端在创建前允许指定仓库名；同名仓库存在时返回「同名仓库已存在，可直接绑定已有仓库」提示，引导切换绑定已有仓库。
+
+## 4. 服务端 API
+
+所有 API 返回 JSON；错误统一为 `{ "error": { "code": "...", "message": "中文消息" } }`。
+
+| 方法 | 路径 | 请求 / 参数 | 响应 |
+| --- | --- | --- | --- |
+| GET | `/api/health` | — | `{ ok, version, time }` |
+| GET | `/api/lcsc/search` | `q`（1–80 字符）、`page`（1–50，默认 1） | `LcscSearchResponse`（`items/page/pageSize/total/totalPages/fetchedAt/source`） |
+| GET | `/api/lcsc/product/:code` | C 编号 | `{ item: LcscProduct }`；无匹配 404；非法编号 400 |
+| POST | `/api/git/verify` | `{ provider, token }` | `{ account }` |
+| POST | `/api/git/repo/create` | `{ provider, token, name, description? }` | `{ repo }` |
+| POST | `/api/git/repo/get` | `{ provider, token, owner, repo, repoId? }` | `{ repo }` |
+| POST | `/api/git/file/get` | `{ provider, token, repo, path }` | `{ file: { exists, content, version, revision } }` |
+| POST | `/api/git/file/put` | `{ provider, token, repo, path, message, contentBase64, version?, revision? }` | `{ version, revision, commit }` |
+
+### 4.1 立创代理实现
+
+- 默认上游：`POST https://lceda.cn/api/eda/product/search`，`application/x-www-form-urlencoded`：
+  `keyword`、`currPage`、`pageSize=30`；请求头附带桌面 UA、中文 `Accept-Language`、`Origin/Referer: https://lceda.cn`，超时 15 秒。
+- 映射字段：`code → lcscCode`、`model → mpn`、`brandName → brand`、`standard → pkg`、`catalogName → category`、`name → description`、`stockNumber → stock`、`priceList → priceTiers`、`splitRatio` 与首档起订量 → `moq/minBuy`、`stockUnit → unit`、`packageNumber/packageUnit → minPackage*`、`pdfFileUrl → datasheetUrl`（相对地址补 `https://atta.szlcsc.com`）、`image` 取 `<$>` 分隔的首图、`id → productUrl`。
+- 单 SKU 查询（`/api/lcsc/product/:code`）在精确匹配后额外 GET 商品详情页（仅 `https://item.szlcsc.com/<id>.html`），解析 `props.pageProps.webData.paramList` 补全参数表（最多 80 项）；详情失败静默忽略，参数缓存上限 200 条。
+- 上游价格梯度的非正 `endNumber`（如 -5、-100）归一化为 -1（无上限）。
+- 缓存：解析后的搜索响应缓存 5 分钟，最多 100 条（Map 插入序模拟 LRU）；同 `(page, query)` 正在进行中的请求共享一个 Promise；失败不缓存。缓存 key 中查询词保持原始大小写（trim 后）。
+- 兼容上游：`upstream:'html'` 时 GET `https://so.szlcsc.com/global.html?k=…&page=…`，解析 `__NEXT_DATA__`，字段映射在 `parseLcscSearchData` / `mapLcscRecord`。因该页面会 302 到登录中心，默认不启用。
+- 错误归一化：参数错误 400 `BAD_REQUEST`；上游超时 / 非 200 / 非 JSON / 结构异常 / 业务码非 200 统一 502 `LCSC_UPSTREAM` 中文错误。
+
+### 4.2 静态资源与安全
+
+- Express 5 `createApp({ lcsc?, git?, fetchImpl?, staticDir?, apiToken? })` 可注入服务与 fetch，用于测试；`apiToken` 仅桌面壳使用，非空时所有请求必须携带匹配的 `X-LanStock-Client` 才能通过（恒定时间比较，不匹配返回 403）。
+- JSON 请求体限制 25 MB；禁用 `x-powered-by`；
+- 安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy: camera=(self), microphone=(), geolocation=()`；
+- 仅静态资源响应设置 CSP：`default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; worker-src 'self' blob:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'`；
+- 静态缓存：`assets/*` 一年 immutable；`index.html` / Service Worker / manifest 不缓存；其它 1 小时；
+- 非 `/api` 的 HTML 导航请求回落 `index.html`（要求 GET/HEAD 且 `Accept` 包含 `text/html`，带扩展名路径不回落）；API 未匹配始终 JSON 404。
+
+## 5. 安全与威胁模型
+
+| 资产 | 存储位置 | 保护 |
+| --- | --- | --- |
+| 库存、流水、单据、设置 | 浏览器 IndexedDB | 同源策略；本地设备安全 |
+| 同步口令 | 浏览器 IndexedDB `meta.syncConfig` | 不上传；仅用于本地派生密钥；遗失不可恢复 |
+| Git 访问令牌 | 浏览器 IndexedDB `meta.syncConfig` | 不上传至 LanStock 服务端存储；经本地代理转发给对应 Git 平台；错误与日志脱敏 |
+| 远端同步快照 | Git 私有仓库 `lanstock-sync.json` | 私有仓库 + 可选（默认）AES-256-GCM 加密；密文含完整性校验 |
+| 桌面端运行时 | Electron 用户数据目录（Windows `%APPDATA%\LanStock` / Linux `~/.config/LanStock`） | 稳定 `lanstock://app` 来源的 IndexedDB；渲染进程关闭 Node 集成、开启 `contextIsolation` 与沙箱；`nodeIntegration: false`、`webSecurity: true` |
+| Android 端运行时 | 应用私有 WebView 存储（`allowBackup=false`） | `https://localhost` 安全来源；正式包关闭 WebView 调试、不允许明文 HTTP；仅申请 INTERNET 与 CAMERA（`required=false`）；APK 使用本地自签名发布密钥 |
+
+注意：
+
+- 本地优先意味着**设备本身的安全决定数据安全**；任何能使用当前浏览器配置文件的人都能读取本地库存。
+- 明文模式仅依赖 Git 私有仓库权限，不建议在真实工作区使用。
+- 服务端是自托管单用户代理；若部署到公网，请置于 HTTPS 反向代理与访问控制之后（尤其当允许任意人访问代理接口时）。
+- 应用不收集遥测，不向任何第三方发送库存内容（立创搜索请求只包含查询关键词；同步请求只发给用户选定平台）。
+
+## 6. 独立软件封装
+
+### 6.1 桌面（Electron：`desktop/main.ts`、`scripts/build-desktop.mjs`）
+
+- **打包**：`esbuild` 将 `desktop/main.ts`、`server/app.ts`、`server/git.ts`、`server/lcsc.ts` 及 Express 依赖打成单个 `main.cjs`（仅 `electron` 外部化）；`@electron/packager` 以非 ASAR 目录方式放入 `resources/app/{main.cjs,package.json,dist,icon.png}`，无需在安装包中携带 `node_modules`。
+- **稳定来源与数据持久化**：Electron 启动时在 `127.0.0.1:0` 启动内嵌 Express；界面不直接访问随机端口，而是加载 `lanstock://app/`（注册为 `standard/secure/supportFetchAPI/corsEnabled/stream`）。协议处理器把 `lanstock://app/*` 转发到内嵌服务并附加进程级随机令牌。来源不随端口变化，因此 Chromium IndexedDB 在多次启动间保持同一 origin，库存/同步配置自然持久。
+- **安全**：内嵌端口只监听回环地址，且所有路径（含静态与 API）均要求 `X-LanStock-Client`；令牌仅保存在主进程闭包与发起转发的请求头中，不暴露给渲染进程。自定义协议只接受 host `app`。页面加载禁用 Node 集成、开启 `contextIsolation` 与 `sandbox`。外部 `http/https/mailto` 链接由 `shell.openExternal` 交给系统浏览器；`will-navigate` 阻止离开应用来源；只允许 `about:blank` / 同源弹窗用于标签打印。
+- **权限与导出**：权限请求只对 `lanstock://app` 来源放行相机（`media`）与剪贴板净化写入；下载通过 `will-download` 弹出系统“另存为”；应用菜单提供复制/粘贴/缩放/全屏/退出等角色。
+- **单实例**：`requestSingleInstanceLock()` 保证同一用户数据目录只运行一个实例，第二次启动会聚焦已有窗口；退出时优雅关闭内嵌 HTTP 服务。`LANSTOCK_USER_DATA_DIR` 可用于测试隔离用户数据。
+- **路由与 PWA**：Electron/Android 构建通过 `.env.electron` / `.env.android` 设置 `VITE_TARGET`，`src/main.tsx` 在这两种目标下改用 `HashRouter`，并跳过 Service Worker 注册；Web/PWA 仍使用 `BrowserRouter` 与 SW。
+- **目标矩阵**：Windows x64/arm64、Linux x64/arm64 使用 Electron 45.8.2；Linux armv7l 使用仍提供预编译包的 Electron 40.10.6。打包脚本从镜像下载 ZIP 并按 Electron 官方校验和验证，`ELECTRON_MIRROR` 可替换镜像。
+
+### 6.2 Android（Capacitor 9：`android/`、`src/lib/native/`）
+
+- **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37，版本名 0.1.0）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
+- **原生 HTTP 适配**（`src/lib/native/native-http.ts`）：`createCapacitorFetch` 把 `CapacitorHttp.request` 包装成标准 `fetch`（支持 GET/POST/PUT、表单与 JSON 字符串请求体、超时、`AbortSignal`、状态码与响应头；原生层把 JSON 自动解析为对象时重新序列化为 `Response` 文本，供服务端逻辑继续用 `.text()` / `.json()` 解析）。`connectTimeout`/`readTimeout` 设为 25 秒兜底，上层服务（Git 20 秒、立创 15 秒）自带 `AbortController` 超时。
+- **API 桥接**（`src/lib/native/android-bridge.ts`）：`createAndroidBridge` 直接在 WebView 内实例化与桌面相同的 `createGitService` / `createLcscService`，并复刻 `server/app.ts` 的请求校验与错误映射：
+  - `GET /api/health`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`；
+  - `POST /api/git/verify`、`/api/git/repo/create`、`/api/git/repo/get`、`/api/git/file/get`、`/api/git/file/put`。
+  `installAndroidBridge()` 在渲染 React 前替换 `window.fetch`，只接管同源 `/api`（`https://localhost/api/*`），其它请求原样交给 WebView。错误统一为 `{ error: { code, message } }`，不泄露令牌。因直接复用 `server/git.ts`，三平台协议、加密前合并、冲突重试与桌面/Web 完全一致。
+- **可移植性改造**：`server/git.ts` 的 `decodeBase64Utf8` 改为 `atob` + `TextDecoder`，不再依赖 Node `Buffer`；`server/lcsc.ts` 本就只依赖标准 `fetch` / `AbortController` / `URL` 与注入的 `fetchImpl`。Android 生产构建不设置任何 Git 基址覆盖，所有请求直连官方 API。
+- **权限与清单**：`INTERNET`、`CAMERA`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。
+- **构建与签名**：`scripts/build-android.mjs` 串联图标生成 → Vite（android 模式）→ `cap sync android` → `./gradlew assembleRelease` → 复制并 `apksigner` 校验。首次构建用 `keytool` 生成 RSA 2048 / PKCS12 发布密钥与随机口令，保存在被 Git 忽略的 `android/keystore/` 与 `android/keystore.properties`。R8 开启。
+- **品牌资源**：`scripts/generate-android-assets.mjs` 从 `public/icons/icon-512.png` 生成各密度 launcher / round / adaptive foreground 图标与各方向启动屏，并覆盖 Capacitor 默认模板资源；启动屏背景与主题色为品牌深绿 / 琥珀。
+
+### 6.3 测试专用开关
+
+`createGitService({ baseUrls })` 与 Android 桥接的 `gitBaseUrls` 允许把 Git REST 上游指向本地 `scripts/fake-git-server.mjs`（GitHub 兼容最小实现）。桌面打包测试通过环境变量 `LANSTOCK_GIT_API_BASE_GITHUB` 注入；Android 联调测试包通过 Vite `VITE_GIT_API_BASE_GITHUB` 注入。**生产构建不设置这些值**；`scripts/build-android.mjs --e2e` 会临时开启 WebView 调试与本地明文 HTTP 并写入 `.env.android.local`，构建后恢复源文件；正式脚本在打包前断言这些测试配置均未生效。`scripts/e2e-cross-device.mjs` 使用这些开关完成 Windows Electron ↔ Android 的双端加密同步演练。
+
+## 7. 测试分层
+
+| 层 | 工具 | 位置 | 覆盖重点 |
+| --- | --- | --- | --- |
+| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据 |
+| 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、静态托管、CSP、脱敏 |
+| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、PWA 离线、移动端、在线立创搜索 |
+| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、立创搜索/详情参数、Git 验证与文件读取、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
+| 桌面打包后运行 | Playwright Electron / 解压最终 ZIP | 人工与脚本验收（操作与记录见 `docs/RELEASE.md`） | 最终 Windows x64 ZIP 启动、在线立创、13 条库存重启持久化；Windows arm64 与 Linux 各架构做二进制/归档静态校验 |
+| 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化 |
+| 发布产物 | Node（yauzl / tar-stream）+ `apksigner` | `scripts/verify-release.mjs`、`scripts/build-android.mjs` | SHA-256/大小、PE/ELF 架构、Linux 权限位、APK 签名与正式配置、桥接路由完整性 |
+
+最近一次结果（2026-12-28）：`pnpm test` 13 个文件、329 个用例全部通过；Web E2E 15 个场景通过；跨端演练 9 个步骤通过；发布校验 6 个产物通过。测试总数与后续运行结果以实际命令输出为准；在线立创与跨端演练依赖外网/模拟器/本地工具链。
