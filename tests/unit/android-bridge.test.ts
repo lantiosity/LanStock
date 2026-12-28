@@ -347,3 +347,98 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
     await expect(health!.json()).resolves.toMatchObject({ ok: true, version: '0.1.0' });
   });
 });
+
+describe('Android 原生 API 桥接：直接登录授权（OAuth 设备授权）', () => {
+  it('status 反映构建时 OAuth Client ID；start / poll 通过原生 HTTP 直连 GitHub 并完成设备授权', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://github.com/login/device/code') {
+        return nativeResponse(200, {
+          device_code: 'dev-code-1',
+          user_code: 'ABCD-EFGH',
+          verification_uri: 'https://github.com/login/device',
+          expires_in: 900,
+          interval: 5
+        });
+      }
+      if (options.url === 'https://github.com/login/oauth/access_token') {
+        return nativeResponse(200, { access_token: 'gho_oauth_success_token', token_type: 'bearer' });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http, oauthClientIds: { github: 'github-client-id-123456' } });
+    const status = await bridge.handle('https://localhost/api/git/oauth/status');
+    await expect(status!.json()).resolves.toEqual({
+      providers: { github: { enabled: true }, gitee: { enabled: false }, gitlab: { enabled: false } }
+    });
+
+    const [startPath, startInit] = jsonRequest('/api/git/oauth/start', { provider: 'github' });
+    const started = await bridge.handle(`https://localhost${startPath}`, startInit);
+    expect(started?.status).toBe(200);
+    await expect(started!.json()).resolves.toEqual({
+      provider: 'github',
+      deviceCode: 'dev-code-1',
+      userCode: 'ABCD-EFGH',
+      verificationUri: 'https://github.com/login/device',
+      verificationUriComplete: null,
+      expiresIn: 900,
+      interval: 5
+    });
+    expect(calls[0].url).toBe('https://github.com/login/device/code');
+    expect(calls[0].method).toBe('POST');
+    expect(String(calls[0].data)).toContain('client_id=github-client-id-123456');
+    expect(String(calls[0].data)).toContain('scope=repo');
+    expect(calls[0].headers?.['Content-Type']).toContain('application/x-www-form-urlencoded');
+
+    const [pollPath, pollInit] = jsonRequest('/api/git/oauth/poll', { provider: 'github', deviceCode: 'dev-code-1' });
+    const polled = await bridge.handle(`https://localhost${pollPath}`, pollInit);
+    expect(polled?.status).toBe(200);
+    await expect(polled!.json()).resolves.toEqual({ status: 'success', token: 'gho_oauth_success_token' });
+    expect(calls[1].url).toBe('https://github.com/login/oauth/access_token');
+    expect(String(calls[1].data)).toContain('device_code=dev-code-1');
+    expect(String(calls[1].data)).toContain('grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code');
+  });
+
+  it('未配置 Client ID 时返回 503 OAUTH_NOT_CONFIGURED；请求携带本机 Client ID 时可回退；Gitee 被拒绝', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://gitlab.com/oauth/authorize_device') {
+        return nativeResponse(200, {
+          device_code: 'gl-dev',
+          user_code: 'GL-CODE',
+          verification_uri: 'https://gitlab.com/oauth/device',
+          verification_uri_complete: 'https://gitlab.com/oauth/device?user_code=GL-CODE',
+          expires_in: 300,
+          interval: 5
+        });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+    const unconfigured = await bridge.handle(
+      'https://localhost/api/git/oauth/start',
+      jsonRequest('/api/git/oauth/start', { provider: 'github' })[1]
+    );
+    expect(unconfigured?.status).toBe(503);
+    await expect(unconfigured!.json()).resolves.toMatchObject({ error: { code: 'OAUTH_NOT_CONFIGURED' } });
+
+    const gitee = await bridge.handle(
+      'https://localhost/api/git/oauth/start',
+      jsonRequest('/api/git/oauth/start', { provider: 'gitee' })[1]
+    );
+    expect(gitee?.status).toBe(400);
+    await expect(gitee!.json()).resolves.toMatchObject({ error: { code: 'BAD_REQUEST' } });
+
+    const runtime = await bridge.handle(
+      'https://localhost/api/git/oauth/start',
+      jsonRequest('/api/git/oauth/start', { provider: 'gitlab', clientId: 'runtime-gitlab-client-id' })[1]
+    );
+    expect(runtime?.status).toBe(200);
+    await expect(runtime!.json()).resolves.toMatchObject({
+      provider: 'gitlab',
+      userCode: 'GL-CODE',
+      verificationUriComplete: 'https://gitlab.com/oauth/device?user_code=GL-CODE'
+    });
+    expect(calls).toHaveLength(1);
+    expect(String(calls[0].data)).toContain('client_id=runtime-gitlab-client-id');
+    expect(String(calls[0].data)).toContain('scope=api');
+  });
+});
