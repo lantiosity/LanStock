@@ -53,8 +53,6 @@ android/app/src/main/res/xml/config.xml
 
 # 日志与本机验证原始输出（可能包含本机绝对路径/用户名，不提交）
 *.log
-docs/verification/*.log
-docs/verification/*.json
 
 # 操作系统与 IDE 本地文件
 .DS_Store

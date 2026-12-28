@@ -151,9 +151,9 @@ function buildVersionReadme(manifest) {
     '## 数据、同步与边界',
     '',
     '- 数据保持本地：Windows 桌面为 `%APPDATA%\\LanStock`，Linux 桌面为 `~/.config/LanStock`，Android 为应用私有 WebView 存储。卸载/清理应用数据前请在“数据中心”导出完整备份。',
-    '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令；远端文件 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密。Windows 与 Android 的实际双端同步已通过自动化验证。',
-    '- 验证范围：Windows x64 发布包已解压实测，Android 正式 APK 已在 Android 16 x86_64 模拟器安装启动；Windows arm64、Linux 各架构完成构建与 PE/ELF/归档静态校验，未在对应目标机器实机运行。',
-    '- 本版本不包含应用商店上架、商业桌面签名或自动更新；完整说明、验证记录与已知边界见源码仓库 `docs/RELEASE.md` 与 `docs/verification/README.md`。',
+    '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令；GitHub / GitLab 也支持 OAuth 直接登录（需要公开的 Client ID）。远端文件 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密。',
+    '- 分发与更新：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架、商业桌面签名或自动更新。',
+    '- 完整说明、构建方法与已知限制见源码仓库 `docs/RELEASE.md`。',
     ''
   );
   return lines.join('\n');

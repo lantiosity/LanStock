@@ -1,6 +1,6 @@
 # LanStock 架构与同步协议
 
-本文档面向开发与维护者，说明 LanStock 的总体架构、数据模型、库存规则、同步协议、服务端 API、安全模型、独立软件封装与测试分层。使用步骤见[用户指南](USER_GUIDE.md)，发布产物与从源码构建见[发布说明](RELEASE.md)，完整文档导航见[文档中心](README.md)。除特别说明外，本文描述当前 `main` 的实现；`v0.1.0` 发布二进制的范围见发布说明。
+本文档面向开发与维护者，说明 LanStock 的总体架构、数据模型、库存规则、同步协议、服务端 API、安全模型、独立软件封装与测试分层。使用步骤见[用户指南](USER_GUIDE.md)，独立软件安装与构建见[发布说明](RELEASE.md)，完整文档导航见[文档中心](README.md)。
 
 ## 目录
 
@@ -156,7 +156,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
   "format": "lanstock-sync",
   "version": 1,
   "encrypted": false,
-  "updatedAt": "2026-12-28T10:00:00.000Z",
+  "updatedAt": "2026-01-01T00:00:00.000Z",
   "deviceId": "…",
   "data": {
     "schemaVersion": 1,
@@ -336,7 +336,7 @@ for attempt in 1..3:
 
 ### 6.2 Android（Capacitor 9：`android/`、`src/lib/native/`）
 
-- **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37，版本名 0.1.0）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
+- **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
 - **原生 HTTP 适配**（`src/lib/native/native-http.ts`）：`createCapacitorFetch` 把 `CapacitorHttp.request` 包装成标准 `fetch`（支持 GET/POST/PUT、表单与 JSON 字符串请求体、超时、`AbortSignal`、状态码与响应头；原生层把 JSON 自动解析为对象时重新序列化为 `Response` 文本，供服务端逻辑继续用 `.text()` / `.json()` 解析）。`connectTimeout`/`readTimeout` 设为 25 秒兜底，上层服务（Git 20 秒、立创 15 秒）自带 `AbortController` 超时。
 - **API 桥接**（`src/lib/native/android-bridge.ts`）：`createAndroidBridge` 直接在 WebView 内实例化与桌面相同的 `createGitService` / `createGitOAuthService` / `createLcscService`，并复刻 `server/app.ts` 的请求校验与错误映射：
   - `GET /api/health`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`；
@@ -361,19 +361,11 @@ for attempt in 1..3:
 | 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、OAuth 设备授权开始/轮询/错误映射/配置优先级/超时、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
 | 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（一次性代码、轮询、登录、Client ID 配置）、PWA 离线、移动端、在线立创搜索 |
 | 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、立创搜索/详情参数、Git 验证与文件读取、OAuth 状态/开始/轮询与原生 HTTP 请求形状、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
-| 桌面打包后运行 | Playwright Electron / 解压最终 ZIP | 人工与脚本验收（操作与记录见 `docs/RELEASE.md`） | 最终 Windows x64 ZIP 启动、在线立创、13 条库存重启持久化；Windows arm64 与 Linux 各架构做二进制/归档静态校验 |
+| 桌面打包后运行 | Electron 打包应用 / 解压产物运行 | 人工与脚本检查（流程见 `docs/RELEASE.md`） | 打包应用启动、在线立创搜索、演示数据写入与重启持久化；其他架构检查二进制与归档结构 |
 | 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化 |
 | 发布产物 | Node（yauzl / tar-stream）+ `apksigner` | `scripts/verify-release.mjs`、`scripts/build-android.mjs` | SHA-256/大小、PE/ELF 架构、Linux 权限位、APK 签名与正式配置、桥接路由完整性 |
 
-### 7.1 验证基线
-
-截至 **2026-12-28**（当前 `main`）：
-
-- `pnpm test`：15 个文件、352 个用例通过（含 OAuth 服务、路由、Android 桥接与既有套件）；
-- 端到端：17 个 Playwright 场景通过；`pnpm run typecheck`、`pnpm run build`、`pnpm run smoke:api` 通过；
-- 发布产物：`release/0.1.0/` 对应 `v0.1.0` 发布构建，不含 OAuth 直登；其历史验证记录为 13 个文件 / 329 个单元用例、15 个 E2E 场景、9 步跨端演练与 6 个产物校验。
-
-测试计数以实际命令输出为准；在线立创与跨端演练依赖外网、模拟器或本地工具链。`main` 在加入 OAuth 直登后尚未重新打包发布二进制；两套基线的详细对照见[文档中心](README.md#版本与验证口径)与[验证证据索引](verification/README.md)。
+运行 `pnpm test` 与 `pnpm test:e2e` 可执行上述单元与服务端测试、端到端测试；测试数量与结果以实际命令输出为准。在线立创与跨端演练依赖外网、模拟器或本地工具链，开发与测试命令见 [README · 测试与验证](../README.md#测试与验证)。
 
 ---
 
