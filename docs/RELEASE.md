@@ -2,20 +2,32 @@
 
 应用名：**LanStock**　版本：**0.1.0**（2026-12-28，Android `versionCode=1`）
 
-本说明对应 `release/` 下的可分发独立软件。它们是同一套 LanStock 源码的原生封装：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接。各端数据仍保存在本地（IndexedDB），通过同一个 Git 私有仓库中的 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密同步。
+本说明对应 `release/<version>/` 下的可分发独立软件。它们是同一套 LanStock 源码的原生封装：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接。各端数据仍保存在本地（IndexedDB），通过同一个 Git 私有仓库中的 `lanstock-sync.json` 使用 AES-256-GCM 端到端加密同步。
 
 ## 1. 交付物
 
-清单机器可读版本见 [release/manifest.json](../release/manifest.json)，校验值汇总见 [release/SHA256SUMS.txt](../release/SHA256SUMS.txt)。
+发布目录按版本归档：顶层 [release/README.md](../release/README.md) 是版本索引，`release/LATEST` 标记最新版本；当前 `0.1.0` 的入口是 [release/0.1.0/README.md](../release/0.1.0/README.md)，机器可读清单见 [release/0.1.0/manifest.json](../release/0.1.0/manifest.json)，校验值汇总见 [release/0.1.0/SHA256SUMS.txt](../release/0.1.0/SHA256SUMS.txt)。
+
+```text
+release/
+├─ README.md                 版本索引（自动生成）
+├─ LATEST                    当前最新版本号（自动生成）
+└─ 0.1.0/
+   ├─ README.md              版本发布说明、校验命令与安装指引（自动生成）
+   ├─ manifest.json          产物清单（平台、架构、运行时、大小、SHA-256）
+   ├─ SHA256SUMS.txt         校验值汇总（sha256sum -c 格式）
+   ├─ desktop/               Windows / Linux 五个桌面产物
+   └─ android/               Android 通用签名 APK
+```
 
 | 平台 | 架构 | 文件 | 运行时 | 大小 | SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| Windows | x64 | [LanStock-0.1.0-windows-x64-portable.zip](../release/desktop/LanStock-0.1.0-windows-x64-portable.zip) | Electron 45.8.2 | 164.55 MB | `16b4d6a4e87f5ebfb3db4061d8d98537f7c6e6ff77aa59d6f98be161de7052a7` |
-| Windows | arm64 | [LanStock-0.1.0-windows-arm64-portable.zip](../release/desktop/LanStock-0.1.0-windows-arm64-portable.zip) | Electron 45.8.2 | 163.61 MB | `45372c6e2c4b8e50e8a4fe7c6cfeb1eba94367de9adb99a984f5f22b6a918cc6` |
-| Linux | x64 | [LanStock-0.1.0-linux-x64.tar.gz](../release/desktop/LanStock-0.1.0-linux-x64.tar.gz) | Electron 45.8.2 | 135.46 MB | `d6b28ac17520bef8569c732b4ab1f9ca7e0f1df330ec4bde269edea9f46274ab` |
-| Linux | arm64 | [LanStock-0.1.0-linux-arm64.tar.gz](../release/desktop/LanStock-0.1.0-linux-arm64.tar.gz) | Electron 45.8.2 | 137.84 MB | `2ecf516ff93b09fc5bcac8c0e3f526bbb07537792cf6c8d2892fede6edcf358b` |
-| Linux | armv7l（32 位 ARM） | [LanStock-0.1.0-linux-armv7l.tar.gz](../release/desktop/LanStock-0.1.0-linux-armv7l.tar.gz) | Electron 40.10.6 | 117.21 MB | `3c9090522b40da81e247ff524a2d5ce3f9d795d77119ca1fea77e3a76338dc95` |
-| Android | universal（arm64-v8a / armeabi-v7a / x86 / x86_64） | [LanStock-0.1.0-android-universal.apk](../release/android/LanStock-0.1.0-android-universal.apk) | Capacitor 9.2.1 / Android WebView | 11.22 MB | `77be1a2cf587757f2ef191db055aabaaaccaa717f83879cc8af98f31b9e37af4` |
+| Windows | x64 | [LanStock-0.1.0-windows-x64-portable.zip](../release/0.1.0/desktop/LanStock-0.1.0-windows-x64-portable.zip) | Electron 45.8.2 | 164.55 MB | `16b4d6a4e87f5ebfb3db4061d8d98537f7c6e6ff77aa59d6f98be161de7052a7` |
+| Windows | arm64 | [LanStock-0.1.0-windows-arm64-portable.zip](../release/0.1.0/desktop/LanStock-0.1.0-windows-arm64-portable.zip) | Electron 45.8.2 | 163.61 MB | `45372c6e2c4b8e50e8a4fe7c6cfeb1eba94367de9adb99a984f5f22b6a918cc6` |
+| Linux | x64 | [LanStock-0.1.0-linux-x64.tar.gz](../release/0.1.0/desktop/LanStock-0.1.0-linux-x64.tar.gz) | Electron 45.8.2 | 135.46 MB | `d6b28ac17520bef8569c732b4ab1f9ca7e0f1df330ec4bde269edea9f46274ab` |
+| Linux | arm64 | [LanStock-0.1.0-linux-arm64.tar.gz](../release/0.1.0/desktop/LanStock-0.1.0-linux-arm64.tar.gz) | Electron 45.8.2 | 137.84 MB | `2ecf516ff93b09fc5bcac8c0e3f526bbb07537792cf6c8d2892fede6edcf358b` |
+| Linux | armv7l（32 位 ARM） | [LanStock-0.1.0-linux-armv7l.tar.gz](../release/0.1.0/desktop/LanStock-0.1.0-linux-armv7l.tar.gz) | Electron 40.10.6 | 117.21 MB | `3c9090522b40da81e247ff524a2d5ce3f9d795d77119ca1fea77e3a76338dc95` |
+| Android | universal（arm64-v8a / armeabi-v7a / x86 / x86_64） | [LanStock-0.1.0-android-universal.apk](../release/0.1.0/android/LanStock-0.1.0-android-universal.apk) | Capacitor 9.2.1 / Android WebView | 11.22 MB | `77be1a2cf587757f2ef191db055aabaaaccaa717f83879cc8af98f31b9e37af4` |
 
 > 各桌面包内均包含完整 Electron 运行时、`resources/app/main.cjs`（内嵌 Express 代理与主进程）和 `resources/app/dist`（界面），不需要目标机器预装 Node.js。Android APK 为经 R8 压缩并使用本地发布密钥签名的 Release 包。
 
@@ -101,9 +113,12 @@ pnpm run build:android
 
 # 发布校验
 pnpm run verify:release
+
+# 按 manifest 校验产物、检查遗留文件，并重新生成版本 README、校验汇总与顶层索引
+pnpm run release:organize
 ```
 
-构建输出：`release/desktop/`、`release/android/`、`release/manifest.json`、`release/SHA256SUMS.txt`。下载镜像默认为 `https://registry.npmmirror.com/-/binary/electron/`，可用 `ELECTRON_MIRROR` 环境变量改为其他 Electron 镜像；每个 ZIP 都按官方 `checksums.json` / `SHASUMS256.txt` 校验。Linux armv7l 由于 Electron 45 不再发布该架构预编译包，固定使用仍提供预编译包的 **Electron 40.10.6**（可用 `LANSTOCK_ARMHF_ELECTRON_VERSION` 覆盖，但需自行确认该版本存在 armv7l 资产）。
+构建输出：`release/0.1.0/desktop/`、`release/0.1.0/android/`、`release/0.1.0/manifest.json`、`release/0.1.0/SHA256SUMS.txt`、`release/0.1.0/README.md`，以及顶层 `release/README.md` 与 `release/LATEST`。每次登记产物时，发布脚本会自动重写版本说明、校验汇总和顶层索引；`pnpm run release:organize` 可在不重新构建的情况下校验清单与文件一致性并重新生成这些索引。下载镜像默认为 `https://registry.npmmirror.com/-/binary/electron/`，可用 `ELECTRON_MIRROR` 环境变量改为其他 Electron 镜像；每个 ZIP 都按官方 `checksums.json` / `SHASUMS256.txt` 校验。Linux armv7l 由于 Electron 45 不再发布该架构预编译包，固定使用仍提供预编译包的 **Electron 40.10.6**（可用 `LANSTOCK_ARMHF_ELECTRON_VERSION` 覆盖，但需自行确认该版本存在 armv7l 资产）。
 
 ### 4.3 联调测试包与跨端自动化
 
@@ -133,7 +148,7 @@ pnpm run test:cross-device
 | Android 正式 APK | 通过 | `apksigner` v2 签名验证通过（证书 SHA-256 见第 2.3 节）；Android 16 模拟器安装启动；无 WebView 调试开关、无 `usesCleartextTraffic`、无联调地址；沿用测试阶段数据启动后显示 15 条库存 |
 | `pnpm run smoke:api` | 通过 | 健康检查、真实 LCEDA 搜索与商品详情（参数/阶梯价）在线冒烟 |
 
-最终发布清单 6 个产物（括号内为字节数）：
+最终发布清单 6 个产物（位于 `release/0.1.0/`，括号内为字节数）：
 
 - `android/LanStock-0.1.0-android-universal.apk`（11,766,815）
 - `desktop/LanStock-0.1.0-linux-arm64.tar.gz`（144,532,915）

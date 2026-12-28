@@ -10,9 +10,10 @@
 - Windows 快捷方式：双击项目根目录的 `start-lanstock.bat`（首次自动安装并构建）。
 - 手机在同一局域网访问时，使用启动日志打印的 `http://<局域网IP>:8787`；摄像头扫码与 PWA 安装在手机端需要 HTTPS，详见 README「安装为 PWA 与手机使用」。
 - **独立软件**（不需要启动任何服务，详见 [独立软件发布说明](RELEASE.md) 与 README 的 [独立软件章节](../README.md#独立软件windows--linux--android)）：
-  - Windows x64 / arm64：解压 `release/desktop/LanStock-<version>-windows-<arch>-portable.zip`，双击 `LanStock.exe`；
-  - Linux x64 / arm64 / armv7l：解压对应 `LanStock-<version>-linux-<arch>.tar.gz`，运行目录内 `./LanStock`（可选 `./install-desktop.sh` 添加桌面菜单）；
-  - Android 8.0+：安装 `release/android/LanStock-<version>-android-universal.apk`，在桌面图标启动「LanStock」；首次使用相机扫码时请允许相机权限。
+  - 发布目录按版本归档，先查看 `release/README.md`（可由 `release/LATEST` 确认当前版本）；进入对应 `release/<version>/` 目录后按 README 选择平台与校验；
+  - Windows x64 / arm64：解压 `release/<version>/desktop/LanStock-<version>-windows-<arch>-portable.zip`，双击 `LanStock.exe`；
+  - Linux x64 / arm64 / armv7l：解压对应 `release/<version>/desktop/LanStock-<version>-linux-<arch>.tar.gz`，运行目录内 `./LanStock`（可选 `./install-desktop.sh` 添加桌面菜单）；
+  - Android 8.0+：安装 `release/<version>/android/LanStock-<version>-android-universal.apk`，在桌面图标启动「LanStock」；首次使用相机扫码时请允许相机权限。
 - 本机数据目录：Web 为浏览器站点存储；Windows 桌面为 `%APPDATA%\LanStock`；Linux 桌面为 `~/.config/LanStock`；Android 为应用私有存储（清除应用数据/卸载会删除数据）。它们各自独立，需通过多端同步共享数据；请定期导出完整备份。
 
 ### 1.2 先用演示数据熟悉界面

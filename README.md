@@ -45,18 +45,18 @@ LanStock 是一套**本地优先、多端同步**的电子元器件库存工作�
 
 ## 独立软件（Windows / Linux / Android）
 
-`release/` 目录已构建好可直接分发的独立软件，完整校验值见 [release/manifest.json](release/manifest.json) 与 [release/SHA256SUMS.txt](release/SHA256SUMS.txt)，详细发布说明与验证范围见 [docs/RELEASE.md](docs/RELEASE.md)。
+`release/` 目录按版本归档可直接分发的独立软件：总入口见 [release/README.md](release/README.md)，当前最新版本记录在 `release/LATEST`。`0.1.0` 版本说明、清单与校验值见 [release/0.1.0/README.md](release/0.1.0/README.md)、[release/0.1.0/manifest.json](release/0.1.0/manifest.json) 与 [release/0.1.0/SHA256SUMS.txt](release/0.1.0/SHA256SUMS.txt)；完整发布说明与验证范围见 [docs/RELEASE.md](docs/RELEASE.md)。
 
 > 应用名统一为 **LanStock**，当前初始版本为 **0.1.0**（Android `versionCode=1`）。
 
 | 平台 | 架构 | 发布文件 | 使用方式 | 验证范围 |
 | --- | --- | --- | --- | --- |
-| Windows | x64 | `desktop/LanStock-0.1.0-windows-x64-portable.zip` | 解压后双击 `LanStock.exe` | **最终 ZIP 实测**：解压启动、在线立创搜索、写入 13 条演示库存、关闭重启后数据保留 |
-| Windows | arm64 | `desktop/LanStock-0.1.0-windows-arm64-portable.zip` | 解压后双击 `LanStock.exe` | 已构建并校验 PE 架构 `ARM64`；本机为 x64，未实际运行 arm64 二进制 |
-| Linux | x64 | `desktop/LanStock-0.1.0-linux-x64.tar.gz` | 解压后 `./LanStock`（可选 `./install-desktop.sh`） | 已校验 ELF `x86-64`、可执行位、`chrome-sandbox` SUID 位与归档内容；无 Linux 实机未运行 |
-| Linux | arm64 | `desktop/LanStock-0.1.0-linux-arm64.tar.gz` | 同上 | 已校验 ELF `AArch64` 与归档；未实机运行 |
-| Linux | armv7l（32 位 ARM） | `desktop/LanStock-0.1.0-linux-armv7l.tar.gz` | 同上 | 已校验 ELF `ARM` 与归档；该目标使用仍提供 armv7l 预编译包的 Electron 40.10.6 LTS 分支，未实机运行 |
-| Android | 通用（arm64-v8a / armeabi-v7a / x86 / x86_64） | `android/LanStock-0.1.0-android-universal.apk` | 传输到 Android 8.0+ 设备安装（需允许未知来源应用） | **Android 16 模拟器实测**：安装、启动、本地库存、重启持久化；桥接的在线立创/Git 请求经测试包验证；最终正式包另行安装启动与安全配置核验 |
+| Windows | x64 | `release/0.1.0/desktop/LanStock-0.1.0-windows-x64-portable.zip` | 解压后双击 `LanStock.exe` | **最终 ZIP 实测**：解压启动、在线立创搜索、写入 13 条演示库存、关闭重启后数据保留 |
+| Windows | arm64 | `release/0.1.0/desktop/LanStock-0.1.0-windows-arm64-portable.zip` | 解压后双击 `LanStock.exe` | 已构建并校验 PE 架构 `ARM64`；本机为 x64，未实际运行 arm64 二进制 |
+| Linux | x64 | `release/0.1.0/desktop/LanStock-0.1.0-linux-x64.tar.gz` | 解压后 `./LanStock`（可选 `./install-desktop.sh`） | 已校验 ELF `x86-64`、可执行位、`chrome-sandbox` SUID 位与归档内容；无 Linux 实机未运行 |
+| Linux | arm64 | `release/0.1.0/desktop/LanStock-0.1.0-linux-arm64.tar.gz` | 同上 | 已校验 ELF `AArch64` 与归档；未实机运行 |
+| Linux | armv7l（32 位 ARM） | `release/0.1.0/desktop/LanStock-0.1.0-linux-armv7l.tar.gz` | 同上 | 已校验 ELF `ARM` 与归档；该目标使用仍提供 armv7l 预编译包的 Electron 40.10.6 LTS 分支，未实机运行 |
+| Android | 通用（arm64-v8a / armeabi-v7a / x86 / x86_64） | `release/0.1.0/android/LanStock-0.1.0-android-universal.apk` | 传输到 Android 8.0+ 设备安装（需允许未知来源应用） | **Android 16 模拟器实测**：安装、启动、本地库存、重启持久化；桥接的在线立创/Git 请求经测试包验证；最终正式包另行安装启动与安全配置核验 |
 
 所有桌面与 Android 端都可以作为同步设备加入**同一个** Git 私有仓库：使用相同的仓库与同步口令即可。验证时使用本机模拟 GitHub REST 上游完成了 **Windows 桌面（Electron）↔ Android 模拟器** 的真实双端流程：创建私有仓库 → 端到端加密上传 → 第二设备绑定拉取 13 条库存 → 两端离线各自新增 → 双向合并到 15 条 → 远端全程保持密文 → Android 强制停止重启后数据与同步配置保留。
 
@@ -150,15 +150,18 @@ node scripts/build-desktop.mjs --platform linux --arch arm64 --skip-build
 # Android：构建 dist-android → cap sync → Gradle assembleRelease → 正式签名 APK + 签名校验
 pnpm run build:android
 
-# 校验 release/ 中全部产物的 SHA-256、PE/ELF 架构、归档权限与 APK 正式配置
+# 校验当前版本产物的 SHA-256、PE/ELF 架构、归档权限、APK 正式配置与发布索引
 pnpm run verify:release
+
+# 校验清单、检查遗留文件并重新生成 release/<version>/README.md 等索引文件
+pnpm run release:organize
 ```
 
 - **桌面签名说明**：Windows 与 Linux 桌面二进制当前未使用商业代码签名证书；Windows 首次运行可能出现 SmartScreen 提示。
 - **Android 签名说明**：`build:android` 会在首次运行时于 `android/keystore/lanstock-release.jks` 生成发布密钥，并在 `android/keystore.properties` 保存本地随机口令（两者均被 `.gitignore` 忽略）。**请备份这两个文件**，后续升级 APK 需要同一签名；它们不应提交到公共仓库。当前 APK 为本地自签名，未上架应用商店。
-- **Android 构建产物**：`release/android/LanStock-0.1.0-android-universal.apk`；同时更新 `release/manifest.json` 与 `release/SHA256SUMS.txt`。
+- **发布目录**：桌面与 Android 产物统一归档到 `release/0.1.0/desktop/` 与 `release/0.1.0/android/`；构建脚本会更新 `release/0.1.0/manifest.json`、`SHA256SUMS.txt`、版本 `README.md` 以及顶层 `release/README.md` 与 `release/LATEST`。
 - **跨端联调自动化**：`pnpm run build:android:e2e` 会临时构建一个仅供自动化测试的 APK（开启 WebView 调试、允许本地 `http://127.0.0.1:19555` 明文访问、把 Git 上游指向本机模拟 GitHub 服务；完成后自动恢复所有临时改动，产物放在 `build/android-e2e/`，不进入 `release/`）。启动 Android 模拟器后运行 `pnpm run test:cross-device`，即可复现 Windows Electron ↔ Android 的双端加密同步演练（脚本会自动启动/关闭模拟 Git 上游、安装测试包、使用 `adb reverse` 并校验两端库存、重启持久化与远端的密文）。
-- **清理与重构建**：`cache/`、`build/` 为可再生的中间产物；`release/` 为发布产物；`android/app/build/` 为 Gradle 输出；以上均已在 `.gitignore` 中忽略。
+- **清理与重构建**：`cache/`、`build/` 为可再生的中间产物；`release/` 为按版本归档的发布产物；`android/app/build/` 为 Gradle 输出；以上均已在 `.gitignore` 中忽略。
 
 ### 第一次打开
 
@@ -410,7 +413,7 @@ pnpm run verify:release
 ├─ shared/contracts.ts             前后端 API 契约与立创 / Git 类型
 ├─ capacitor.config.json           Android 应用配置
 ├─ build-resources/                自动生成的桌面 icon.ico / icon.png
-├─ release/                        已构建独立软件、manifest 与 SHA256SUMS
+├─ release/                        按版本归档的发布产物（README/LATEST + <version>/）
 ├─ tests/
 │  ├─ unit/                        领域、解析、仓储、同步合并/加密、演示数据
 │  ├─ server/                      立创 HTML 兼容解析、LCEDA 映射、三平台 Git 请求形状
@@ -455,8 +458,11 @@ pnpm test:e2e
 # API 冒烟脚本（健康检查 + 真实立创搜索）
 pnpm run smoke:api
 
-# 校验 release/ 中全部独立软件（SHA-256、PE/ELF 架构、归档权限、APK 正式配置）
+# 校验当前版本独立软件（SHA-256、PE/ELF 架构、归档权限、APK 正式配置与发布索引）
 pnpm run verify:release
+
+# 整理当前版本发布目录并重新生成版本 README、SHA256SUMS 与顶层索引
+pnpm run release:organize
 
 # Windows Electron ↔ Android 模拟器真实双端同步演练（需先准备联调 APK 与模拟器）
 pnpm run build:android:e2e

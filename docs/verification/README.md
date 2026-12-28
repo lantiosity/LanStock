@@ -17,6 +17,6 @@
 
 补充（未单独保存日志的验收项）：
 
-- 最终 `release/desktop/LanStock-0.1.0-windows-x64-portable.zip` 解压后运行 `LanStock.exe`（Electron 45.8.2 打包模式）成功；应用名、窗口标题与页面品牌均为 `LanStock`，界面版本显示 `v0.1.0`；在线立创搜索返回结果；写入 13 条演示库存后关闭再启动仍为 13 条。
+- 最终 `release/0.1.0/desktop/LanStock-0.1.0-windows-x64-portable.zip` 解压后运行 `LanStock.exe`（Electron 45.8.2 打包模式）成功；应用名、窗口标题与页面品牌均为 `LanStock`，界面版本显示 `v0.1.0`；在线立创搜索返回结果；写入 13 条演示库存后关闭再启动仍为 13 条。
 - Android 正式 APK：`aapt2` 显示应用标签 `LanStock`、`versionName='0.1.0'`、`versionCode='1'`；通过 `apksigner` v2 签名校验；内嵌 `capacitor.config.json` 无 WebView 调试开关，Manifest 无 `usesCleartextTraffic`，JS 包无 `127.0.0.1:19555` 联调地址；在 Android 16 模拟器启动后显示既有 15 条库存。
 - 测试包（`build/android-e2e/lanstock-e2e-debug.apk`）与正式包使用同一份业务 JS/桥接代码；测试包额外开启 WebView 调试、允许本地明文访问并指向本机模拟 Git 上游，只用于自动化联调，不进入 `release/`。
