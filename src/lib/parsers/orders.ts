@@ -1,0 +1,361 @@
+import type { Matrix } from './table';
+import {
+  dataRowsAfter,
+  detectHeaderRow,
+  looksLikeSummaryRow,
+  normalizeAliasMap,
+  parseDelimitedText,
+  readTableFromBuffer
+} from './table';
+import {
+  cleanLine,
+  cleanText,
+  extractLcscCode,
+  normCode,
+  normHeader,
+  normMpn,
+  parseMoney,
+  parseQty
+} from '../normalize';
+
+export type OrderLine = {
+  lineNo: number;
+  lcscCode: string;
+  mpn: string;
+  brand: string;
+  pkg: string;
+  description: string;
+  qty: number;
+  qtyOrdered: number | null;
+  qtyShipped: number | null;
+  unitPrice: number;
+};
+
+export type ParsedOrder = {
+  orderNo: string;
+  orderDate: string;
+  lines: OrderLine[];
+  warnings: string[];
+  sourceKind: 'table' | 'text';
+};
+
+const ORDER_ALIASES = normalizeAliasMap({
+  lcscCode: [
+    '商品编号', '商品编码', '立创编号', '立创商城编号', '供应商编号', '供应商料号', '编号', '料号',
+    'Supplier Part', 'LCSC Part', 'LCSC Part #', 'LCSC Part Number', 'LCSC', 'LCSC编号', 'JLCPCB Part #',
+    'Component Code', '商品编号(C)', '立创商品编号'
+  ],
+  mpn: [
+    '厂家型号', '制造商型号', '生产厂家型号', '商品型号', '型号', 'MPN', 'Manufacturer Part',
+    'Manufacturer Part Number', 'Mfr Part', 'Mfr. Part #', 'Part Number', 'Model', '厂家料号'
+  ],
+  brand: ['品牌', '商品品牌', '制造商', '厂家', 'Brand', 'Manufacturer', '厂商'],
+  pkg: ['封装', '封装规格', '封装尺寸', 'Package', 'Footprint', 'Case'],
+  description: ['商品名称', '商品描述', '名称', '品名', '描述', 'Description', 'Product Name', 'Name'],
+  qtyShipped: ['发货数量', '已发数量', '实际发货数量', '发货数', 'Shipped Quantity', 'Shipped Qty', '已发货数量'],
+  qtyOrdered: [
+    '订购数量(修改后)', '订购数量（修改后）', '订购数量', '购买数量', '采购数量', '订单数量', '数量',
+    '下单数量', '商品数量', 'Quantity', 'Qty', 'Order Quantity', '订购数量(最新)'
+  ],
+  unitPrice: ['商品单价', '含税单价', '采购单价', '单价(含税)', '单价（含税）', '单价', '价格', 'Unit Price', 'Price'],
+  totalPrice: ['商品金额', '金额', '小计', '总价', '商品总价', '合计金额', 'Total Price', 'Amount', 'Subtotal'],
+  orderNo: ['订单编号', '订单号', '订单号码', 'Order No', 'Order Number', 'Order ID', 'OrderNo'],
+  orderDate: ['下单时间', '下单日期', '订单日期', '创建时间', '订单创建时间', 'Order Date', 'Created At']
+});
+
+const SUMMARY_WORDS = /^(合计|总计|小计|运费|优惠|实付|应付|订单合计|商品合计|Subtotal|Total)\b/i;
+
+export function extractOrderNoFromText(text: string): string {
+  const m = String(text ?? '').match(/\b((?:SO|PO|DD|LS|LCSC|JLC)[-_]?[A-Z0-9]{6,})\b/i);
+  return m ? m[1].toUpperCase() : '';
+}
+
+function findMeta(matrix: Matrix, headerRowIndex: number): { orderNo: string; orderDate: string } {
+  let orderNo = '';
+  let orderDate = '';
+  const scan = matrix.slice(0, Math.max(0, headerRowIndex));
+  for (const row of scan) {
+    for (let c = 0; c < row.length; c++) {
+      const cell = row[c];
+      const text = cleanLine(cell);
+      if (!text) continue;
+      const nextValue = (): string => {
+        for (let j = c + 1; j < row.length; j++) {
+          const v = cleanLine(row[j]);
+          if (v) return v;
+        }
+        return '';
+      };
+      if (!orderNo) {
+        const label = text.match(/^(?:订单编号|订单号|订单号码|Order\s*(?:No\.?|Number|ID))\s*[:：#]?\s*(.*)$/i);
+        if (label) {
+          const inline = label[1].trim();
+          const candidate = inline || nextValue();
+          const token = candidate.match(/[A-Za-z0-9][A-Za-z0-9_-]{3,}/);
+          if (token) orderNo = token[0].toUpperCase();
+        }
+      }
+      if (!orderDate) {
+        const label = text.match(/^(?:下单时间|下单日期|订单日期|创建时间|Order\s*Date)\s*[:：]?\s*(.*)$/i);
+        if (label) {
+          const inline = label[1].trim();
+          const candidate = inline || nextValue();
+          const m = candidate.match(/(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)/);
+          if (m) orderDate = m[1].replace(/\//g, '-');
+        }
+      }
+    }
+  }
+  return { orderNo, orderDate };
+}
+
+function isSummary(joined: string): boolean {
+  return SUMMARY_WORDS.test(joined.trim());
+}
+
+/** 解析订单明细表格（二维数组）。未找到表头时返回 null。 */
+export function parseOrderMatrix(matrix: Matrix, opts: { fileName?: string } = {}): ParsedOrder | null {
+  const header = detectHeaderRow(matrix, ORDER_ALIASES, { minScore: 3, scanRows: 40 });
+  if (!header) return null;
+  const meta = findMeta(matrix, header.rowIndex);
+  let orderNo = meta.orderNo;
+  let orderDate = meta.orderDate;
+  const warnings: string[] = [];
+  const lines: OrderLine[] = [];
+  const rows = dataRowsAfter(matrix, header.rowIndex);
+
+  // 若存在独立的订单编号列，从数据行中读取
+  if (!orderNo && header.columns.orderNo !== undefined) {
+    for (const row of rows) {
+      const v = cleanLine(row[header.columns.orderNo] ?? '');
+      if (v && !isSummary(row.join(' '))) {
+        const m = v.match(/[A-Za-z0-9][A-Za-z0-9_-]{3,}/);
+        if (m) {
+          orderNo = m[0].toUpperCase();
+          break;
+        }
+      }
+    }
+  }
+
+  rows.forEach((row, idx) => {
+    const rowNo = header.rowIndex + 2 + idx;
+    const joined = row.join(' ').trim();
+    if (!joined) return;
+    if (isSummary(joined) || /^(合计|总计|小计|Total)\b/i.test(joined)) return;
+    if (/^(订单编号|订单号|下单时间|收货人|配送|发票|备注)[:：]?/.test(joined) && row.filter((c) => c !== '').length <= 2) {
+      return;
+    }
+    const cell = (col: number | undefined) => (col === undefined ? '' : cleanLine(row[col] ?? ''));
+    const lcscCode = normCode(cell(header.columns.lcscCode));
+    const mpn = cleanLine(cell(header.columns.mpn));
+    const brand = cleanLine(cell(header.columns.brand));
+    const pkg = cleanLine(cell(header.columns.pkg));
+    const description = cleanLine(cell(header.columns.description));
+    if (!lcscCode && !mpn && !description) return;
+
+    const qtyShipped = header.columns.qtyShipped !== undefined ? parseQty(cell(header.columns.qtyShipped)) : null;
+    const qtyOrdered = header.columns.qtyOrdered !== undefined ? parseQty(cell(header.columns.qtyOrdered)) : null;
+    let qty: number | null = null;
+    if (qtyShipped !== null && qtyShipped > 0) qty = qtyShipped;
+    else if (qtyOrdered !== null && qtyOrdered > 0) qty = qtyOrdered;
+    if (qty === null) {
+      warnings.push(`第 ${rowNo} 行：数量为空或不是正整数，已跳过`);
+      return;
+    }
+
+    let unitPrice = parseMoney(cell(header.columns.unitPrice));
+    const totalPrice = parseMoney(cell(header.columns.totalPrice));
+    if (unitPrice === null) {
+      unitPrice = totalPrice !== null && qty > 0 ? Math.round((totalPrice / qty + Number.EPSILON) * 1e6) / 1e6 : 0;
+    }
+    if (!lcscCode && !mpn) {
+      warnings.push(`第 ${rowNo} 行：缺少立创编号与型号，已跳过`);
+      return;
+    }
+    if (description && /^(运费|优惠|折扣|包装费|服务费)/.test(description)) return;
+
+    lines.push({
+      lineNo: rowNo,
+      lcscCode,
+      mpn,
+      brand,
+      pkg,
+      description,
+      qty,
+      qtyOrdered,
+      qtyShipped,
+      unitPrice
+    });
+  });
+
+  if (lines.length === 0) return null;
+
+  if (!orderNo && opts.fileName) orderNo = extractOrderNoFromText(opts.fileName);
+  if (!orderNo) {
+    // 有些表把订单号放在 “订单信息” 等单元格里
+    for (const row of rows) {
+      for (const c of row) {
+        const found = extractOrderNoFromText(c);
+        if (found) {
+          orderNo = found;
+          break;
+        }
+      }
+      if (orderNo) break;
+    }
+  }
+  return { orderNo, orderDate, lines, warnings, sourceKind: 'table' };
+}
+
+/** 解析表头可识别的订单表格（二维数组）。 */
+export function hasOrderHeader(matrix: Matrix): boolean {
+  return detectHeaderRow(matrix, ORDER_ALIASES, { minScore: 3, scanRows: 40 }) !== null;
+}
+
+const TABLE_SKIP = /^(订单编号|订单信息|订单号|下单时间|下单日期|收货信息|收货人|配送方式|支付方式|发票信息|备注|商品编号|商品名称|序号|合计|总计|小计|Total|Subtotal)/i;
+
+/** 智能解析复制/粘贴的订单文本：优先按表格，否则按每行提取。 */
+export function parseOrderText(text: string, opts: { fileName?: string } = {}): ParsedOrder | null {
+  const clean = cleanText(text);
+  if (!clean) return null;
+  const matrix = parseDelimitedText(clean);
+  if (hasOrderHeader(matrix)) {
+    const parsed = parseOrderMatrix(matrix, opts);
+    if (parsed) return parsed;
+  }
+  return parseOrderFreeform(clean);
+}
+
+/** 无表头的逐行文本解析（兼容 "C8734 STM32F103C8T6 10 5.55"）。 */
+export function parseOrderFreeform(text: string): ParsedOrder | null {
+  const lines: OrderLine[] = [];
+  const warnings: string[] = [];
+  const rawLines = cleanText(text).split(/\n+/);
+  let orderNo = extractOrderNoFromText(text);
+  let orderDate = '';
+  const dateMatch = text.match(/(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)/);
+  if (dateMatch) orderDate = dateMatch[1].replace(/\//g, '-');
+
+  rawLines.forEach((rawLine, idx) => {
+    const line = cleanLine(rawLine);
+    if (!line) return;
+    if (TABLE_SKIP.test(line) && !/C\d{3,}/i.test(line)) return;
+    if (!/C\d{3,}/i.test(line)) {
+      // 允许不含 C 编号但看起来像 “型号 数量 单价” 的行只有在提供了表头时才安全，这里跳过
+      if (line.split(/\s+/).length >= 2) warnings.push(`第 ${idx + 1} 行：未找到立创编号，已跳过`);
+      return;
+    }
+    const codes = Array.from(line.matchAll(/C\d{3,}/gi)).map((m) => m[0].toUpperCase());
+    const lcscCode = codes[0];
+    let rest = line.replace(/[，,;；\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+    const readQtyPatterns = [
+      /(?:数量|购买数量|订购数量|发货数量|qty|quantity)\s*[:：=]?\s*(\d+)/i,
+      /[x×*]\s*(\d+)/i,
+      /(\d+)\s*(?:个|只|片|颗|pcs|PCS)\b/
+    ];
+    let qty: number | null = null;
+    let qtyRaw = '';
+    for (const p of readQtyPatterns) {
+      const m = rest.match(p);
+      if (m) {
+        qty = parseQty(m[1]);
+        qtyRaw = m[0];
+        if (qty !== null) break;
+      }
+    }
+
+    let unitPrice = 0;
+    const pricePattern = /(?:单价|价格|price)\s*[:：=]?\s*[¥￥$]?\s*(\d+(?:\.\d+)?)/i;
+    const priceExplicit = rest.match(pricePattern);
+    if (priceExplicit) unitPrice = parseMoney(priceExplicit[1]) ?? 0;
+
+    if (qty === null) {
+      // 去掉 C 编号后，将剩余 token 中的纯整数作为数量：取最后一个整数 token（常见行首序号在前、单价为小数）
+      const tokens = rest.split(/\s+/).filter(Boolean).map((tok) => tok.replace(/[¥￥]/g, ''));
+      const ints = tokens
+        .map((tok, i) => ({ tok, i, val: parseQty(tok) }))
+        .filter((x) => x.val !== null && x.val > 0 && !/^\d{4}[-/]\d{1,2}/.test(x.tok));
+      if (ints.length === 0) {
+        warnings.push(`第 ${idx + 1} 行：未能识别数量，已跳过`);
+        return;
+      }
+      const pick = ints[ints.length - 1];
+      qty = pick.val as number;
+      qtyRaw = pick.tok;
+      // 若最后一个整数前还有整数而它是小数的整数部分，不会出现在 tokens 中；一般取最后一个是安全的
+    }
+
+    // 型号：优先显式标签，然后取包含字母的 token（排除 C 编号、纯单位、日期）
+    let mpn = '';
+    const mpnExplicit = rest.match(/(?:型号|厂家型号|制造商型号|MPN|model)\s*[:：=]?\s*([A-Za-z0-9][A-Za-z0-9._+\-/()]{1,})/i);
+    if (mpnExplicit) mpn = normMpn(mpnExplicit[1]);
+    if (!mpn) {
+      const tokens = rest
+        .split(/\s+/)
+        .map((t) => t.replace(/^[,;，；:：]+|[,;，；:：]+$/g, ''))
+        .filter(Boolean);
+      const candidates = tokens.filter(
+        (t) =>
+          !/^C\d{3,}$/i.test(t) &&
+          /[A-Za-z]/.test(t) &&
+          /\d/.test(t) &&
+          !/^(qty|pcs|quantity|price|mpn|model)$/i.test(t) &&
+          !/^\d+(?:\.\d+)?[a-zA-Z%]*$/.test(t) &&
+          t.length >= 3
+      );
+      // 优先包含连字符或长度较长、像型号的 token
+      candidates.sort((a, b) => Number(/[-]/.test(b)) - Number(/[-]/.test(a)) || b.length - a.length);
+      mpn = normMpn(candidates[0] ?? '');
+    }
+
+    if (!unitPrice) {
+      // 取最后一个带小数点的金额 token（排除被识别为数量的 token）
+      const tokens = rest.split(/\s+/).map((t) => t.replace(/[¥￥,，;；]/g, ''));
+      for (let i = tokens.length - 1; i >= 0; i--) {
+        const tok = tokens[i];
+        if (tok === qtyRaw.replace(/[¥￥,，]/g, '')) continue;
+        if (/^\d+\.\d{1,4}$/.test(tok) && !/^C\d+$/i.test(tok)) {
+          unitPrice = Number(tok);
+          break;
+        }
+      }
+    }
+
+    const brandMatch = rest.match(/(?:品牌|厂商|厂家|brand)\s*[:：=]?\s*([^\s,，;；]+)/i);
+    const descMatch = rest.match(/(?:名称|描述|商品名称|description)\s*[:：=]?\s*([^;；]+?)(?=\s+(?:数量|单价|型号|品牌|qty|price)\b|$)/i);
+
+    lines.push({
+      lineNo: idx + 1,
+      lcscCode,
+      mpn,
+      brand: brandMatch?.[1] ?? '',
+      pkg: '',
+      description: descMatch?.[1]?.trim() ?? '',
+      qty: qty as number,
+      qtyOrdered: qty,
+      qtyShipped: null,
+      unitPrice
+    });
+  });
+
+  if (lines.length === 0) return null;
+  if (!orderNo) orderNo = extractOrderNoFromText(text);
+  return { orderNo, orderDate, lines, warnings, sourceKind: 'text' };
+}
+
+/** 解析上传的订单文件（.xlsx/.xlsm/.csv/.tsv/.txt）。 */
+export async function parseOrderFile(buffer: ArrayBuffer, fileName: string): Promise<ParsedOrder> {
+  const matrix = await readTableFromBuffer(buffer, fileName);
+  const parsed = parseOrderMatrix(matrix, { fileName });
+  if (parsed) return parsed;
+  const text = new TextDecoder('utf-8').decode(buffer);
+  const free = parseOrderText(text, { fileName });
+  if (free) return free;
+  throw new Error('没有识别到订单明细。请确认文件包含“商品编号 / 厂家型号 / 数量 / 单价”等列，或尝试粘贴明细文本');
+}
+
+export function orderHeaderFingerprint(matrix: Matrix): string {
+  return normHeader(matrix.slice(0, 5).flat().join('|'));
+}
