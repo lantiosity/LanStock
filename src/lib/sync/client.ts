@@ -8,6 +8,12 @@ import type {
   GitGetFileResponse,
   GitGetRepoRequest,
   GitGetRepoResponse,
+  GitOAuthPollRequest,
+  GitOAuthPollResponse,
+  GitOAuthProviderId,
+  GitOAuthStartRequest,
+  GitOAuthStartResponse,
+  GitOAuthStatusResponse,
   GitProviderId,
   GitPutFileRequest,
   GitPutFileResponse,
@@ -35,15 +41,10 @@ export class GitProxyError extends ApiClientError {
   }
 }
 
-async function postJson<T>(path: string, body: unknown, timeoutMs = 60_000): Promise<T> {
+async function requestJson<T>(path: string, init: RequestInit, timeoutMs = 60_000): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    res = await fetch(path, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (err) {
     const aborted = err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError');
     throw new GitProxyError(
@@ -69,8 +70,27 @@ async function postJson<T>(path: string, body: unknown, timeoutMs = 60_000): Pro
   return payload as T;
 }
 
+function postJson<T>(path: string, body: unknown, timeoutMs = 60_000): Promise<T> {
+  return requestJson<T>(
+    path,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    timeoutMs
+  );
+}
+
 /** 浏览器端 Git 代理客户端：所有令牌只经本地服务转发，不写入服务端存储。 */
 export const gitClient = {
+  async oauthStatus(): Promise<GitOAuthStatusResponse> {
+    return requestJson<GitOAuthStatusResponse>('/api/git/oauth/status', { method: 'GET', headers: { Accept: 'application/json' } }, 15_000);
+  },
+  async oauthStart(provider: GitOAuthProviderId, clientId?: string): Promise<GitOAuthStartResponse> {
+    const body: GitOAuthStartRequest = clientId ? { provider, clientId } : { provider };
+    return postJson<GitOAuthStartResponse>('/api/git/oauth/start', body, 30_000);
+  },
+  async oauthPoll(provider: GitOAuthProviderId, deviceCode: string, clientId?: string): Promise<GitOAuthPollResponse> {
+    const body: GitOAuthPollRequest = clientId ? { provider, deviceCode, clientId } : { provider, deviceCode };
+    return postJson<GitOAuthPollResponse>('/api/git/oauth/poll', body, 30_000);
+  },
   async verify(provider: GitProviderId, token: string): Promise<GitAccount> {
     const body: GitVerifyRequest = { provider, token };
     const res = await postJson<GitVerifyResponse>('/api/git/verify', body);

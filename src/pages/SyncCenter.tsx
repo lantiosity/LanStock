@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -16,6 +16,7 @@ import {
   KeyRound,
   Link2,
   Loader2,
+  LogIn,
   Lock,
   Monitor,
   Plus,
@@ -25,7 +26,14 @@ import {
   Smartphone,
   Trash2
 } from 'lucide-react';
-import type { GitAccount, GitProviderId, GitRepoInfo } from '@shared/contracts';
+import type {
+  GitAccount,
+  GitOAuthProviderId,
+  GitOAuthStartResponse,
+  GitOAuthStatusResponse,
+  GitProviderId,
+  GitRepoInfo
+} from '@shared/contracts';
 import type { SyncConfig, SyncLogEntry } from '@/types';
 import { repo } from '@/db/repository';
 import { gitClient, GIT_PROVIDERS } from '@/lib/sync/client';
@@ -41,6 +49,56 @@ import { Switch } from '@/components/ui/Misc';
 import { Modal } from '@/components/ui/Modal';
 import { cn } from '@/lib/cn';
 import { formatDateTime, formatNumber, relativeTime } from '@/lib/format';
+
+const OAUTH_SUPPORTED_PROVIDERS: GitProviderId[] = ['github', 'gitlab'];
+const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
+
+type OAuthFlowState = GitOAuthStartResponse & {
+  /** localStorage 中的 Client ID；服务端环境已配置时为 undefined */
+  clientId?: string;
+  expiresAt: number;
+  status: 'waiting' | 'error' | 'expired' | 'denied';
+};
+
+function isOAuthProvider(provider: GitProviderId): provider is GitOAuthProviderId {
+  return provider === 'github' || provider === 'gitlab';
+}
+
+function oauthStorageKey(provider: GitOAuthProviderId): string {
+  return `lanstock.oauth.clientId.${provider}`;
+}
+
+function readStoredOAuthClientId(provider: GitProviderId): string {
+  if (!isOAuthProvider(provider)) return '';
+  try {
+    return localStorage.getItem(oauthStorageKey(provider))?.trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function storeOAuthClientId(provider: GitOAuthProviderId, value: string): void {
+  try {
+    if (value) localStorage.setItem(oauthStorageKey(provider), value);
+    else localStorage.removeItem(oauthStorageKey(provider));
+  } catch {
+    // 隐私模式禁用 localStorage 时忽略；本次会话仍可继续使用。
+  }
+}
+
+async function openAuthPage(url: string): Promise<void> {
+  if (import.meta.env.VITE_TARGET === 'android') {
+    const { Browser } = await import('@capacitor/browser');
+    await Browser.open({ url });
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function formatCountdown(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, '0')}`;
+}
 
 function ProviderMark({ provider, size = 'md' }: { provider: GitProviderId; size?: 'sm' | 'md' | 'lg' }) {
   const p = GIT_PROVIDERS.find((x) => x.id === provider)!;
@@ -76,8 +134,124 @@ function SetupWizard() {
   const [passphrase2, setPassphrase2] = useState('');
   const [wizardError, setWizardError] = useState('');
   const [connecting, setConnecting] = useState(false);
+  const [oauthStatus, setOAuthStatus] = useState<GitOAuthStatusResponse['providers'] | null>(null);
+  const [oauthFlow, setOAuthFlow] = useState<OAuthFlowState | null>(null);
+  const [oauthBusy, setOAuthBusy] = useState(false);
+  const [oauthError, setOAuthError] = useState('');
+  const [runtimeClientId, setRuntimeClientId] = useState(() => readStoredOAuthClientId('github'));
+  const [oauthClientIdInput, setOAuthClientIdInput] = useState(() => readStoredOAuthClientId('github'));
+  const [oauthNow, setOAuthNow] = useState(() => Date.now());
 
   const providerInfo = GIT_PROVIDERS.find((p) => p.id === provider)!;
+  const oauthSupported = isOAuthProvider(provider);
+  const oauthEnvEnabled = Boolean(oauthStatus?.[provider]?.enabled);
+  const oauthAvailable = oauthSupported && (oauthEnvEnabled || Boolean(runtimeClientId));
+  const oauthRemaining = oauthFlow ? Math.max(0, Math.ceil((oauthFlow.expiresAt - oauthNow) / 1000)) : 0;
+
+  const verifyGitToken = async (providerId: GitProviderId, rawToken: string, viaOAuth: boolean): Promise<boolean> => {
+    const info = GIT_PROVIDERS.find((p) => p.id === providerId)!;
+    setVerifying(true);
+    setWizardError('');
+    try {
+      const acc = await gitClient.verify(providerId, rawToken);
+      setToken(rawToken);
+      setAccount(acc);
+      setExistingRepo(`${acc.login}/lanstock-sync`);
+      setOAuthFlow(null);
+      setOAuthError('');
+      toast.success(`已登录 ${info.name}`, viaOAuth ? `授权成功，账号：${acc.login}` : `账号：${acc.login}`);
+      return true;
+    } catch (err) {
+      setAccount(null);
+      const message = err instanceof Error ? err.message : '访问令牌验证失败，请检查令牌与网络';
+      if (viaOAuth) setOAuthError(message);
+      else setWizardError(message);
+      return false;
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    void gitClient
+      .oauthStatus()
+      .then((res) => {
+        if (!cancelled) setOAuthStatus(res.providers);
+      })
+      .catch(() => {
+        // 旧服务端或网络不可用时静默回退到访问令牌登录
+        if (!cancelled) setOAuthStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const stored = readStoredOAuthClientId(provider);
+    setRuntimeClientId(stored);
+    setOAuthClientIdInput(stored);
+  }, [provider]);
+
+  useEffect(() => {
+    if (!oauthFlow || oauthFlow.status !== 'waiting') return;
+    setOAuthNow(Date.now());
+    const id = window.setInterval(() => setOAuthNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [oauthFlow?.deviceCode, oauthFlow?.status]);
+
+  useEffect(() => {
+    const flow = oauthFlow;
+    if (!flow || flow.status !== 'waiting') return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let interval = Math.max(1, flow.interval);
+    const finishWith = (status: 'error' | 'expired' | 'denied') => {
+      if (cancelled) return;
+      setOAuthFlow((prev) => (prev && prev.deviceCode === flow.deviceCode ? { ...prev, status } : prev));
+    };
+    const pollOnce = async (): Promise<void> => {
+      if (cancelled) return;
+      if (Date.now() >= flow.expiresAt) {
+        finishWith('expired');
+        return;
+      }
+      try {
+        const result = await gitClient.oauthPoll(flow.provider, flow.deviceCode, flow.clientId);
+        if (cancelled) return;
+        if (result.status === 'success') {
+          setToken(result.token);
+          const ok = await verifyGitToken(flow.provider, result.token, true);
+          if (!cancelled && !ok) finishWith('error');
+          return;
+        }
+        if (result.status === 'expired') {
+          finishWith('expired');
+          return;
+        }
+        if (result.status === 'denied') {
+          finishWith('denied');
+          return;
+        }
+        if (result.status === 'slow_down') interval = Math.max(interval + 5, result.interval || 0);
+        if (Date.now() >= flow.expiresAt) {
+          finishWith('expired');
+          return;
+        }
+        if (!cancelled) timer = window.setTimeout(() => void pollOnce(), interval * 1000);
+      } catch (err) {
+        if (cancelled) return;
+        setOAuthError(err instanceof Error ? err.message : '查询授权状态失败，请重新发起授权');
+        finishWith('error');
+      }
+    };
+    timer = window.setTimeout(() => void pollOnce(), interval * 1000);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [oauthFlow?.deviceCode, oauthFlow?.status]);
 
   const switchProvider = (next: GitProviderId) => {
     setProvider(next);
@@ -86,6 +260,9 @@ function SetupWizard() {
     setWizardError('');
     setExistingRepo('');
     setShowToken(false);
+    setOAuthFlow(null);
+    setOAuthError('');
+    setOAuthNow(Date.now());
   };
 
   const handleVerify = async () => {
@@ -95,18 +272,85 @@ function SetupWizard() {
       setWizardError('请先填写访问令牌');
       return;
     }
-    setVerifying(true);
-    try {
-      const acc = await gitClient.verify(provider, t);
-      setAccount(acc);
-      setExistingRepo(`${acc.login}/lanstock-sync`);
-      toast.success(`已登录 ${providerInfo.name}`, `账号：${acc.login}`);
-    } catch (err) {
-      setAccount(null);
-      setWizardError(err instanceof Error ? err.message : '访问令牌验证失败，请检查令牌与网络');
-    } finally {
-      setVerifying(false);
+    await verifyGitToken(provider, t, false);
+  };
+
+  const handleOAuthStart = async () => {
+    if (!isOAuthProvider(provider)) return;
+    if (!oauthAvailable) {
+      setOAuthError('尚未配置 OAuth Client ID，请先展开下方配置项或使用访问令牌登录');
+      return;
     }
+    const clientId = oauthEnvEnabled ? undefined : runtimeClientId || undefined;
+    setOAuthBusy(true);
+    setOAuthError('');
+    setWizardError('');
+    try {
+      const started = await gitClient.oauthStart(provider, clientId);
+      const flow: OAuthFlowState = {
+        ...started,
+        clientId,
+        expiresAt: Date.now() + started.expiresIn * 1000,
+        status: 'waiting'
+      };
+      setOAuthNow(Date.now());
+      setOAuthFlow(flow);
+      try {
+        await openAuthPage(started.verificationUriComplete ?? started.verificationUri);
+      } catch {
+        // 浏览器未能自动打开时，授权面板仍提供可点击的授权页面链接。
+      }
+    } catch (err) {
+      setOAuthError(err instanceof Error ? err.message : '发起直接登录授权失败，请稍后重试');
+    } finally {
+      setOAuthBusy(false);
+    }
+  };
+
+  const handleOpenAuthPage = async () => {
+    if (!oauthFlow) return;
+    try {
+      await openAuthPage(oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri);
+    } catch {
+      setOAuthError('无法自动打开浏览器，请复制授权页面链接到浏览器打开');
+    }
+  };
+
+  const handleCopyOAuthCode = async () => {
+    if (!oauthFlow) return;
+    try {
+      await navigator.clipboard.writeText(oauthFlow.userCode);
+      toast.success('授权码已复制', oauthFlow.userCode);
+    } catch {
+      toast.error('复制失败', '请手动选择并复制一次性授权码');
+    }
+  };
+
+  const handleCancelOAuth = () => {
+    setOAuthFlow(null);
+    setOAuthError('');
+  };
+
+  const handleSaveOAuthClientId = () => {
+    if (!isOAuthProvider(provider)) return;
+    const value = oauthClientIdInput.trim();
+    if (!OAUTH_CLIENT_ID_RE.test(value)) {
+      setOAuthError('OAuth Client ID 格式不正确：应为 8–128 位字母、数字、点、下划线或短横线');
+      return;
+    }
+    storeOAuthClientId(provider, value);
+    setRuntimeClientId(value);
+    setOAuthClientIdInput(value);
+    setOAuthError('');
+  };
+
+  const handleRemoveOAuthClientId = () => {
+    if (!isOAuthProvider(provider)) return;
+    storeOAuthClientId(provider, '');
+    setRuntimeClientId('');
+    setOAuthClientIdInput('');
+    setOAuthFlow(null);
+    setOAuthError('');
   };
 
   const handleConnect = async () => {
@@ -255,6 +499,110 @@ function SetupWizard() {
 
           {!account ? (
             <div className="token-entry">
+              {provider === 'gitee' ? (
+                <p className="oauth-unsupported">Gitee 暂不支持 OAuth 设备授权直接登录，请使用下方个人访问令牌登录。</p>
+              ) : null}
+              {oauthSupported && oauthStatus ? (
+                <div className="oauth-entry">
+                  <div className="oauth-head">
+                    <div>
+                      <strong><LogIn size={15} /> 直接登录授权</strong>
+                      <p>通过 {providerInfo.name} 官方页面授权本设备，自动完成登录，无需手动创建访问令牌；只请求同步所需的 {provider === 'github' ? 'repo' : 'api'} 权限。</p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      icon={<LogIn size={16} />}
+                      loading={oauthBusy}
+                      disabled={!oauthAvailable || oauthBusy || verifying || oauthFlow?.status === 'waiting'}
+                      onClick={() => void handleOAuthStart()}
+                    >
+                      {oauthFlow?.status === 'waiting' ? '等待浏览器授权…' : `使用 ${providerInfo.name} 授权登录`}
+                    </Button>
+                  </div>
+                  {!oauthEnvEnabled && !runtimeClientId ? (
+                    <details className="oauth-setup">
+                      <summary>管理员：配置 OAuth Client ID 以启用直接登录</summary>
+                      <p>
+                        直接登录授权使用公开的 OAuth App Client ID（不需要 Client Secret），
+                        {provider === 'github' ? '请先创建 GitHub OAuth App 并勾选 Enable Device Flow。' : '请先创建 GitLab OAuth Application（需要 GitLab 17.1+，权限包含 api）。'}
+                        Client ID 只保存在当前设备，不随同步上传。
+                      </p>
+                      <div className="oauth-client-row">
+                        <Input
+                          id="oauth-client-id"
+                          value={oauthClientIdInput}
+                          onChange={(e) => setOAuthClientIdInput(e.target.value)}
+                          placeholder={provider === 'github' ? 'GitHub OAuth App Client ID' : 'GitLab Application ID'}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                        <Button variant="secondary" size="sm" onClick={handleSaveOAuthClientId} disabled={!oauthClientIdInput.trim()}>
+                          保存并启用
+                        </Button>
+                      </div>
+                      <a
+                        href={provider === 'github' ? 'https://github.com/settings/applications/new' : 'https://gitlab.com/-/user_settings/applications'}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        className="oauth-help-link"
+                      >
+                        前往 {providerInfo.name} 创建 OAuth 应用 <ExternalLink size={12} />
+                      </a>
+                    </details>
+                  ) : null}
+                  {!oauthEnvEnabled && runtimeClientId ? (
+                    <div className="oauth-local-note">
+                      <span><ShieldCheck size={14} /> 使用本设备保存的 OAuth Client ID：<code>{runtimeClientId}</code></span>
+                      <button type="button" className="copy-inline" onClick={handleRemoveOAuthClientId}>移除配置</button>
+                    </div>
+                  ) : null}
+                  {oauthError && !oauthFlow ? (
+                    <InlineAlert tone="danger" icon={<AlertTriangle size={16} />} title="直接登录授权未完成" className="wizard-error">
+                      <span>{oauthError}</span>
+                    </InlineAlert>
+                  ) : null}
+                  {oauthFlow ? (
+                    <div className={`oauth-flow ${oauthFlow.status === 'waiting' ? 'is-waiting' : 'is-failed'}`} role="status" aria-live="polite">
+                      {oauthFlow.status === 'waiting' ? (
+                        <>
+                          <div className="oauth-flow-head">
+                            <div>
+                              <strong>在浏览器中完成 {providerInfo.name} 授权</strong>
+                              <p>复制下方一次性代码，在 {providerInfo.name} 授权页面中输入并确认；完成后本页会自动登录。</p>
+                            </div>
+                            <span className="oauth-timer"><Clock size={13} /> {formatCountdown(oauthRemaining)}</span>
+                          </div>
+                          <div className="oauth-code-row">
+                            <code className="oauth-code-value" data-testid="oauth-user-code">{oauthFlow.userCode}</code>
+                            <Button variant="secondary" size="sm" icon={<Copy size={14} />} onClick={() => void handleCopyOAuthCode()}>复制代码</Button>
+                            <Button variant="secondary" size="sm" icon={<ExternalLink size={14} />} onClick={() => void handleOpenAuthPage()}>打开授权页面</Button>
+                            <Button variant="ghost" size="sm" onClick={handleCancelOAuth}>取消</Button>
+                          </div>
+                          <p className="oauth-url">
+                            授权页面：<a href={oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri} target="_blank" rel="noreferrer noopener">{oauthFlow.verificationUriComplete ?? oauthFlow.verificationUri}</a>
+                          </p>
+                          <div className="oauth-waiting"><Loader2 size={14} className="spin" /> 等待授权确认… 如浏览器未自动打开，请点击“打开授权页面”。</div>
+                        </>
+                      ) : (
+                        <>
+                          <p>
+                            {oauthFlow.status === 'expired'
+                              ? '授权码已过期，请重新发起直接登录授权。'
+                              : oauthFlow.status === 'denied'
+                                ? '你已取消或拒绝了授权，可重新发起授权。'
+                                : oauthError || '直接登录授权未完成，请重新发起或使用访问令牌登录。'}
+                          </p>
+                          <div className="oauth-code-row">
+                            <Button variant="secondary" size="sm" icon={<RefreshCw size={14} />} onClick={() => void handleOAuthStart()} disabled={oauthBusy}>重新发起授权</Button>
+                            <Button variant="ghost" size="sm" onClick={handleCancelOAuth}>关闭</Button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : null}
+                  <div className="oauth-divider"><span>或使用个人访问令牌</span></div>
+                </div>
+              ) : null}
               <div className="token-help">
                 <div>
                   <strong><KeyRound size={15} /> 如何获取访问令牌？</strong>
