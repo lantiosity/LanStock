@@ -19,6 +19,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_UPLOAD_IDLE_TIMEOUT_MS,
+  DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS,
+  describeUploadError,
+  uploadMultipartFile
+} from './lib/gitee-upload.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GITEE_API = 'https://gitee.com/api/v5';
@@ -28,6 +34,9 @@ const DEFAULT_GITHUB_REPO = 'lantiosity/LanStock';
 const MAX_GITEE_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 const MIRROR_MARKER = '<!-- lanstock-gitee-mirror -->';
 const METADATA_ASSETS = new Set(['SHA256SUMS.txt', 'manifest.json']);
+const MAX_UPLOAD_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 5_000;
+const SETTLE_CHECK_DELAY_MS = 2_000;
 
 function printHelp() {
   console.log(
@@ -116,11 +125,16 @@ function giteeHeaders(token, extra = {}) {
 }
 
 async function giteeJson(url, token, init = {}) {
-  const response = await fetch(url, {
-    ...init,
-    headers: giteeHeaders(token, init.headers),
-    signal: AbortSignal.timeout(60_000)
-  });
+  let response;
+  try {
+    response = await fetch(url, {
+      ...init,
+      headers: giteeHeaders(token, init.headers),
+      signal: AbortSignal.timeout(60_000)
+    });
+  } catch (error) {
+    throw new Error(`Gitee API 请求失败（${describeUploadError(error)}）`);
+  }
   let payload = null;
   try {
     payload = await response.json();
@@ -296,6 +310,106 @@ async function listGiteeAttachments(args, token, releaseId) {
   throw new Error('Gitee 附件列表返回了无法识别的数据');
 }
 
+function attachmentSize(attachment) {
+  const size = Number(attachment?.size);
+  return Number.isFinite(size) && size > 0 ? size : 0;
+}
+
+function validateUploadResponse(asset, response) {
+  let result = null;
+  try {
+    result = JSON.parse(response.body);
+  } catch {
+    // 非 JSON 响应体由下面统一报错。
+  }
+  const okStatus = response.status >= 200 && response.status < 300;
+  const okPayload =
+    result &&
+    typeof result === 'object' &&
+    (typeof result.name !== 'string' || result.name === asset.name) &&
+    Boolean(result.id || result.name);
+  if (!okStatus || !okPayload) {
+    const message =
+      result && typeof result === 'object' ? String(result.message || result.error || '').slice(0, 160) : '';
+    const error = new Error(`上传附件失败（HTTP ${response.status}${message ? `：${message}` : ''}）`);
+    error.nonRetryable = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
+    throw error;
+  }
+  return result;
+}
+
+function createUploadProgressLogger(asset) {
+  let nextMilestone = 25;
+  let lastLogAt = Date.now();
+  return ({ sent, total, percent }) => {
+    const now = Date.now();
+    if (percent >= nextMilestone) {
+      if (percent >= 100) {
+        console.log(`    … ${asset.name} 已发送 100%，等待 Gitee 处理…`);
+        nextMilestone = Infinity;
+      } else {
+        console.log(`    … ${asset.name} 已发送 ${nextMilestone}%`);
+        while (nextMilestone <= percent) nextMilestone += 25;
+      }
+      lastLogAt = now;
+    } else if (now - lastLogAt >= 60_000) {
+      console.log(`    … ${asset.name} 已发送 ${percent.toFixed(0)}%（${formatMB(sent)} / ${formatMB(total)}）`);
+      lastLogAt = now;
+    }
+  };
+}
+
+async function uploadAttachmentWithRecovery(args, token, release, asset, localPath) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await uploadMultipartFile({
+        url: `${GITEE_API}/repos/${args.giteeRepo}/releases/${release.id}/attach_files`,
+        token,
+        filePath: localPath,
+        fileName: asset.name,
+        totalTimeoutMs: DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS,
+        idleTimeoutMs: DEFAULT_UPLOAD_IDLE_TIMEOUT_MS,
+        onProgress: createUploadProgressLogger(asset)
+      });
+      validateUploadResponse(asset, response);
+      return;
+    } catch (error) {
+      lastError = error;
+      console.warn(
+        `  ! ${asset.name} 第 ${attempt}/${MAX_UPLOAD_ATTEMPTS} 次上传失败：${describeUploadError(error)}`
+      );
+      if (error && error.nonRetryable) throw error;
+
+      // 上传可能已经在服务端完成但响应丢失；先等待片刻并查询远端，避免重复上传。
+      console.log(`  … 等待 Gitee 处理并检查 ${asset.name} 是否已实际到达…`);
+      await new Promise((resolve) => setTimeout(resolve, SETTLE_CHECK_DELAY_MS));
+      try {
+        const remoteAttachments = await listGiteeAttachments(args, token, release.id);
+        const found = remoteAttachments.find((attachment) => attachment && attachment.name === asset.name);
+        if (found) {
+          const remoteSize = attachmentSize(found);
+          if (remoteSize > 0 && remoteSize !== asset.size) {
+            throw new Error(`Gitee 已存在同名但大小不同的附件 ${asset.name}，请先在 Gitee 发行版中删除后重试`);
+          }
+          console.log(`  + 已在 Gitee 检测到 ${asset.name}（${formatMB(asset.size)}），按已上传处理`);
+          return;
+        }
+      } catch (checkError) {
+        if (String(checkError.message).includes('同名但大小不同')) throw checkError;
+        console.warn(`  ! 无法确认远端附件状态：${describeUploadError(checkError)}`);
+      }
+
+      if (attempt < MAX_UPLOAD_ATTEMPTS) {
+        const delayMs = RETRY_BASE_DELAY_MS * attempt;
+        console.log(`  … ${Math.round(delayMs / 1000)} 秒后重试 ${asset.name}`);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  throw lastError ?? new Error(`上传 ${asset.name} 失败`);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   // dry-run 只读取公开元数据并输出计划，不要求本机已登录 Gitee。
@@ -382,8 +496,8 @@ async function main() {
   for (const asset of uploadable) {
     const existing = attachments.find((attachment) => attachment && attachment.name === asset.name);
     if (existing) {
-      const existingSize = Number(existing.size);
-      if (Number.isFinite(existingSize) && existingSize > 0 && existingSize !== asset.size) {
+      const existingSize = attachmentSize(existing);
+      if (existingSize > 0 && existingSize !== asset.size) {
         throw new Error(`Gitee 已存在同名但大小不同的附件 ${asset.name}，请先在 Gitee 发行版中删除后重试`);
       }
       console.log(`  = 已存在 ${asset.name}，跳过`);
@@ -394,34 +508,7 @@ async function main() {
       console.warn(`  ? 缺少本地文件且无 GitHub 下载地址，跳过 ${asset.name}`);
       continue;
     }
-    const buffer = await fsp.readFile(localPath);
-    const form = new FormData();
-    form.append('file', new Blob([buffer]), asset.name);
-    const response = await fetch(
-      `${GITEE_API}/repos/${args.giteeRepo}/releases/${release.id}/attach_files`,
-      {
-        method: 'POST',
-        headers: giteeHeaders(token),
-        body: form,
-        signal: AbortSignal.timeout(30 * 60 * 1000)
-      }
-    );
-    let result = null;
-    try {
-      result = await response.json();
-    } catch {
-      // 错误信息在下面统一生成。
-    }
-    if (
-      !response.ok ||
-      !result ||
-      (typeof result.name === 'string' && result.name !== asset.name) ||
-      (!result.id && !result.name)
-    ) {
-      const message =
-        result && typeof result === 'object' ? String(result.message || result.error || '').slice(0, 160) : '';
-      throw new Error(`上传附件失败（HTTP ${response.status}${message ? `：${message}` : ''}）`);
-    }
+    await uploadAttachmentWithRecovery(args, token, release, asset, localPath);
     uploadedCount += 1;
     console.log(`  + 已上传 ${asset.name}（${formatMB(asset.size)}）`);
   }
@@ -440,6 +527,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(`Gitee 发行版同步失败：${error instanceof Error ? error.message : String(error)}`);
+  console.error(`Gitee 发行版同步失败：${describeUploadError(error)}`);
   process.exitCode = 1;
 });
