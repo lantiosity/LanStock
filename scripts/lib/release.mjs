@@ -67,10 +67,14 @@ function buildVersionReadme(manifest) {
   const windows = manifest.artifacts.filter((artifact) => artifact.platform === 'windows');
   const linux = manifest.artifacts.filter((artifact) => artifact.platform === 'linux');
   const android = manifest.artifacts.find((artifact) => artifact.platform === 'android');
+  const prerelease = manifest.version.includes('-');
   const lines = [
     `# LanStock ${manifest.version} 发布包`,
     '',
     '> 应用名：**LanStock**　版本：**' + manifest.version + '**',
+    ...(prerelease
+      ? ['', '> **预发布版本（pre-release）**：用于提前验证新功能，功能与数据格式仍可能调整；正式工作区请先做好完整备份。']
+      : []),
     '',
     '本目录是 LanStock ' + manifest.version + ' 的固定版本发布归档，共 ' + manifest.artifacts.length + ' 个可独立运行的安装包。`manifest.json` 为机器可读清单，`SHA256SUMS.txt` 为校验值汇总；本文件与校验清单由发布脚本根据清单生成。',
     '',
@@ -151,12 +155,12 @@ function buildVersionReadme(manifest) {
     '## 数据、同步与边界',
     '',
     '- 数据默认保存在本地：Windows 桌面为 `%APPDATA%\\LanStock`，Linux 桌面为 `~/.config/LanStock`，Android 为应用私有 WebView 存储。团队服务器模式下库存集中保存在服务器、本地仅保留缓存。卸载/清理应用数据前请在“数据中心”导出完整备份。',
-    '- 多格式库存导入：兼容了更多格式的库存记录导入。除常规 CSV / Excel / LanStock JSON 外，支持 components / inventory_items / storage_locations 多表库存备份及已展平的衍生格式；按物料 ID 与库位 ID 关联并展开为库存记录，规格参数写入备注。缺少库存单价时按 0 处理并提示。',
-    '- 默认身份：首次启动的默认设备名与操作人名称自动读取当前设备名与系统用户名（桌面独立版、本机回环访问的 Web 与 Android 独立版），可在「设置」中修改；远程浏览器无法读取系统账号时回退到浏览器平台名称与“我”。',
-    '- Android 外部链接：在独立应用中点击 GitHub App 安装、OAuth 帮助/授权页、访问令牌创建与仓库等外部链接时，直接通过系统浏览器打开，不在应用 WebView 内加载。',
-    '- 移动端安全区：Android 顶栏、页面内容、Toast、抽屉与底部导航自动避让系统状态栏 / 通知栏和手势导航区域，避免顶部内容被系统区域遮挡。',
-    '- 主题与关于：内置森林绿、海湾蓝、紫罗兰、赤陶橙四套主题配色，支持浅色、深色与跟随系统显示模式；偏好仅保存在当前设备。新增「关于 LanStock」页面，展示版本、核心能力、技术栈与数据隐私说明。',
-    '- 元件分类与标签打印：元件分类标签直接采用立创商城原始类目名称（缺失时回退推断）；标签打印采用 A4 双列 95 × 40 mm 版式，支持 Web / 桌面打印预览与 Android 系统打印服务（可另存为 PDF），长类目自动换行。',
+    '- 立创资料补全：入库、订单导入、立创搜索与手动入库、库存导入都会自动补全立创主图、规格参数、类目、品牌、封装、描述、数据手册与商品链接；库存页可随时主动「补全立创信息」，应用空闲时也会在后台自动补全缺失资料（跳过演示数据与已归档条目）。已有参数值优先保留，详情查询失败不影响入库。',
+    '- 立创价格与零单价保护：库存导入、后台与主动补全只对库存单价为 0 的条目按库存数量匹配立创阶梯价，导入行或现有库存已有非 0 单价时绝不查询、不导入、不覆盖；价格接口限流时自动等待，可跳过剩余价格。',
+    '- 成本调整流水：价格补全不改变库存数量，而是写入数量变动为 0 的「调价」成本调整流水并汇总为可撤销的「立创价格补全」调整单；撤销后恢复补全前均价，成本调整随流水同步重放。',
+    '- 完整文本同步：全部物料文本字段（规格参数、成本 / 库存估值、备注、主图地址、图标偏好等）随库存立即同步；合并后库存数量与移动加权成本由流水重放，两端一致。',
+    '- 立创主图空闲同步：主图图片在空闲时缓存到本机，离线刷新仍可显示；Git 模式保存为私有仓库 lanstock-images/ 下的独立资产文件，团队服务器模式保存到存储目录 images/ 并经 /api/storage/assets/:id 同步，不混入库存文本快照、不阻塞文本同步。',
+    '- 多格式库存导入与跨端体验：兼容 components / inventory_items / storage_locations 多表库存备份及已展平衍生格式；支持四套主题与深色模式、关于页面、立创原始类目标签与跨端标签打印、Android 系统浏览器外链与安全区避让，以及自动读取设备名与操作人名称。',
     '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令。发布构建内置公开的 OAuth Client ID：GitHub 使用仅申请 Contents 读写、Repository creation 读写与 Metadata 只读的 GitHub App（仅能访问安装时选择的仓库，过期令牌自动续期）；GitLab OAuth 仍使用账号级的 `api` scope，需要按项目最小权限时可改用 Fine-grained PAT。远端同步文件使用 AES-256-GCM 端到端加密。也可将库存集中保存在自定义 LanStock 团队服务器（访问令牌保护，不启用端到端加密），详见源码仓库 `docs/USER_GUIDE.md`。',
     '- 分发与更新：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架、商业桌面签名或自动更新。',
     '- 完整说明、构建方法与已知限制见源码仓库 `docs/RELEASE.md`。',
