@@ -4,9 +4,12 @@ import { createFakeGitRemote, type FakeGitRemote } from './fakeGit';
 
 const PASS = 'lanstock-sync-pass-2026';
 const IMAGE_URL =
-  'https://alimg.szlcsc.com/upload/public/product/middle/20261229/e2e-main.svg';
-const IMAGE_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#2e7d32"/></svg>';
+  'https://alimg.szlcsc.com/upload/public/product/middle/20261229/e2e-main.png';
+// 与真实立创图片代理的位图白名单保持一致，避免测试依赖已拒绝的 SVG。
+const IMAGE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64'
+);
 
 function makeProduct() {
   return {
@@ -39,7 +42,7 @@ function fulfillJson(route: Route, body: unknown) {
 }
 
 function fulfillImage(route: Route) {
-  return route.fulfill({ status: 200, contentType: 'image/svg+xml', body: IMAGE_SVG });
+  return route.fulfill({ status: 200, contentType: 'image/png', body: IMAGE_PNG });
 }
 
 async function mockDetail(page: Page) {
@@ -162,13 +165,13 @@ test.describe('文本完整同步与立创主图空闲同步', () => {
       format: 'lanstock-image',
       version: 1,
       url: IMAGE_URL,
-      contentType: 'image/svg+xml'
+      contentType: 'image/png'
     });
-    expect(asset.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/);
+    expect(asset.dataUrl).toMatch(/^data:image\/png;base64,/);
     expect(remote.state.assetPutCalls).toBe(1);
     // 文本同步文件仍是加密快照，不混入图片二进制
     expect(remote.state.content).toContain('"encrypted":true');
-    expect(remote.state.content).not.toContain('data:image/svg+xml');
+    expect(remote.state.content).not.toContain('data:image/png');
 
     // A：手动同步文本（参数、成本、库存、主图地址等）
     await pageA.goto('/sync');
@@ -188,7 +191,7 @@ test.describe('文本完整同步与立创主图空闲同步', () => {
     await expect(rowB).toContainText('¥20.00');
     await expect(rowB.locator('.stock-cell-top strong')).toContainText('10');
     await expect(rowB.locator('.cell-category')).toHaveText('555定时器/计时器');
-    await expect(rowB.locator('.item-glyph img')).toHaveAttribute('src', /^data:image\/svg\+xml;base64,/, {
+    await expect(rowB.locator('.item-glyph img')).toHaveAttribute('src', /^data:image\/png;base64,/, {
       timeout: 25_000
     });
 
@@ -211,7 +214,7 @@ test.describe('文本完整同步与立创主图空闲同步', () => {
     await expect(pageB.locator('.inventory-row')).toHaveCount(1);
     await expect(pageB.locator('.inventory-row .item-glyph img')).toHaveAttribute(
       'src',
-      /^data:image\/svg\+xml;base64,/,
+      /^data:image\/png;base64,/,
       { timeout: 20_000 }
     );
 
@@ -239,7 +242,7 @@ test.describe('文本完整同步与立创主图空闲同步', () => {
     const drawer = page.locator('.drawer-panel');
     await expect(drawer.locator('.item-drawer-hero .item-glyph img')).toHaveAttribute(
       'src',
-      /^data:image\/svg\+xml;base64,/,
+      /^data:image\/png;base64,/,
       { timeout: 20_000 }
     );
     expect(proxyCalls).toBeGreaterThan(0);
@@ -254,7 +257,7 @@ test.describe('文本完整同步与立创主图空闲同步', () => {
     await expect(page.locator('.inventory-row')).toHaveCount(1);
     await expect(page.locator('.inventory-row .item-glyph img')).toHaveAttribute(
       'src',
-      /^data:image\/svg\+xml;base64,/,
+      /^data:image\/png;base64,/,
       { timeout: 20_000 }
     );
   });

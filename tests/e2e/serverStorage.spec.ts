@@ -9,9 +9,12 @@ import { closeDrawer, manualInbound } from './helpers';
 
 const TOKEN = 'lanstock-e2e-team-storage-token-2026';
 const SERVER_NAME = 'E2E 团队库存';
-const SYNC_IMAGE_URL = 'https://alimg.szlcsc.com/upload/public/product/middle/20261229/team-e2e.svg';
-const SYNC_IMAGE_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#1565c0"/></svg>';
+// 团队服务器只接受位图白名单：这里使用合法的 1×1 PNG，而不是会被 400 拒绝的 SVG。
+const SYNC_IMAGE_URL = 'https://alimg.szlcsc.com/upload/public/product/middle/20261229/team-e2e.png';
+const SYNC_IMAGE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64'
+);
 const SYNC_PRODUCT = {
   lcscCode: 'C7593',
   mpn: 'NE555DR',
@@ -296,7 +299,7 @@ test.describe('团队服务器集中存储', () => {
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ item: SYNC_PRODUCT }) })
     );
     const serveImage = (route: import('@playwright/test').Route) =>
-      route.fulfill({ status: 200, contentType: 'image/svg+xml', body: SYNC_IMAGE_SVG });
+      route.fulfill({ status: 200, contentType: 'image/png', body: SYNC_IMAGE_PNG });
     await pageA.route('https://alimg.szlcsc.com/**', serveImage);
     await pageA.route('**/api/lcsc/image**', serveImage);
     await connectTeamServer(pageA);
@@ -336,9 +339,9 @@ test.describe('团队服务器集中存储', () => {
     expect(asset).toMatchObject({
       format: 'lanstock-image',
       url: SYNC_IMAGE_URL,
-      contentType: 'image/svg+xml'
+      contentType: 'image/png'
     });
-    expect(asset.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/);
+    expect(asset.dataUrl).toMatch(/^data:image\/png;base64,/);
 
     // 文本数据（含参数、成本、库存价值）也自动保存到团队快照
     await expect
@@ -377,7 +380,7 @@ test.describe('团队服务器集中存储', () => {
     await expect(row).toContainText('TEAM-IMG-NE555');
     await expect(row).toContainText('¥3.00');
     await expect(row).toContainText('¥12.00');
-    await expect(row.locator('.item-glyph img')).toHaveAttribute('src', /^data:image\/svg\+xml;base64,/, {
+    await expect(row.locator('.item-glyph img')).toHaveAttribute('src', /^data:image\/png;base64,/, {
       timeout: 25_000
     });
     await row.locator('.item-mpn-btn').click();
