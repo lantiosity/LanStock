@@ -73,16 +73,6 @@ function formBody(call: RecordedCall): URLSearchParams {
   return new URLSearchParams(call.body ?? '');
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 function base64(text: string): string {
   return Buffer.from(text, 'utf8').toString('base64');
 }
@@ -344,6 +334,7 @@ describe('GitHub provider', () => {
     expect(calls[0].url).toContain('%E5%90%8C%E6%AD%A5%20%E6%95%B0%E6%8D%AE.json');
     expect(calls[0].body).toBeUndefined();
     expect(calls[0].headers['authorization']).toBe(`Bearer ${GH_TOKEN}`);
+    expect(calls[0].headers['accept']).toBe('application/vnd.github+json');
   });
 
   it('getFile：嵌套目录逐段编码、ref 使用仓库分支并做 URL 编码', async () => {
@@ -374,6 +365,252 @@ describe('GitHub provider', () => {
     const { git } = gitWith(() => jsonResponse({ content: '', sha: 'empty-sha', encoding: 'base64' }));
     const result = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'empty.json' });
     expect(result.file).toEqual({ exists: true, content: '', version: 'empty-sha', revision: 'empty-sha' });
+  });
+
+  it.each([
+    ['encoding:none 且 content 为空', { type: 'file', name: 'sync.json', path: 'lanstock/sync.json', sha: 'large-file-sha', size: 1_500_000, encoding: 'none', content: '' }],
+    ['响应缺少 content 字段', { type: 'file', name: 'sync.json', path: 'lanstock/sync.json', sha: 'large-file-sha', size: 1_500_000 }]
+  ])('getFile：大文件（模拟 >1MB，%s）回退 raw 并保留 sha，读取得到原始同步 JSON', async (_label, envelope) => {
+    const largeText = JSON.stringify(
+      { schemaVersion: 1, generatedAt: '2026-12-28T00:00:00.000Z', items: [{ id: 'sku-1', name: '10kΩ 电阻' }], blob: 'x'.repeat(4096) },
+      null,
+      2
+    );
+    const { git, calls } = gitWith((call) => {
+      if (call.headers['accept'] === 'application/vnd.github.raw+json') {
+        return textResponse(largeText, 200, 'application/vnd.github.raw+json; charset=utf-8');
+      }
+      return jsonResponse(envelope);
+    });
+
+    const result = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+
+    expect(result).toEqual({
+      file: { exists: true, content: largeText, version: 'large-file-sha', revision: 'large-file-sha' }
+    });
+    expect(JSON.parse(result.file.content ?? '')).toEqual(JSON.parse(largeText));
+    expect(calls).toHaveLength(2);
+    expect(calls[0].method).toBe('GET');
+    expect(calls[0].headers['accept']).toBe('application/vnd.github+json');
+    expect(calls[1].method).toBe('GET');
+    expect(calls[1].url).toBe(calls[0].url);
+    expect(calls[1].headers['accept']).toBe('application/vnd.github.raw+json');
+    expect(calls[1].headers['authorization']).toBe(`Bearer ${GH_TOKEN}`);
+    expect(calls[1].headers['x-github-api-version']).toBe('2022-11-28');
+    expect(calls[1].body).toBeUndefined();
+  });
+
+  it.each([
+    ['403', 403],
+    ['415', 415]
+  ])('getFile：大文件 JSON 响应 %s 时回退 raw，并用 object 媒体类型补取 sha', async (_label, status) => {
+    const largeText = '{"schemaVersion":1,"generatedAt":"2026-12-28T00:00:00.000Z","note":"中文 ✓"}';
+    const { git, calls } = gitWith((call) => {
+      const accept = call.headers['accept'];
+      if (accept === 'application/vnd.github.raw+json') {
+        return textResponse(largeText, 200, 'application/vnd.github.raw+json; charset=utf-8');
+      }
+      if (accept === 'application/vnd.github.object+json') {
+        return jsonResponse({
+          type: 'file',
+          name: 'sync.json',
+          path: 'lanstock/sync.json',
+          sha: 'object-sha',
+          size: 1_500_000,
+          encoding: 'none',
+          content: ''
+        });
+      }
+      return jsonResponse({ message: 'This API returns blobs up to 1 MB in size. Use a different media type.' }, status);
+    });
+
+    const result = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+
+    expect(result).toEqual({
+      file: { exists: true, content: largeText, version: 'object-sha', revision: 'object-sha' }
+    });
+    expect(calls.map((call) => call.headers['accept'])).toEqual([
+      'application/vnd.github+json',
+      'application/vnd.github.raw+json',
+      'application/vnd.github.object+json'
+    ]);
+    expect(calls.every((call) => call.method === 'GET')).toBe(true);
+    expect(calls.every((call) => call.url === calls[0].url)).toBe(true);
+    expect(calls.every((call) => call.headers['authorization'] === `Bearer ${GH_TOKEN}`)).toBe(true);
+  });
+
+  it('getFile：raw 回退成功但 object 元数据补取失败时仍返回正文（version / revision 为 null）', async () => {
+    const largeText = '{"schemaVersion":1}';
+    const { git, calls } = gitWith((call) => {
+      const accept = call.headers['accept'];
+      if (accept === 'application/vnd.github.raw+json') {
+        return textResponse(largeText, 200, 'application/vnd.github.raw+json; charset=utf-8');
+      }
+      if (accept === 'application/vnd.github.object+json') {
+        return jsonResponse({ message: 'Unsupported media type' }, 415);
+      }
+      return jsonResponse({ message: 'File is too large for JSON response' }, 403);
+    });
+
+    const result = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+
+    expect(result).toEqual({ file: { exists: true, content: largeText, version: null, revision: null } });
+    expect(calls).toHaveLength(3);
+  });
+
+  it.each([
+    [403, 403, 'FORBIDDEN'],
+    [429, 429, 'RATE_LIMIT'],
+    [500, 502, 'UPSTREAM']
+  ] as const)(
+    'getFile：JSON 403 后 raw 回退失败（上游 %s）映射为 %s %s，且不泄露令牌',
+    async (upstream, status, code) => {
+      const detail = `raw rejected token=${GH_TOKEN}&x=1 (Bearer ${GH_TOKEN})`;
+      const { git, calls } = gitWith((call) =>
+        call.headers['accept'] === 'application/vnd.github.raw+json'
+          ? jsonResponse({ message: detail }, upstream)
+          : jsonResponse({ message: 'File is too large for JSON response' }, 403)
+      );
+
+      const error = await catchGitError(() =>
+        git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' })
+      );
+
+      expect(error).toBeInstanceOf(GitServiceError);
+      expect(error.status).toBe(status);
+      expect(error.code).toBe(code);
+      expect(error.message).toContain('GitHub');
+      expect(error.message).toMatch(/[\u4e00-\u9fa5]/);
+      expect(error.message).not.toContain(GH_TOKEN);
+      expect(String(error)).not.toContain(GH_TOKEN);
+      expect(JSON.stringify(error)).not.toContain(GH_TOKEN);
+      expect(calls.map((call) => call.headers['accept'])).toEqual([
+        'application/vnd.github+json',
+        'application/vnd.github.raw+json'
+      ]);
+    }
+  );
+
+  it('getFile：JSON 401 等非大小相关错误不触发 raw 回退，只请求一次并正常脱敏', async () => {
+    const { git, calls } = gitWith(() => jsonResponse({ message: `Bad credentials token=${GH_TOKEN}` }, 401));
+
+    const error = await catchGitError(() =>
+      git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' })
+    );
+
+    expect(error.status).toBe(401);
+    expect(error.code).toBe('AUTH');
+    expect(error.message).not.toContain(GH_TOKEN);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].headers['accept']).toBe('application/vnd.github+json');
+  });
+
+  it('getFile：raw 请求若仍返回 JSON 信封，则解码其中的 Base64 正文，不把信封或 Base64 文本当文件内容', async () => {
+    const { git, calls } = gitWith((call) => {
+      if (call.headers['accept'] === 'application/vnd.github.raw+json') {
+        return jsonResponse({
+          type: 'file',
+          name: 'sync.json',
+          path: 'lanstock/sync.json',
+          sha: 'envelope-sha',
+          size: SAMPLE_TEXT.length,
+          encoding: 'base64',
+          content: wrapBase64(SAMPLE_B64)
+        });
+      }
+      return jsonResponse({
+        type: 'file',
+        name: 'sync.json',
+        path: 'lanstock/sync.json',
+        sha: 'large-file-sha',
+        size: 1_500_000,
+        encoding: 'none',
+        content: ''
+      });
+    });
+
+    const result = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+
+    expect(result.file).toEqual({
+      exists: true,
+      content: SAMPLE_TEXT,
+      version: 'envelope-sha',
+      revision: 'envelope-sha'
+    });
+    expect(result.file.content).not.toBe(SAMPLE_B64);
+    expect(result.file.content).not.toContain('"content"');
+    expect(calls).toHaveLength(2);
+  });
+
+  it('getFile：raw 请求仍返回无正文的 JSON 信封时报 502 数据格式异常，不把信封 JSON 当文件正文', async () => {
+    const envelope = {
+      type: 'file',
+      name: 'sync.json',
+      path: 'lanstock/sync.json',
+      sha: 'large-file-sha',
+      size: 1_500_000,
+      encoding: 'none',
+      content: ''
+    };
+    const { git, calls } = gitWith((call) =>
+      jsonResponse(call.headers['accept'] === 'application/vnd.github.raw+json' ? { ...envelope, sha: 'raw-sha' } : envelope)
+    );
+
+    const error = await catchGitError(() =>
+      git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' })
+    );
+
+    expect(error).toBeInstanceOf(GitServiceError);
+    expect(error.status).toBe(502);
+    expect(error.code).toBe('UPSTREAM');
+    expect(error.message).toContain('返回的数据格式异常');
+    expect(calls).toHaveLength(2);
+  });
+
+  it('getFile 大文件 raw 回退保留的 sha 可直接用于 putFile 更新', async () => {
+    const largeText = '{"schemaVersion":1,"items":[{"id":"sku-1"}]}';
+    const { git, calls } = gitWith((call) => {
+      if (call.method === 'PUT') {
+        return jsonResponse({ content: { sha: 'next-sha' }, commit: { sha: 'commit-sha' } });
+      }
+      if (call.headers['accept'] === 'application/vnd.github.raw+json') {
+        return textResponse(largeText, 200, 'application/vnd.github.raw+json; charset=utf-8');
+      }
+      return jsonResponse({
+        type: 'file',
+        name: 'sync.json',
+        path: 'lanstock/sync.json',
+        sha: 'large-file-sha',
+        size: 1_500_000,
+        encoding: 'none',
+        content: ''
+      });
+    });
+
+    const read = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+    expect(JSON.parse(read.file.content ?? '')).toEqual(JSON.parse(largeText));
+    expect(read.file.version).toBe('large-file-sha');
+
+    const put = await git.putFile({
+      provider: 'github',
+      token: GH_TOKEN,
+      repo: ghRepo,
+      path: 'lanstock/sync.json',
+      message: 'sync: update large file',
+      contentBase64: UPLOAD_B64,
+      version: read.file.version,
+      revision: read.file.revision
+    });
+
+    expect(put).toEqual({ version: 'next-sha', revision: 'next-sha', commit: 'commit-sha' });
+    expect(calls).toHaveLength(3);
+    expect(calls[2].method).toBe('PUT');
+    expect(parseJsonBody(calls[2])).toMatchObject({
+      message: 'sync: update large file',
+      content: UPLOAD_B64,
+      branch: 'main',
+      sha: 'large-file-sha'
+    });
   });
 
   it('putFile（新建）：PUT contents/{path}，JSON 体不含 sha；返回 content.sha 作为 version/revision', async () => {
@@ -1068,6 +1305,7 @@ describe('GitLab provider', () => {
     expect(body).toEqual({
       branch: 'main',
       content: UPLOAD_B64,
+      encoding: 'base64',
       commit_message: 'sync: first upload'
     });
     expect('last_commit_id' in body).toBe(false);
@@ -1092,6 +1330,7 @@ describe('GitLab provider', () => {
     expect(body).toMatchObject({
       branch: 'main',
       content: UPLOAD_B64,
+      encoding: 'base64',
       commit_message: 'sync: from device',
       author_name: '办公室工作站',
       author_email: 'lanstock+ws-01@lanstock.local'
@@ -1120,6 +1359,7 @@ describe('GitLab provider', () => {
     expect(parseJsonBody(calls[0])).toEqual({
       branch: 'main',
       content: UPLOAD_B64,
+      encoding: 'base64',
       commit_message: 'sync: update',
       last_commit_id: 'old-last-commit-id'
     });
@@ -1144,9 +1384,116 @@ describe('GitLab provider', () => {
 
     expect(calls[0].method).toBe('PUT');
     const body = parseJsonBody(calls[0]);
-    expect(body).toEqual({ branch: 'main', content: UPLOAD_B64, commit_message: 'sync: update' });
+    expect(body).toEqual({ branch: 'main', content: UPLOAD_B64, encoding: 'base64', commit_message: 'sync: update' });
     expect('last_commit_id' in body).toBe(false);
     expect(result).toEqual({ version: 'old-blob-id', revision: null, commit: null });
+  });
+
+  it('putFile → getFile 往返：创建与更新均声明 encoding:base64，读取解码一次得到原始同步 JSON', async () => {
+    type StoredFile = { text: string; blobId: string; commitId: string; lastCommitId: string };
+    const store: { current: StoredFile | null } = { current: null };
+    let seq = 0;
+
+    const handler = (call: RecordedCall): Response => {
+      if (call.method === 'POST' || call.method === 'PUT') {
+        const body = parseJsonBody(call);
+        // 模拟 GitLab Repository Files API：未声明 encoding 时默认按 text 存储（Base64 文本会被原样存下）。
+        const storedText =
+          body.encoding === 'base64' ? Buffer.from(body.content, 'base64').toString('utf8') : String(body.content);
+        seq += 1;
+        store.current = {
+          text: storedText,
+          blobId: `blob-${seq}`,
+          commitId: `commit-${seq}`,
+          lastCommitId: `last-commit-${seq}`
+        };
+        return jsonResponse(
+          {
+            file_path: 'lanstock/sync.json',
+            branch: 'main',
+            blob_id: store.current.blobId,
+            commit_id: store.current.commitId,
+            last_commit_id: store.current.lastCommitId
+          },
+          call.method === 'POST' ? 201 : 200
+        );
+      }
+
+      const current = store.current;
+      if (!current) return jsonResponse({ message: '404 File Not Found' }, 404);
+      // 模拟 GitLab 读取接口：默认返回 Base64 编码的已存储内容。
+      return jsonResponse({
+        file_name: 'sync.json',
+        file_path: 'lanstock/sync.json',
+        encoding: 'base64',
+        content: wrapBase64(Buffer.from(current.text, 'utf8').toString('base64')),
+        blob_id: current.blobId,
+        last_commit_id: current.lastCommitId,
+        commit_id: current.commitId
+      });
+    };
+
+    const { git, calls } = gitWith(handler);
+
+    // 首次上传（POST）
+    const created = await git.putFile({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: gitlabRepo,
+      path: 'lanstock/sync.json',
+      message: 'sync: first upload',
+      contentBase64: UPLOAD_B64
+    });
+    expect(created).toEqual({ version: 'blob-1', revision: 'last-commit-1', commit: 'commit-1' });
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].url).toBe('https://gitlab.com/api/v4/projects/4242/repository/files/lanstock%2Fsync.json');
+    expect(parseJsonBody(calls[0]).encoding).toBe('base64');
+
+    const firstRead = await git.getFile({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: gitlabRepo,
+      path: 'lanstock/sync.json'
+    });
+    expect(firstRead.file.exists).toBe(true);
+    expect(firstRead.file.content).toBe(UPLOAD_TEXT);
+    expect(() => JSON.parse(firstRead.file.content ?? '')).not.toThrow();
+    expect(JSON.parse(firstRead.file.content ?? '')).toEqual(JSON.parse(UPLOAD_TEXT));
+    expect(firstRead.file).toMatchObject({ version: 'blob-1', revision: 'last-commit-1' });
+
+    // 再次上传（PUT，带 last_commit_id）
+    const nextText = JSON.stringify({
+      schemaVersion: 1,
+      generatedAt: '2026-12-29T00:00:00.000Z',
+      items: [{ id: 'sku-1', quantity: 2 }]
+    });
+    const updated = await git.putFile({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: gitlabRepo,
+      path: 'lanstock/sync.json',
+      message: 'sync: update',
+      contentBase64: base64(nextText),
+      version: firstRead.file.version,
+      revision: firstRead.file.revision
+    });
+    expect(updated).toEqual({ version: 'blob-2', revision: 'last-commit-2', commit: 'commit-2' });
+    const putCall = calls[2];
+    expect(putCall.method).toBe('PUT');
+    const putBody = parseJsonBody(putCall);
+    expect(putBody.encoding).toBe('base64');
+    expect(putBody.last_commit_id).toBe('last-commit-1');
+
+    const secondRead = await git.getFile({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: gitlabRepo,
+      path: 'lanstock/sync.json'
+    });
+    expect(secondRead.file.content).toBe(nextText);
+    expect(JSON.parse(secondRead.file.content ?? '')).toEqual(JSON.parse(nextText));
+    expect(secondRead.file).toMatchObject({ version: 'blob-2', revision: 'last-commit-2' });
+    expect(calls).toHaveLength(4);
   });
 
   it.each([

@@ -372,6 +372,8 @@ interface GitHttpResult {
   status: number;
   ok: boolean;
   data: unknown;
+  /** 上游响应原文（用于 raw 文件内容等非 JSON 响应） */
+  raw: string;
   /** 已脱敏、截断的上游错误信息（仅非 2xx 时非空） */
   message: string;
 }
@@ -460,7 +462,7 @@ async function callGitApi(
 
     const ok = response.status >= 200 && response.status < 300;
     const message = ok ? '' : truncate(redactGitSecrets(extractGitErrorMessage(raw), token), 280);
-    return { status: response.status, ok, data, message };
+    return { status: response.status, ok, data, raw, message };
   })();
 
   try {
@@ -472,12 +474,16 @@ async function callGitApi(
 
 type ConflictDetector = (res: GitHttpResult) => string | null;
 
+function upstreamFormatError(provider: GitProviderId): GitServiceError {
+  return new GitServiceError(502, 'UPSTREAM', `${GIT_PROVIDER_NAMES[provider]} 返回的数据格式异常，请稍后重试`);
+}
+
 /** 2xx 返回 JSON 对象；非 2xx 先看是否满足冲突条件，否则按统一规则映射。 */
 function ensureOk(provider: GitProviderId, res: GitHttpResult, detectConflict?: ConflictDetector): Record<string, unknown> {
   if (res.ok) {
     const obj = asRecord(res.data);
     if (!obj) {
-      throw new GitServiceError(502, 'UPSTREAM', `${GIT_PROVIDER_NAMES[provider]} 返回的数据格式异常，请稍后重试`);
+      throw upstreamFormatError(provider);
     }
     return obj;
   }
@@ -488,11 +494,15 @@ function ensureOk(provider: GitProviderId, res: GitHttpResult, detectConflict?: 
 
 /* ------------------------------ 各平台请求头 ------------------------------ */
 
-function githubHeaders(token: string, jsonBody = false): Record<string, string> {
+const GITHUB_JSON_ACCEPT = 'application/vnd.github+json';
+const GITHUB_RAW_ACCEPT = 'application/vnd.github.raw+json';
+const GITHUB_OBJECT_ACCEPT = 'application/vnd.github.object+json';
+
+function githubHeaders(token: string, jsonBody = false, accept = GITHUB_JSON_ACCEPT): Record<string, string> {
   return {
     'User-Agent': GIT_USER_AGENT,
     Authorization: `Bearer ${token}`,
-    Accept: 'application/vnd.github+json',
+    Accept: accept,
     'X-GitHub-Api-Version': '2022-11-28',
     ...(jsonBody ? { 'Content-Type': 'application/json' } : {})
   };
@@ -762,6 +772,30 @@ async function getRepository(ctx: GitContext, rawReq: unknown): Promise<GitGetRe
 
 const MISSING_FILE: GitFileInfo = { exists: false, content: null, version: null, revision: null };
 
+/** GitHub Contents API 在 JSON 中正常返回正文时会带 base64 内容；大文件则返回 encoding:"none" 且 content 为空。 */
+function githubContentsBase64(data: Record<string, unknown>): string | null {
+  const content = data.content;
+  if (typeof content !== 'string') return null;
+  const encoding = text(data.encoding).trim().toLowerCase();
+  if (encoding && encoding !== 'base64') return null;
+  // 空正文且 size > 0 时视为上游未返回正文（大文件），而不是空文件；兼容未声明 encoding 的响应。
+  if (content === '') {
+    const size = typeof data.size === 'number' && Number.isFinite(data.size) ? data.size : 0;
+    if (size > 0) return null;
+  }
+  return content;
+}
+
+/** 判断是否为 GitHub Contents API 的 JSON 文件信封，避免把信封（或其中的 Base64 字段）误当文件正文。 */
+function isGitHubContentsEnvelope(data: Record<string, unknown>): boolean {
+  return (
+    typeof data.sha === 'string' &&
+    typeof data.type === 'string' &&
+    (typeof data.name === 'string' || typeof data.path === 'string') &&
+    ('content' in data || 'encoding' in data)
+  );
+}
+
 async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitGetFileResponse> {
   const req = requireObject(rawReq);
   const provider = normalizeProvider(req.provider);
@@ -774,9 +808,52 @@ async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitG
     const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}?ref=${encodeURIComponent(repo.branch)}`;
     const res = await callGitApi(ctx, provider, token, { method: 'GET', url, headers: githubHeaders(token) });
     if (res.status === 404) return { file: { ...MISSING_FILE } };
-    const data = ensureOk(provider, res);
-    const sha = text(data.sha).trim() || null;
-    return { file: { exists: true, content: decodeBase64Utf8(data.content), version: sha, revision: sha } };
+
+    let version: string | null = null;
+    if (res.ok) {
+      const data = ensureOk(provider, res);
+      const base64 = githubContentsBase64(data);
+      version = text(data.sha).trim() || null;
+      if (base64 !== null) {
+        return { file: { exists: true, content: decodeBase64Utf8(base64), version, revision: version } };
+      }
+      // 正文未随 JSON 返回（>1MB 的 GitHub 大文件）：保留 sha，改用 raw 媒体类型重试读取。
+    } else if (res.status !== 403 && res.status !== 415) {
+      throw mapGitHttpStatus(provider, res.status, res.message);
+    }
+
+    const rawRes = await callGitApi(ctx, provider, token, {
+      method: 'GET',
+      url,
+      headers: githubHeaders(token, false, GITHUB_RAW_ACCEPT)
+    });
+    if (rawRes.status === 404) return { file: { ...MISSING_FILE } };
+    if (!rawRes.ok) throw mapGitHttpStatus(provider, rawRes.status, rawRes.message);
+
+    const rawData = asRecord(rawRes.data);
+    if (rawData && isGitHubContentsEnvelope(rawData)) {
+      // 上游忽略了 raw Accept，仍返回 JSON 信封：只接受可解码的 Base64 正文，绝不把信封 JSON 当文件正文。
+      const base64 = githubContentsBase64(rawData);
+      if (base64 === null) throw upstreamFormatError(provider);
+      version = text(rawData.sha).trim() || version;
+      return { file: { exists: true, content: decodeBase64Utf8(base64), version, revision: version } };
+    }
+
+    if (!version) {
+      // JSON 因大小 / 媒体类型被拒时未携带 sha：尝试用 object 媒体类型补取元数据。
+      // 补取失败不影响正文读取，仅 version / revision 为 null。
+      const metaRes = await callGitApi(ctx, provider, token, {
+        method: 'GET',
+        url,
+        headers: githubHeaders(token, false, GITHUB_OBJECT_ACCEPT)
+      });
+      if (metaRes.ok) {
+        const metaData = asRecord(metaRes.data);
+        version = (metaData && text(metaData.sha).trim()) || null;
+      }
+    }
+
+    return { file: { exists: true, content: rawRes.raw, version, revision: version } };
   }
 
   if (provider === 'gitee') {
@@ -874,7 +951,7 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
   }
 
   const url = `${base}/projects/${encodeURIComponent(gitlabProjectRef(repo))}/repository/files/${encodeURIComponent(filePath)}`;
-  const body: Record<string, unknown> = { branch: repo.branch, content, commit_message: message };
+  const body: Record<string, unknown> = { branch: repo.branch, content, encoding: 'base64', commit_message: message };
   if (revision) body.last_commit_id = revision;
   if (identity) {
     // GitLab 文件 API 只支持自定义作者；提交者仍由令牌账号决定。
