@@ -6,16 +6,22 @@ import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:c
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import yauzl from 'yauzl';
 import { extract as tarExtract } from 'tar-stream';
-import type { AppUpdateAsset, AppUpdateRelease, AppUpdateSource } from '../shared/contracts';
-import { getUpdateAssetSources, probeUpdateSources } from '../shared/update';
-import type { UpdateAdapter, UpdateProgressCallback } from '../server/update';
+import type { AppUpdateAsset, AppUpdateSource, AppUpdateStatus } from '../shared/contracts';
+import { UPDATE_GITHUB_MIRROR_PREFIXES, getUpdateAssetSources, probeUpdateSources } from '../shared/update';
+import type { UpdateAdapter, UpdateController, UpdateProgressCallback } from '../server/update';
 
 const MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024;
+/** 单个更新包允许下载的绝对上限（512 MiB）；资产声明了大小（>0）时还会以该大小作为更严格的上限。 */
+export const MAX_UPDATE_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+const MAX_UPDATE_REDIRECTS = 5;
+const INSTALL_ERROR_LOG_NAME = 'last-install-error.log';
+const INSTALL_ERROR_MAX_CHARS = 1000;
+const SEVEN_ZIP_STDERR_TAIL_CHARS = 8192;
 
 export type DesktopUpdateSpawn = (
   command: string,
@@ -36,6 +42,11 @@ export type DesktopUpdateAdapterOptions = {
   sevenZipPath?: string;
 };
 
+export type DownloadUpdateAssetOptions = {
+  /** 仅用于测试或特殊场景覆盖单次下载上限；生产环境使用 512 MiB 绝对上限。 */
+  maxBytes?: number;
+};
+
 export function sha256File(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -46,50 +57,116 @@ export function sha256File(filePath: string): Promise<string> {
   });
 }
 
+/** 重定向目标主机白名单：官方 GitHub / Gitee 及其 CDN，以及内置镜像主机（仅 HTTPS）。 */
+function isAllowedUpdateRedirectHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === 'github.com' || host === 'gitee.com') return true;
+  // GitHub Release 资产 CDN（release-assets.githubusercontent.com / objects.githubusercontent.com）
+  if (host.endsWith('.githubusercontent.com')) return true;
+  // Gitee 附件 CDN（foruda.gitee.com 等子域）
+  if (host.endsWith('.gitee.com')) return true;
+  return UPDATE_GITHUB_MIRROR_PREFIXES.some((prefix) => {
+    try {
+      return new URL(prefix).hostname.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * 逐跳请求更新源：禁用自动重定向，每一跳都必须是 HTTPS 且落在允许的主机白名单内，
+ * 限制最大跳数，缺失 Location 直接拒绝，避免开放重定向把下载引向任意主机。
+ */
+async function fetchUpdateResponse(
+  source: AppUpdateSource,
+  fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
+  signal: AbortSignal
+): Promise<Response> {
+  let currentUrl = source.url;
+  let redirects = 0;
+  for (;;) {
+    let response: Response;
+    try {
+      response = await fetchImpl(currentUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/octet-stream', 'User-Agent': 'LanStock-Updater' },
+        redirect: 'manual',
+        signal
+      });
+    } catch (error) {
+      if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw new Error('更新包下载已取消', { cause: error });
+      }
+      throw new Error('无法连接更新服务器，请检查网络后重试', { cause: error });
+    }
+    if (response.status < 300 || response.status >= 400) return response;
+    const location = response.headers.get('location');
+    await response.body?.cancel().catch(() => undefined);
+    if (!location) throw new Error('更新源重定向缺少目标地址');
+    if (redirects >= MAX_UPDATE_REDIRECTS) throw new Error('更新源重定向次数过多');
+    let target: URL;
+    try {
+      target = new URL(location, currentUrl);
+    } catch {
+      throw new Error('更新源重定向地址无效');
+    }
+    if (target.protocol !== 'https:') throw new Error('更新源重定向地址必须使用 HTTPS');
+    if (target.username || target.password) throw new Error('更新源重定向地址不合法');
+    if (!isAllowedUpdateRedirectHost(target.hostname)) throw new Error('更新源重定向到不受信任的主机');
+    redirects += 1;
+    currentUrl = target.toString();
+  }
+}
+
 async function downloadUpdateFromSource(
   asset: AppUpdateAsset,
   source: AppUpdateSource,
   destination: string,
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
   onProgress: UpdateProgressCallback,
-  signal: AbortSignal
+  signal: AbortSignal,
+  maxBytes: number
 ): Promise<void> {
-  let response: Response;
-  try {
-    response = await fetchImpl(source.url, {
-      method: 'GET',
-      headers: { Accept: 'application/octet-stream', 'User-Agent': 'LanStock-Updater' },
-      redirect: 'follow',
-      signal
-    });
-  } catch (error) {
-    if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw new Error('更新包下载已取消');
-    throw new Error('无法连接更新服务器，请检查网络后重试');
-  }
+  const response = await fetchUpdateResponse(source, fetchImpl, signal);
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`下载更新包失败（HTTP ${response.status}）`);
   }
-  await fsp.mkdir(path.dirname(destination), { recursive: true });
   const headerTotal = Number(response.headers.get('content-length'));
+  if (Number.isFinite(headerTotal) && headerTotal > maxBytes) {
+    await response.body.cancel().catch(() => undefined);
+    throw new Error(`更新包下载体积超出限制（最大 ${maxBytes} 字节）`);
+  }
+  await fsp.mkdir(path.dirname(destination), { recursive: true });
   const total = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : asset.size;
   const hash = crypto.createHash('sha256');
   let received = 0;
   let lastReport = 0;
+  let limitError: Error | null = null;
   const nodeStream = Readable.fromWeb(response.body as never);
-  nodeStream.on('data', (chunk: Buffer) => {
-    hash.update(chunk);
-    received += chunk.byteLength;
-    const now = Date.now();
-    if (now - lastReport >= 100 || (total > 0 && received >= total)) {
-      lastReport = now;
-      onProgress(received, total);
+  const meter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      received += chunk.byteLength;
+      if (received > maxBytes) {
+        limitError = new Error(`更新包下载体积超出限制（最大 ${maxBytes} 字节）`);
+        callback(limitError);
+        return;
+      }
+      hash.update(chunk);
+      const now = Date.now();
+      if (now - lastReport >= 100 || (total > 0 && received >= total)) {
+        lastReport = now;
+        onProgress(received, total);
+      }
+      callback(null, chunk);
     }
   });
   try {
-    await pipeline(nodeStream, fs.createWriteStream(destination));
+    await pipeline(nodeStream, meter, fs.createWriteStream(destination));
   } catch {
     await fsp.rm(destination, { force: true });
+    if (limitError) throw limitError;
     if (signal.aborted) throw new Error('更新包下载已取消');
     throw new Error('更新包下载中断，请稍后重试');
   }
@@ -119,24 +196,34 @@ export async function downloadUpdateAsset(
   destination: string,
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
   onProgress: UpdateProgressCallback,
-  signal: AbortSignal
+  signal: AbortSignal,
+  options: DownloadUpdateAssetOptions = {}
 ): Promise<void> {
   if (!asset.sha256) throw new Error('更新包缺少 SHA-256 校验值，无法下载');
   const sources = getUpdateAssetSources(asset);
   if (sources.length === 0) throw new Error('更新包地址不受信任');
   if (signal.aborted) throw new Error('更新包下载已取消');
+  const absoluteMax =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.min(Math.trunc(options.maxBytes), MAX_UPDATE_DOWNLOAD_BYTES)
+      : MAX_UPDATE_DOWNLOAD_BYTES;
+  if (asset.size > MAX_UPDATE_DOWNLOAD_BYTES || asset.size > absoluteMax) {
+    throw new Error(`更新包超出最大允许下载体积（${absoluteMax} 字节）`);
+  }
+  // 资产声明了大小就以声明值作为更严格的流式上限；未声明时使用绝对上限。
+  const maxBytes = asset.size > 0 ? Math.min(asset.size, absoluteMax) : absoluteMax;
   const orderedSources = await probeUpdateSources(sources, fetchImpl, { signal, expectedSize: asset.size });
   if (signal.aborted) throw new Error('更新包下载已取消');
   const failures: Array<{ source: AppUpdateSource; message: string }> = [];
   for (const source of orderedSources) {
     if (signal.aborted) throw new Error('更新包下载已取消');
     try {
-      await downloadUpdateFromSource(asset, source, destination, fetchImpl, onProgress, signal);
+      await downloadUpdateFromSource(asset, source, destination, fetchImpl, onProgress, signal, maxBytes);
       return;
     } catch (error) {
       await fsp.rm(destination, { force: true }).catch(() => undefined);
       if (signal.aborted || (error instanceof Error && error.message === '更新包下载已取消')) {
-        throw new Error('更新包下载已取消');
+        throw new Error('更新包下载已取消', { cause: error });
       }
       failures.push({
         source,
@@ -177,6 +264,46 @@ async function replaceWithStaging(stagingDir: string, destDir: string): Promise<
 function sevenZipLaunchError(error: NodeJS.ErrnoException): Error {
   if (error.code === 'ENOENT') return new Error(SEVEN_ZIP_UNAVAILABLE_MESSAGE);
   return new Error('无法启动内置解压组件（7za），请检查程序完整性后重试');
+}
+
+/**
+ * 持续排空子进程 stderr 并只保留末尾有限字符：即使 7za 输出大量警告/错误也不会写满管道缓冲区
+ * 导致父子进程互相等待（死锁），同时可在失败时给出诊断尾部信息。
+ */
+export function attachBoundedStderrTail(
+  stream: NodeJS.ReadableStream | null | undefined,
+  limit = SEVEN_ZIP_STDERR_TAIL_CHARS
+): { readonly text: string; readonly truncated: boolean; dispose(): void } {
+  const maxChars = Math.max(1, Math.trunc(limit));
+  let tail = '';
+  let truncated = false;
+  const onData = (chunk: Buffer | string) => {
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    if (text.length === 0) return;
+    tail += text;
+    if (tail.length > maxChars) {
+      truncated = true;
+      tail = tail.slice(-maxChars);
+    }
+  };
+  stream?.on('data', onData);
+  return {
+    get text() {
+      return tail;
+    },
+    get truncated() {
+      return truncated;
+    },
+    dispose() {
+      stream?.off('data', onData);
+    }
+  };
+}
+
+function formatSevenZipStderr(text: string, maxChars = 600): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > maxChars ? clean.slice(-maxChars) : clean;
 }
 
 /** 校验内置 7za 路径存在且可执行；缺失时给出明确的“缺少内置解压组件”错误。 */
@@ -446,6 +573,8 @@ export async function extractTarXzArchive(archivePath: string, destDir: string, 
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
   });
+  // 必须立即持续读取 stderr，否则 7za 输出超过管道缓冲区时会阻塞并造成死锁。
+  const stderrTail = attachBoundedStderrTail(child.stderr);
   const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClosed) => {
     child.once('close', (code, signal) => resolveClosed({ code, signal }));
     child.once('error', () => resolveClosed({ code: null, signal: null }));
@@ -494,7 +623,12 @@ export async function extractTarXzArchive(archivePath: string, destDir: string, 
         return;
       }
       if (childClosed && exitCode !== 0) {
-        fail(new Error(`更新包解压失败（7za 退出码 ${exitCode ?? '未知'}）`));
+        const diagnostic = formatSevenZipStderr(stderrTail.text);
+        fail(
+          new Error(
+            `更新包解压失败（7za 退出码 ${exitCode ?? '未知'}）${diagnostic ? `：${diagnostic}` : ''}`
+          )
+        );
         return;
       }
       if (extractionDone && childClosed) void finalize();
@@ -675,14 +809,14 @@ function runSevenZipList(tool: string, archive: string, cwd: string): Promise<Se
     });
     const chunks: Buffer[] = [];
     let bytes = 0;
-    let stderr = '';
+    const stderrTail = attachBoundedStderrTail(child.stderr);
     let tooLarge = false;
     let spawnError: NodeJS.ErrnoException | null = null;
     let finished = false;
     const finish = (code: number | null) => {
       if (finished) return;
       finished = true;
-      resolveList({ stdout: Buffer.concat(chunks).toString('utf8'), stderr, code, spawnError, tooLarge });
+      resolveList({ stdout: Buffer.concat(chunks).toString('utf8'), stderr: stderrTail.text, code, spawnError, tooLarge });
     };
     child.stdout?.on('data', (chunk: Buffer) => {
       if (tooLarge) return;
@@ -698,9 +832,6 @@ function runSevenZipList(tool: string, archive: string, cwd: string): Promise<Se
         return;
       }
       chunks.push(chunk);
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < 8192) stderr += chunk.toString('utf8');
     });
     child.once('error', (error: NodeJS.ErrnoException) => {
       spawnError = error;
@@ -718,7 +849,7 @@ function runSevenZipExtract(tool: string, archive: string, stagingDir: string): 
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: true
     });
-    let stderr = '';
+    const stderrTail = attachBoundedStderrTail(child.stderr);
     let spawnError: NodeJS.ErrnoException | null = null;
     let finished = false;
     const finish = (code: number | null) => {
@@ -729,15 +860,17 @@ function runSevenZipExtract(tool: string, archive: string, stagingDir: string): 
         return;
       }
       if (code !== 0) {
-        if (/wrong password|encrypted/i.test(stderr)) rejectExtract(new Error(ARCHIVE_ENCRYPTED_MESSAGE));
-        else rejectExtract(new Error(`更新包解压失败（7za 退出码 ${code ?? '未知'}）`));
+        if (/wrong password|encrypted/i.test(stderrTail.text)) rejectExtract(new Error(ARCHIVE_ENCRYPTED_MESSAGE));
+        else {
+          const diagnostic = formatSevenZipStderr(stderrTail.text);
+          rejectExtract(
+            new Error(`更新包解压失败（7za 退出码 ${code ?? '未知'}）${diagnostic ? `：${diagnostic}` : ''}`)
+          );
+        }
         return;
       }
       resolveExtract();
     };
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < 8192) stderr += chunk.toString('utf8');
-    });
     child.once('error', (error: NodeJS.ErrnoException) => {
       spawnError = error;
       finish(null);
@@ -822,6 +955,78 @@ export async function verifyExtractedAppVersion(rootDir: string, expectedVersion
   if (version !== expectedVersion) throw new Error('更新包内容校验失败（版本与发布信息不一致）');
 }
 
+/**
+ * 在目标目录执行实际写入探针（创建唯一临时文件、写入后删除），比 fs.access(W_OK) 在 Windows ACL
+ * 与只读介质上更可靠；失败时仅清理自己创建的探针文件，不会触碰目录中的任何用户文件。
+ */
+export async function probeDirectoryWritable(directory: string, errorMessage: string): Promise<void> {
+  const probeName = `.lanstock-update-probe-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+  const probePath = path.join(directory, probeName);
+  let created = false;
+  let handle: fsp.FileHandle | null = null;
+  try {
+    const stat = await fsp.stat(directory);
+    if (!stat.isDirectory()) throw new Error('not-a-directory');
+    handle = await fsp.open(probePath, 'wx', 0o600);
+    created = true;
+    await handle.writeFile('lanstock-update-probe', 'utf8');
+    await handle.close();
+    handle = null;
+    await fsp.unlink(probePath);
+    created = false;
+  } catch {
+    if (handle) await handle.close().catch(() => undefined);
+    if (created) await fsp.rm(probePath, { force: true }).catch(() => undefined);
+    throw new Error(errorMessage);
+  }
+}
+
+/** 更新安装失败日志路径（位于 userData/updates 下，供下次启动读取后删除）。 */
+export function installErrorLogPath(userDataDir: string): string {
+  return path.join(userDataDir, 'updates', INSTALL_ERROR_LOG_NAME);
+}
+
+/** 写入上次安装失败日志：只保留单行简明原因并限制长度，避免记录任何敏感数据。 */
+export async function writeInstallErrorLog(userDataDir: string, message: string): Promise<void> {
+  const clean = String(message ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, INSTALL_ERROR_MAX_CHARS);
+  const detail = clean || '未知错误';
+  await fsp.mkdir(path.dirname(installErrorLogPath(userDataDir)), { recursive: true });
+  await fsp.writeFile(installErrorLogPath(userDataDir), `更新安装失败：${detail}\n`, 'utf8');
+}
+
+/**
+ * 读取并消费（删除）上次安装失败日志，确保下次启动只提示一次。
+ * 返回规范化后的失败原因；不存在、为空或不可读时返回 null。
+ */
+export async function consumeInstallErrorLog(
+  userDataDir: string,
+  maxChars = INSTALL_ERROR_MAX_CHARS
+): Promise<string | null> {
+  const logPath = installErrorLogPath(userDataDir);
+  let raw: string;
+  try {
+    raw = await fsp.readFile(logPath, 'utf8');
+  } catch {
+    return null;
+  }
+  try {
+    await fsp.rm(logPath, { force: true });
+  } catch {
+    // 删除失败不阻塞启动提示；下次启动会再次尝试。
+  }
+  const clean = raw
+    .replace(/^\uFEFF/, '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, Math.max(1, Math.trunc(maxChars)));
+  return clean || null;
+}
+
 function psSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
@@ -837,17 +1042,36 @@ export function buildWindowsApplyScript(params: {
   backupDir: string;
   exeName: string;
   pid: number;
+  logFile?: string;
 }): string {
   const target = psSingleQuote(params.targetDir);
   const staged = psSingleQuote(params.stagedDir);
   const backup = psSingleQuote(params.backupDir);
   const exe = psSingleQuote(params.exeName);
+  const log = psSingleQuote(params.logFile ?? '');
   return [
     "$ErrorActionPreference = 'Stop'",
     `$target = ${target}`,
     `$staged = ${staged}`,
     `$backup = ${backup}`,
+    `$log = ${log}`,
     `$exe = Join-Path $target ${exe}`,
+    'function Write-InstallError([string]$message) {',
+    '  if (-not $log) { return }',
+    '  try {',
+    '    $dir = Split-Path -Parent $log',
+    '    if ($dir -and (-not (Test-Path -LiteralPath $dir))) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }',
+    "    $clean = (($message -replace '\\s+', ' ').Trim())",
+    '    if ($clean.Length -gt 500) { $clean = $clean.Substring(0, 500) }',
+    "    Set-Content -LiteralPath $log -Value ('更新安装失败：' + $clean) -Encoding UTF8 -ErrorAction Stop",
+    '  } catch { }',
+    '}',
+    'function Restore-Backup {',
+    '  if (Test-Path -LiteralPath $backup) {',
+    '    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }',
+    '    Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue',
+    '  }',
+    '}',
     '$deadline = (Get-Date).AddSeconds(30)',
     `while ((Get-Process -Id ${params.pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 300 }`,
     'Start-Sleep -Milliseconds 800',
@@ -864,14 +1088,16 @@ export function buildWindowsApplyScript(params: {
     '  try {',
     '    Move-Item -LiteralPath $staged -Destination $target -Force',
     '  } catch {',
-    '    if ((-not (Test-Path -LiteralPath $target)) -and (Test-Path -LiteralPath $backup)) { Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue }',
-    '    throw',
+    '    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }',
+    '    Copy-Item -LiteralPath $staged -Destination $target -Recurse -Force',
+    '    Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction SilentlyContinue',
     '  }',
     '  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }',
     '  Start-Sleep -Milliseconds 600',
     '  Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue',
     '} catch {',
-    '  if ((-not (Test-Path -LiteralPath $target)) -and (Test-Path -LiteralPath $backup)) { Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue }',
+    '  Restore-Backup',
+    '  Write-InstallError ($_.Exception.Message)',
     '}',
     ''
   ].join('\r\n');
@@ -884,24 +1110,42 @@ export function buildLinuxApplyScript(params: {
   backupDir: string;
   exeName: string;
   pid: number;
+  logFile?: string;
 }): string {
   const target = shSingleQuote(params.targetDir);
   const staged = shSingleQuote(params.stagedDir);
   const backup = shSingleQuote(params.backupDir);
   const exe = shSingleQuote(params.exeName);
+  const log = shSingleQuote(params.logFile ?? '');
   return [
     '#!/bin/sh',
     `TARGET=${target}`,
     `STAGED=${staged}`,
     `BACKUP=${backup}`,
     `EXE=${exe}`,
+    `LOG=${log}`,
+    'write_error() {',
+    '  [ -n "$LOG" ] || return 0',
+    '  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true',
+    "  printf '更新安装失败：%s\\n' \"$1\" > \"$LOG\" 2>/dev/null || true",
+    '}',
+    'rollback() {',
+    '  if [ -e "$BACKUP" ]; then',
+    '    rm -rf "$TARGET"',
+    '    mv "$BACKUP" "$TARGET" 2>/dev/null || true',
+    '  fi',
+    '}',
     'i=0',
     `while kill -0 ${params.pid} 2>/dev/null && [ "$i" -lt 120 ]; do sleep 0.5; i=$((i+1)); done`,
     'sleep 0.5',
-    'if ! mv "$TARGET" "$BACKUP"; then exit 1; fi',
+    'if ! mv "$TARGET" "$BACKUP"; then',
+    "  write_error '无法替换当前应用目录'",
+    '  exit 1',
+    'fi',
     'if ! mv "$STAGED" "$TARGET"; then',
     '  if ! cp -a "$STAGED" "$TARGET"; then',
-    '    mv "$BACKUP" "$TARGET"',
+    '    rollback',
+    "    write_error '复制新版本失败，已回滚到旧版本'",
     '    exit 1',
     '  fi',
     '  rm -rf "$STAGED"',
@@ -924,11 +1168,13 @@ export function buildWindowsOtaApplyScript(params: {
   backupDir: string;
   exeName: string;
   pid: number;
+  logFile?: string;
 }): string {
   const target = psSingleQuote(params.targetDir);
   const staged = psSingleQuote(params.stagedAppDir);
   const backup = psSingleQuote(params.backupDir);
   const exe = psSingleQuote(params.exeName);
+  const log = psSingleQuote(params.logFile ?? '');
   return [
     "$ErrorActionPreference = 'Stop'",
     `$target = ${target}`,
@@ -936,7 +1182,24 @@ export function buildWindowsOtaApplyScript(params: {
     "$app = Join-Path $resources 'app'",
     `$staged = ${staged}`,
     `$backup = ${backup}`,
+    `$log = ${log}`,
     `$exe = Join-Path $target ${exe}`,
+    'function Write-InstallError([string]$message) {',
+    '  if (-not $log) { return }',
+    '  try {',
+    '    $dir = Split-Path -Parent $log',
+    '    if ($dir -and (-not (Test-Path -LiteralPath $dir))) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }',
+    "    $clean = (($message -replace '\\s+', ' ').Trim())",
+    '    if ($clean.Length -gt 500) { $clean = $clean.Substring(0, 500) }',
+    "    Set-Content -LiteralPath $log -Value ('更新安装失败：' + $clean) -Encoding UTF8 -ErrorAction Stop",
+    '  } catch { }',
+    '}',
+    'function Restore-Backup {',
+    '  if (Test-Path -LiteralPath $backup) {',
+    '    if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue }',
+    '    Move-Item -LiteralPath $backup -Destination $app -Force -ErrorAction SilentlyContinue',
+    '  }',
+    '}',
     '$deadline = (Get-Date).AddSeconds(30)',
     `while ((Get-Process -Id ${params.pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 300 }`,
     'Start-Sleep -Milliseconds 800',
@@ -954,24 +1217,20 @@ export function buildWindowsOtaApplyScript(params: {
     '    try {',
     '      Move-Item -LiteralPath $staged -Destination $app -Force',
     '    } catch {',
+    '      if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue }',
     '      Copy-Item -LiteralPath $staged -Destination $app -Recurse -Force',
     '      Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction SilentlyContinue',
     '    }',
     '  } catch {',
-    '    if (Test-Path -LiteralPath $backup) {',
-    '      if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue }',
-    '      Move-Item -LiteralPath $backup -Destination $app -Force -ErrorAction SilentlyContinue',
-    '    }',
+    '    Restore-Backup',
     '    throw',
     '  }',
     '  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }',
     '  Start-Sleep -Milliseconds 600',
     '  Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue',
     '} catch {',
-    '  if (Test-Path -LiteralPath $backup) {',
-    '    if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue }',
-    '    Move-Item -LiteralPath $backup -Destination $app -Force -ErrorAction SilentlyContinue',
-    '  }',
+    '  Restore-Backup',
+    '  Write-InstallError ($_.Exception.Message)',
     '}',
     ''
   ].join('\r\n');
@@ -987,11 +1246,13 @@ export function buildLinuxOtaApplyScript(params: {
   backupDir: string;
   exeName: string;
   pid: number;
+  logFile?: string;
 }): string {
   const target = shSingleQuote(params.targetDir);
   const staged = shSingleQuote(params.stagedAppDir);
   const backup = shSingleQuote(params.backupDir);
   const exe = shSingleQuote(params.exeName);
+  const log = shSingleQuote(params.logFile ?? '');
   return [
     '#!/bin/sh',
     `TARGET=${target}`,
@@ -999,14 +1260,29 @@ export function buildLinuxOtaApplyScript(params: {
     `STAGED=${staged}`,
     `BACKUP=${backup}`,
     `EXE=${exe}`,
+    `LOG=${log}`,
+    'write_error() {',
+    '  [ -n "$LOG" ] || return 0',
+    '  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true',
+    "  printf '更新安装失败：%s\\n' \"$1\" > \"$LOG\" 2>/dev/null || true",
+    '}',
+    'rollback() {',
+    '  if [ -e "$BACKUP" ]; then',
+    '    rm -rf "$APP"',
+    '    mv "$BACKUP" "$APP" 2>/dev/null || true',
+    '  fi',
+    '}',
     'i=0',
     `while kill -0 ${params.pid} 2>/dev/null && [ "$i" -lt 120 ]; do sleep 0.5; i=$((i+1)); done`,
     'sleep 0.5',
-    'if ! mv "$APP" "$BACKUP"; then exit 1; fi',
+    'if ! mv "$APP" "$BACKUP"; then',
+    "  write_error '无法备份当前应用资源目录'",
+    '  exit 1',
+    'fi',
     'if ! mv "$STAGED" "$APP"; then',
     '  if ! cp -a "$STAGED" "$APP"; then',
-    '    rm -rf "$APP"',
-    '    mv "$BACKUP" "$APP" 2>/dev/null || true',
+    '    rollback',
+    "    write_error '复制新版本失败，已回滚到旧版本'",
     '    exit 1',
     '  fi',
     '  rm -rf "$STAGED"',
@@ -1030,10 +1306,40 @@ type PreparedUpdate = {
   stagedAppDir: string;
 };
 
+/** 桌面端自动更新的平台映射：仅明确支持 Windows 与 Linux，其余平台返回 null（不误映射为 Linux）。 */
+export function resolveDesktopUpdatePlatform(platform: NodeJS.Platform): 'windows' | 'linux' | null {
+  if (platform === 'win32') return 'windows';
+  if (platform === 'linux') return 'linux';
+  return null;
+}
+
+/** 不支持自动更新的桌面平台（如 macOS）：不检查/下载/安装，也不误报为 Linux 更新。 */
+export function createUnsupportedDesktopUpdateController(currentVersion: string): UpdateController {
+  const status: AppUpdateStatus = {
+    platform: 'web',
+    currentVersion,
+    supported: false,
+    installSupported: false,
+    phase: 'idle',
+    update: null,
+    progress: 0,
+    message: '当前平台暂不支持应用内自动更新，请手动下载安装包。',
+    error: '',
+    checkedAt: null
+  };
+  const snapshot = () => ({ ...status });
+  return {
+    getStatus: snapshot,
+    check: async () => snapshot(),
+    download: async () => snapshot(),
+    install: async () => snapshot()
+  };
+}
+
 /** 创建 Electron 桌面端更新适配器（下载 ZIP/tar.gz/tar.xz/7z、校验版本、生成自替换或 OTA 脚本并退出重启）。 */
 export function createDesktopUpdateAdapter(options: DesktopUpdateAdapterOptions): UpdateAdapter {
   const platform = options.platform;
-  const platformSupported = platform === 'win32' || platform === 'linux';
+  const platformSupported = resolveDesktopUpdatePlatform(platform) !== null;
   const fetchImpl = options.fetchImpl ?? ((url: string, init?: RequestInit) => globalThis.fetch(url, init));
   const spawnImpl: DesktopUpdateSpawn = options.spawnImpl ?? ((command, args, spawnOptions) => nodeSpawn(command, args as string[], spawnOptions));
   const now = options.now ?? (() => new Date());
@@ -1056,10 +1362,8 @@ export function createDesktopUpdateAdapter(options: DesktopUpdateAdapterOptions)
               ? '7z'
               : null;
       if (!format) throw new Error('不支持的更新包格式');
-      // 缺少 7za 时在下载前直接失败，避免无谓的网络下载。
-      if ((format === 'tar.xz' || format === '7z') && !options.sevenZipPath) {
-        throw new Error(SEVEN_ZIP_UNAVAILABLE_MESSAGE);
-      }
+      // 下载前真正校验 7za 是否存在、为文件且可执行，缺失时立即失败，避免无谓的网络下载。
+      if (format === 'tar.xz' || format === '7z') await resolveSevenZipTool(options.sevenZipPath);
       const workDir = path.join(options.userDataDir, 'updates', release.version);
       await fsp.rm(workDir, { recursive: true, force: true });
       await fsp.mkdir(workDir, { recursive: true });
@@ -1113,26 +1417,24 @@ export function createDesktopUpdateAdapter(options: DesktopUpdateAdapterOptions)
       const { targetDir, stagedDir, stagedAppDir, workDir, mode } = prepared;
       const exeName = path.basename(options.exePath);
       if (!exeName) throw new Error('无法确定当前应用可执行文件');
-      try {
-        await fsp.access(path.dirname(targetDir), fs.constants.W_OK);
-      } catch {
-        throw new Error('当前应用目录不可写，请手动下载安装包更新');
-      }
+      const probeDir = mode === 'ota' ? path.join(targetDir, 'resources') : path.dirname(targetDir);
+      await probeDirectoryWritable(probeDir, '当前应用目录不可写或不存在，请手动下载安装包更新');
       const timestamp = now().getTime();
+      const logFile = installErrorLogPath(options.userDataDir);
       let backupDir: string;
       let script: string;
       if (mode === 'ota') {
         backupDir = path.join(targetDir, 'resources', `app.old-${timestamp}`);
         script =
           platform === 'win32'
-            ? buildWindowsOtaApplyScript({ targetDir, stagedAppDir, backupDir, exeName, pid: process.pid })
-            : buildLinuxOtaApplyScript({ targetDir, stagedAppDir, backupDir, exeName, pid: process.pid });
+            ? buildWindowsOtaApplyScript({ targetDir, stagedAppDir, backupDir, exeName, pid: process.pid, logFile })
+            : buildLinuxOtaApplyScript({ targetDir, stagedAppDir, backupDir, exeName, pid: process.pid, logFile });
       } else {
         backupDir = `${targetDir}.old-${timestamp}`;
         script =
           platform === 'win32'
-            ? buildWindowsApplyScript({ targetDir, stagedDir, backupDir, exeName, pid: process.pid })
-            : buildLinuxApplyScript({ targetDir, stagedDir, backupDir, exeName, pid: process.pid });
+            ? buildWindowsApplyScript({ targetDir, stagedDir, backupDir, exeName, pid: process.pid, logFile })
+            : buildLinuxApplyScript({ targetDir, stagedDir, backupDir, exeName, pid: process.pid, logFile });
       }
       let child: ChildProcess;
       if (platform === 'win32') {

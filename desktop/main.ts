@@ -28,10 +28,15 @@ import { createApp } from '../server/app';
 import { createGitService } from '../server/git';
 import { oauthClientIdsFromEnv } from '../server/oauth';
 import { getLocalSystemIdentity } from '../server/system-identity';
-import { createUpdateController } from '../server/update';
+import { createUpdateController, type UpdateController } from '../server/update';
 import { APP_VERSION } from '../shared/version';
 import type { GitProviderId } from '../shared/contracts';
-import { createDesktopUpdateAdapter } from './update-install';
+import {
+  consumeInstallErrorLog,
+  createDesktopUpdateAdapter,
+  createUnsupportedDesktopUpdateController,
+  resolveDesktopUpdatePlatform
+} from './update-install';
 
 const APP_SCHEME = 'lanstock';
 const APP_HOST = 'app';
@@ -110,24 +115,28 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     if (override) baseUrls[provider] = override;
   }
   const git = Object.keys(baseUrls).length > 0 ? createGitService(undefined, { baseUrls }) : undefined;
-  const updater = createUpdateController({
-    currentVersion: APP_VERSION,
-    platform: process.platform === 'win32' ? 'windows' : 'linux',
-    arch: process.arch,
-    electronVersion: process.versions.electron,
-    adapter: createDesktopUpdateAdapter({
-      userDataDir: app.getPath('userData'),
-      exePath: app.getPath('exe'),
-      isPackaged: app.isPackaged,
-      platform: process.platform,
-      sevenZipPath: path.join(
-        process.resourcesPath,
-        'updater',
-        process.platform === 'win32' ? '7za.exe' : '7za'
-      ),
-      quit: () => app.quit()
-    })
-  });
+  // 仅 Windows / Linux 支持自动更新；其它平台（如 macOS）明确降级为不支持，不映射为 Linux。
+  const updatePlatform = resolveDesktopUpdatePlatform(process.platform);
+  const updater: UpdateController = updatePlatform
+    ? createUpdateController({
+        currentVersion: APP_VERSION,
+        platform: updatePlatform,
+        arch: process.arch,
+        electronVersion: process.versions.electron,
+        adapter: createDesktopUpdateAdapter({
+          userDataDir: app.getPath('userData'),
+          exePath: app.getPath('exe'),
+          isPackaged: app.isPackaged,
+          platform: process.platform,
+          sevenZipPath: path.join(
+            process.resourcesPath,
+            'updater',
+            process.platform === 'win32' ? '7za.exe' : '7za'
+          ),
+          quit: () => app.quit()
+        })
+      })
+    : createUnsupportedDesktopUpdateController(APP_VERSION);
   const expressApp = createApp({
     staticDir,
     apiToken: token,
@@ -253,6 +262,64 @@ function openExternalIfSafe(url: string): void {
   }
 }
 
+function isAllowedInAppNavigation(url: string): boolean {
+  return url === '' || url === 'about:blank' || isInternalUrl(url);
+}
+
+/**
+ * 统一加固所有 webContents（主窗口、window.open 子窗口及后续创建的窗口）：
+ * - 仅允许站内页面与 about:blank 在应用内导航/打开，外部地址交给系统浏览器；
+ * - will-navigate / will-redirect 同时拦截主框架与子窗口的导航；
+ * - OAuth 授权页等外部地址仍通过 openExternalIfSafe 在默认浏览器打开。
+ */
+function configureWebContents(webContents: Electron.WebContents): void {
+  webContents.setWindowOpenHandler(({ url }) => {
+    // 标签打印（src/lib/labels.ts）会打开 about:blank 弹窗并写入 A4 标签内容，允许该本地弹窗。
+    if (isAllowedInAppNavigation(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 900,
+          height: 720,
+          parent: mainWindow ?? undefined,
+          backgroundColor: '#ffffff',
+          autoHideMenuBar: true,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true
+          }
+        }
+      };
+    }
+    openExternalIfSafe(url);
+    return { action: 'deny' };
+  });
+  const guardNavigation = (event: { preventDefault(): void }, url: string) => {
+    if (isAllowedInAppNavigation(url)) return;
+    event.preventDefault();
+    openExternalIfSafe(url);
+  };
+  webContents.on('will-navigate', guardNavigation);
+  webContents.on('will-redirect', guardNavigation);
+}
+
+/** 启动后仅提示一次上次自动更新失败原因（读取并删除日志，失败不阻塞窗口）。 */
+async function reportLastInstallError(win: BrowserWindow): Promise<void> {
+  try {
+    const reason = await consumeInstallErrorLog(app.getPath('userData'));
+    if (!reason || win.isDestroyed()) return;
+    void dialog.showMessageBox(win, {
+      type: 'error',
+      title: '上次更新未完成',
+      message: 'LanStock 上次自动更新失败，当前仍运行原版本。',
+      detail: `失败原因：${reason}`
+    });
+  } catch {
+    // 提示失败不应影响应用启动。
+  }
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -280,36 +347,12 @@ function createWindow(): void {
     mainWindow = null;
   });
 
-  const webContents = mainWindow.webContents;
-  webContents.setWindowOpenHandler(({ url }) => {
-    // 标签打印（src/lib/labels.ts）会打开 about:blank 弹窗并写入 A4 标签内容，允许该本地弹窗。
-    if (url === '' || url === 'about:blank' || isInternalUrl(url)) {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          width: 900,
-          height: 720,
-          parent: mainWindow ?? undefined,
-          backgroundColor: '#ffffff',
-          autoHideMenuBar: true,
-          webPreferences: {
-            contextIsolation: true,
-            nodeIntegration: false,
-            sandbox: true
-          }
-        }
-      };
-    }
-    openExternalIfSafe(url);
-    return { action: 'deny' };
-  });
-  webContents.on('will-navigate', (event, url) => {
-    if (isInternalUrl(url)) return;
-    event.preventDefault();
-    openExternalIfSafe(url);
+  const win = mainWindow;
+  win.webContents.once('did-finish-load', () => {
+    void reportLastInstallError(win);
   });
 
-  void mainWindow.loadURL(`${APP_ORIGIN}/`);
+  void win.loadURL(`${APP_ORIGIN}/`);
 }
 
 function buildMenu(): void {
@@ -379,6 +422,10 @@ function buildMenu(): void {
 
 async function bootstrap(): Promise<void> {
   app.setAppUserModelId(APP_ID);
+  // 必须在任何窗口创建前注册：window.open 打开的子窗口同样继承导航与弹窗守卫。
+  app.on('web-contents-created', (_event, contents) => {
+    configureWebContents(contents);
+  });
   await app.whenReady();
 
   const staticDir = resolveStaticDir();

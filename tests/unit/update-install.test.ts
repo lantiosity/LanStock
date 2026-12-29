@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -11,18 +11,26 @@ import { createRequire } from 'node:module';
 import { pack as tarPack } from 'tar-stream';
 import type { AppUpdateAsset, AppUpdateRelease } from '@shared/contracts';
 import {
+  MAX_UPDATE_DOWNLOAD_BYTES,
+  attachBoundedStderrTail,
   buildLinuxApplyScript,
   buildLinuxOtaApplyScript,
   buildWindowsApplyScript,
   buildWindowsOtaApplyScript,
   createDesktopUpdateAdapter,
+  createUnsupportedDesktopUpdateController,
+  consumeInstallErrorLog,
   downloadUpdateAsset,
   extract7zArchive,
   extractTarGzArchive,
   extractTarXzArchive,
   extractZipArchive,
   findExtractedAppRoot,
-  verifyExtractedAppVersion
+  installErrorLogPath,
+  probeDirectoryWritable,
+  resolveDesktopUpdatePlatform,
+  verifyExtractedAppVersion,
+  writeInstallErrorLog
 } from '../../desktop/update-install';
 
 const require = createRequire(import.meta.url);
@@ -317,29 +325,62 @@ describe('桌面更新包下载与解压校验', () => {
   });
 
   it('生成 Windows 与 Linux 自替换脚本并正确转义单引号路径', () => {
+    const winLog = "C:\\Users\\O'Brien\\AppData\\Roaming\\LanStock\\updates\\last-install-error.log";
     const win = buildWindowsApplyScript({
       targetDir: "C:\\Users\\O'Brien\\LanStock-win32-x64",
       stagedDir: "C:\\Updates\\9.9.9\\staged",
       backupDir: "C:\\Users\\O'Brien\\LanStock-win32-x64.old-1",
       exeName: 'LanStock.exe',
-      pid: 4321
+      pid: 4321,
+      logFile: winLog
     });
     expect(win).toContain("C:\\Users\\O''Brien\\LanStock-win32-x64");
     expect(win).toContain('Get-Process -Id 4321');
     expect(win).toContain('Move-Item -LiteralPath $staged -Destination $target');
     expect(win).toContain('Start-Process -FilePath $exe');
+    // 跨盘符时 Move-Item 失败会回退 Copy-Item；复制成功后才清理 staged。
+    expect(win).toContain('Copy-Item -LiteralPath $staged -Destination $target -Recurse -Force');
+    const copyIndex = win.indexOf('Copy-Item -LiteralPath $staged -Destination $target -Recurse -Force');
+    const cleanupStagedIndex = win.indexOf('Remove-Item -LiteralPath $staged -Recurse -Force');
+    expect(cleanupStagedIndex).toBeGreaterThan(copyIndex);
+    // 回滚前先移除残缺目标目录，再恢复备份（避免旧目录嵌入残缺目录）。
+    const restoreBlock = win.slice(win.indexOf('function Restore-Backup'), win.indexOf('$deadline'));
+    expect(restoreBlock).toContain('if (Test-Path -LiteralPath $backup)');
+    expect(restoreBlock).toContain('Remove-Item -LiteralPath $target -Recurse -Force');
+    expect(restoreBlock).toContain('Move-Item -LiteralPath $backup -Destination $target -Force');
+    expect(restoreBlock.indexOf('Remove-Item -LiteralPath $target')).toBeLessThan(
+      restoreBlock.indexOf('Move-Item -LiteralPath $backup')
+    );
+    // 安装失败写入 userData/updates/last-install-error.log。
+    expect(win).toContain(`$log = '${winLog.replace(/'/g, "''")}'`);
+    expect(win).toContain('Write-InstallError ($_.Exception.Message)');
 
+    const linuxLog = "/home/o'brien/.config/LanStock/updates/last-install-error.log";
     const linux = buildLinuxApplyScript({
       targetDir: "/opt/O'Brien/LanStock-linux-x64",
       stagedDir: "/tmp/update/9.9.9/staged",
       backupDir: "/opt/O'Brien/LanStock-linux-x64.old-1",
       exeName: 'LanStock',
-      pid: 4321
+      pid: 4321,
+      logFile: linuxLog
     });
     expect(linux).toContain("TARGET='/opt/O'\\''Brien/LanStock-linux-x64'");
     expect(linux).toContain('while kill -0 4321');
     expect(linux).toContain('mv "$STAGED" "$TARGET"');
     expect(linux).toContain('nohup "./$EXE"');
+    expect(linux).toContain(`LOG=${shQuote(linuxLog)}`);
+    expect(linux).toContain('write_error');
+    // R15：mv 失败且 cp -a 产生残缺目标时，回滚必须先删除残缺目录再恢复备份。
+    const rollbackBlock = linux.slice(linux.indexOf('rollback() {'), linux.indexOf('i=0'));
+    expect(rollbackBlock).toContain('if [ -e "$BACKUP" ]; then');
+    expect(rollbackBlock).toContain('rm -rf "$TARGET"');
+    expect(rollbackBlock).toContain('mv "$BACKUP" "$TARGET" 2>/dev/null || true');
+    expect(rollbackBlock.indexOf('rm -rf "$TARGET"')).toBeLessThan(
+      rollbackBlock.indexOf('mv "$BACKUP" "$TARGET"')
+    );
+    const linuxRollbackCall = linux.indexOf('    rollback');
+    expect(linuxRollbackCall).toBeGreaterThan(-1);
+    expect(linux.slice(linuxRollbackCall)).toContain("write_error '复制新版本失败，已回滚到旧版本'");
   });
 });
 
@@ -471,6 +512,127 @@ describe('桌面更新多源下载', () => {
       )
     ).rejects.toThrow('更新包地址不受信任');
     expect(badFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('桌面更新下载上限与重定向校验', () => {
+  const name = 'LanStock-9.9.9-windows-x64-portable.zip';
+  const githubUrl = `https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
+  const giteeUrl = `https://gitee.com/ytisoitnal/lanstock/releases/download/v9.9.9/${name}`;
+  const mirrorUrl = `https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
+  const body = Buffer.from('update-bytes');
+  const noop = () => undefined;
+
+  it('声明的资产大小作为流式上限：超出立即失败并删除文件', async () => {
+    const dir = await tempDir('download-limit-declared');
+    const dest = path.join(dir, 'update.zip');
+    const oversized = Buffer.alloc(body.length + 1, 1);
+    const asset: AppUpdateAsset = { name, url: githubUrl, size: body.length, sha256: sha256(body) };
+    const fetchImpl = vi.fn(async () => new Response(new Uint8Array(oversized), { status: 200 }));
+    await expect(
+      downloadUpdateAsset(asset, dest, fetchImpl, noop, new AbortController().signal)
+    ).rejects.toThrow('超出限制');
+    expect(fs.existsSync(dest)).toBe(false);
+  });
+
+  it('资产未声明大小时使用绝对上限，超限立即取消流并删除半成品', async () => {
+    expect(MAX_UPDATE_DOWNLOAD_BYTES).toBe(512 * 1024 * 1024);
+    const dir = await tempDir('download-limit-absolute');
+    const dest = path.join(dir, 'update.zip');
+    let cancelled = false;
+    let produced = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (produced >= 100_000) {
+          controller.close();
+          return;
+        }
+        produced += 1;
+        controller.enqueue(new Uint8Array(16));
+      },
+      cancel() {
+        cancelled = true;
+      }
+    });
+    const asset: AppUpdateAsset = { name, url: githubUrl, size: 0, sha256: sha256(Buffer.alloc(0)) };
+    const fetchImpl = vi.fn(async () => new Response(stream, { status: 200 }));
+    await expect(
+      downloadUpdateAsset(asset, dest, fetchImpl, noop, new AbortController().signal, { maxBytes: 64 })
+    ).rejects.toThrow('超出限制');
+    expect(cancelled).toBe(true);
+    expect(fs.existsSync(dest)).toBe(false);
+  });
+
+  it('允许 GitHub/Gitee 官方 CDN 与内置镜像的 HTTPS 重定向，并逐跳使用 manual', async () => {
+    const cases = [
+      {
+        start: githubUrl,
+        location: 'https://release-assets.githubusercontent.com/github-production-release-asset/123/file.zip'
+      },
+      { start: giteeUrl, location: 'https://foruda.gitee.com/attach_file/123/file.zip' },
+      { start: mirrorUrl, location: 'https://objects.githubusercontent.com/abc/file.zip' }
+    ];
+    for (const item of cases) {
+      const dir = await tempDir('download-redirect-ok');
+      const dest = path.join(dir, 'update.zip');
+      const asset: AppUpdateAsset = {
+        name,
+        url: item.start,
+        size: body.length,
+        sha256: sha256(body)
+      };
+      const calls: string[] = [];
+      const redirectModes: Array<RequestRedirect | undefined> = [];
+      const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push(url);
+        redirectModes.push(init?.redirect);
+        if (url === item.start) {
+          return new Response(null, { status: 302, headers: { location: item.location } });
+        }
+        if (url === item.location) return new Response(new Uint8Array(body), { status: 200 });
+        return new Response('unexpected', { status: 500 });
+      });
+      await downloadUpdateAsset(asset, dest, fetchImpl, noop, new AbortController().signal);
+      expect(calls).toEqual([item.start, item.location]);
+      expect(redirectModes).toEqual(['manual', 'manual']);
+      expect(await fsp.readFile(dest)).toEqual(body);
+    }
+  });
+
+  it('拒绝非白名单主机、非 HTTPS、缺少 Location 与重定向次数过多的响应', async () => {
+    const dir = await tempDir('download-redirect-bad');
+    const asset: AppUpdateAsset = { name, url: githubUrl, size: body.length, sha256: sha256(body) };
+    const cases: Array<{ location?: string; error: string }> = [
+      { location: 'https://evil.example/update.zip', error: '不受信任' },
+      { location: 'http://release-assets.githubusercontent.com/file.zip', error: 'HTTPS' },
+      { location: 'https://release-assets.githubusercontent.com.evil.example/file.zip', error: '不受信任' },
+      { location: undefined, error: '缺少目标地址' }
+    ];
+    for (const [index, item] of cases.entries()) {
+      const dest = path.join(dir, `bad-${index}.zip`);
+      const fetchImpl = vi.fn(
+        async () =>
+          new Response(null, {
+            status: 302,
+            headers: item.location ? { location: item.location } : undefined
+          })
+      );
+      await expect(
+        downloadUpdateAsset(asset, dest, fetchImpl, noop, new AbortController().signal)
+      ).rejects.toThrow(item.error);
+      expect(fs.existsSync(dest)).toBe(false);
+    }
+
+    const tooManyDest = path.join(dir, 'loop.zip');
+    const tooMany = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      return new Response(null, { status: 302, headers: { location: githubUrl } });
+    });
+    await expect(
+      downloadUpdateAsset(asset, tooManyDest, tooMany, noop, new AbortController().signal)
+    ).rejects.toThrow('重定向次数过多');
+    expect(tooMany).toHaveBeenCalledTimes(6);
+    expect(fs.existsSync(tooManyDest)).toBe(false);
   });
 });
 
@@ -611,6 +773,12 @@ function runWindowsScript(workDir: string, script: string): { status: number | n
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
     { encoding: 'utf8', timeout: 30000, windowsHide: true }
   );
+  if (result.error) throw result.error;
+  return { status: result.status, stderr: String(result.stderr ?? '') };
+}
+
+function runPosixScript(scriptPath: string, env: NodeJS.ProcessEnv): { status: number | null; stderr: string } {
+  const result = spawnSync('/bin/sh', [scriptPath], { encoding: 'utf8', timeout: 30000, env });
   if (result.error) throw result.error;
   return { status: result.status, stderr: String(result.stderr ?? '') };
 }
@@ -778,6 +946,27 @@ describe('tar.xz 与 7z 安全解压', () => {
     ).rejects.toThrow('缺少内置解压组件');
     expect((await fsp.readdir(dir)).filter((name) => name.includes('.extract-'))).toEqual([]);
   });
+
+  it('attachBoundedStderrTail 持续排空大量 stderr（不触发管道死锁）且仅保留尾部', async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        "process.stderr.write('A'.repeat(256 * 1024)); process.stderr.write('STDERR-TAIL-END'); process.exit(0);"
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+    );
+    const tail = attachBoundedStderrTail(child.stderr, 1024);
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (exitCode) => resolve(exitCode));
+    });
+    expect(code).toBe(0);
+    expect(tail.truncated).toBe(true);
+    expect(tail.text.length).toBeLessThanOrEqual(1024);
+    expect(tail.text.endsWith('STDERR-TAIL-END')).toBe(true);
+    tail.dispose();
+  });
 });
 
 describe('OTA 更新脚本生成', () => {
@@ -803,6 +992,13 @@ describe('OTA 更新脚本生成', () => {
     expect(win).toContain('Move-Item -LiteralPath $backup -Destination $app -Force -ErrorAction SilentlyContinue');
     expect(win).toContain('Start-Process -FilePath $exe');
     expect(win).toContain('Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue');
+    expect(win).toContain('function Restore-Backup');
+    expect(win).toContain('Write-InstallError ($_.Exception.Message)');
+    // 复制回退前若存在残缺 $app，先移除，避免 Copy-Item 把 staged 嵌到 $app 内部。
+    const fallbackBlock = win.slice(win.indexOf('Move-Item -LiteralPath $staged -Destination $app -Force'));
+    expect(fallbackBlock.indexOf('Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue')).toBeLessThan(
+      fallbackBlock.indexOf('Copy-Item -LiteralPath $staged -Destination $app -Recurse -Force')
+    );
     // OTA 脚本只替换 resources/app，不能走完整包整目录替换逻辑。
     expect(win).not.toContain('Move-Item -LiteralPath $staged -Destination $target');
   });
@@ -813,7 +1009,8 @@ describe('OTA 更新脚本生成', () => {
       stagedAppDir: "/tmp/O'Brien/updates/9.9.9/extracted/resources/app",
       backupDir: "/opt/O'Brien/LanStock-linux-x64/resources/app.old-123",
       exeName: 'LanStock',
-      pid: 4321
+      pid: 4321,
+      logFile: "/home/o'brien/.config/LanStock/updates/last-install-error.log"
     });
     expect(linux).toContain("TARGET='/opt/O'\\''Brien/LanStock-linux-x64'");
     expect(linux).toContain('APP="$TARGET/resources/app"');
@@ -821,14 +1018,22 @@ describe('OTA 更新脚本生成', () => {
     expect(linux).toContain("BACKUP='/opt/O'\\''Brien/LanStock-linux-x64/resources/app.old-123'");
     expect(linux).toContain("EXE='LanStock'");
     expect(linux).toContain('while kill -0 4321');
-    expect(linux).toContain('if ! mv "$APP" "$BACKUP"; then exit 1; fi');
+    expect(linux).toContain('if ! mv "$APP" "$BACKUP"; then');
+    expect(linux).toContain("write_error '无法备份当前应用资源目录'");
     expect(linux).toContain('if ! mv "$STAGED" "$APP"; then');
     expect(linux).toContain('if ! cp -a "$STAGED" "$APP"; then');
+    expect(linux).toContain('rollback');
     expect(linux).toContain('rm -rf "$APP"');
     expect(linux).toContain('mv "$BACKUP" "$APP" 2>/dev/null || true');
     expect(linux).toContain('nohup "./$EXE"');
     expect(linux).toContain('rm -rf "$BACKUP"');
     expect(linux).not.toContain('STAGED=\'/opt/');
+    const rollbackBlock = linux.slice(linux.indexOf('rollback() {'), linux.indexOf('i=0'));
+    expect(rollbackBlock).toContain('if [ -e "$BACKUP" ]; then');
+    expect(rollbackBlock.indexOf('rm -rf "$APP"')).toBeLessThan(
+      rollbackBlock.indexOf('mv "$BACKUP" "$APP"')
+    );
+    expect(linux).toContain(`LOG=${shQuote("/home/o'brien/.config/LanStock/updates/last-install-error.log")}`);
   });
 });
 
@@ -920,12 +1125,58 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('sevenZipPath 不存在、是目录或不可执行时，.tar.xz/.7z 在下载网络请求前即失败', async () => {
+    const dir = await tempDir('adapter-invalid-7za');
+    const directoryAsTool = path.join(dir, '7za-dir');
+    await fsp.mkdir(directoryAsTool);
+    const missingTool = path.join(dir, 'missing-7za');
+    const dummy = Buffer.from('dummy');
+    const names = ['LanStock-9.9.9-linux-x64.tar.xz', 'LanStock-9.9.9-windows-x64-portable.7z'];
+    for (const sevenZipPath of [missingTool, directoryAsTool]) {
+      const fetchImpl = vi.fn(async () => new Response('x', { status: 200 }));
+      const adapter = createDesktopUpdateAdapter({
+        userDataDir: path.join(dir, 'user-data'),
+        exePath: path.join(dir, 'LanStock-linux-x64', 'LanStock'),
+        isPackaged: true,
+        platform: 'linux',
+        fetchImpl,
+        sevenZipPath
+      });
+      for (const name of names) {
+        const asset = makeUpdateAsset(name, dummy);
+        await expect(
+          adapter.download(asset, makeRelease(asset), () => undefined, new AbortController().signal)
+        ).rejects.toThrow('缺少内置解压组件');
+      }
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+    if (process.platform !== 'win32') {
+      const nonExecutable = path.join(dir, '7za-noexec');
+      await fsp.writeFile(nonExecutable, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+      const fetchImpl = vi.fn(async () => new Response('x', { status: 200 }));
+      const adapter = createDesktopUpdateAdapter({
+        userDataDir: path.join(dir, 'user-data-posix'),
+        exePath: path.join(dir, 'LanStock-linux-x64', 'LanStock'),
+        isPackaged: true,
+        platform: 'linux',
+        fetchImpl,
+        sevenZipPath: nonExecutable
+      });
+      const asset = makeUpdateAsset(names[0], dummy);
+      await expect(
+        adapter.download(asset, makeRelease(asset), () => undefined, new AbortController().signal)
+      ).rejects.toThrow('不可用');
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  });
+
   it('Linux OTA 包：packageKind=ota 进入 mode=ota，校验 main.cjs 并生成仅替换 resources/app 的回滚脚本', async () => {
     const dir = await tempDir('adapter-ota');
     const userDataDir = path.join(dir, 'user-data');
     const parentDir = path.join(dir, "O'Brien");
     await fsp.mkdir(parentDir, { recursive: true });
     const targetDir = path.join(parentDir, 'LanStock-linux-x64');
+    await fsp.mkdir(path.join(targetDir, 'resources'), { recursive: true });
     const archivePath = path.join(dir, 'fixture-ota.tar.xz');
     const buffer = await makeTarXz(
       [
@@ -991,6 +1242,9 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     expect(script).toContain('rm -rf "$BACKUP"');
     // 不应把整目录（extractDir）当成 STAGED。
     expect(script).not.toContain(`STAGED=${shQuote(extractDir)}\n`);
+    // OTA 安装权限探针只会在 resources 下临时创建并删除探针文件，不残留任何文件。
+    expect((await fsp.readdir(path.join(targetDir, 'resources'))).filter((name) => name.includes('.lanstock-update-probe-'))).toEqual([]);
+    expect(script).toContain(`LOG=${shQuote(installErrorLogPath(userDataDir))}`);
     expect(unref).toHaveBeenCalledTimes(1);
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(quit).toHaveBeenCalledTimes(1);
@@ -1008,7 +1262,7 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     );
     const userDataDir = path.join(dir, 'user-data');
     const installRoot = path.join(dir, 'install', 'LanStock-linux-x64');
-    await fsp.mkdir(installRoot, { recursive: true });
+    await fsp.mkdir(path.join(installRoot, 'resources'), { recursive: true });
     const goodAsset = makeUpdateAsset(otaName, goodBuffer);
     const { spawnImpl } = mockSpawn();
     const adapter = createDesktopUpdateAdapter({
@@ -1195,12 +1449,15 @@ describe('Windows OTA 脚本真实执行', () => {
     await fsp.writeFile(path.join(appDir, 'marker.txt'), 'old-app');
     await fsp.writeFile(path.join(appDir, 'package.json'), JSON.stringify({ version: '1.0.0' }));
     const backupDir = path.join(resourcesDir, 'app.old-1700000000001');
+    const userDataDir = path.join(dir, 'user-data');
+    const logFile = installErrorLogPath(userDataDir);
     const script = buildWindowsOtaApplyScript({
       targetDir,
       stagedAppDir: path.join(dir, 'updates', 'missing-staged-app'),
       backupDir,
       exeName: 'LanStock.exe',
-      pid: 2147483646
+      pid: 2147483646,
+      logFile
     });
     const result = runWindowsScript(dir, script);
     expect(result.status, result.stderr).toBe(0);
@@ -1210,5 +1467,296 @@ describe('Windows OTA 脚本真实执行', () => {
     });
     expect(fs.existsSync(backupDir)).toBe(false);
     expect(fs.existsSync(path.join(targetDir, 'LanStock.exe'))).toBe(false);
+    // 未捕获异常写入 userData/updates/last-install-error.log，下次启动消费一次后删除。
+    expect(fs.existsSync(logFile)).toBe(true);
+    const reason = await consumeInstallErrorLog(userDataDir);
+    expect(reason).toContain('更新安装失败');
+    expect(fs.existsSync(logFile)).toBe(false);
+    await expect(consumeInstallErrorLog(userDataDir)).resolves.toBeNull();
+  });
+});
+
+describe('Windows 完整包脚本真实执行', () => {
+  it.skipIf(process.platform !== 'win32')('同卷替换成功并清理 staged/备份，不写失败日志', async () => {
+    const dir = await tempDir('full-real');
+    const targetDir = path.join(dir, 'LanStock-win32-x64');
+    await fsp.mkdir(targetDir, { recursive: true });
+    await fsp.writeFile(path.join(targetDir, 'marker.txt'), 'old-app');
+    const whereExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'where.exe');
+    await fsp.copyFile(whereExe, path.join(targetDir, 'LanStock.exe'));
+    const stagedDir = path.join(dir, 'updates', '9.9.9', 'staged');
+    await fsp.mkdir(path.join(stagedDir, 'resources', 'app'), { recursive: true });
+    await fsp.writeFile(path.join(stagedDir, 'marker.txt'), 'new-app');
+    const backupDir = `${targetDir}.old-1700000000000`;
+    const userDataDir = path.join(dir, 'user-data');
+    const logFile = installErrorLogPath(userDataDir);
+    const script = buildWindowsApplyScript({
+      targetDir,
+      stagedDir,
+      backupDir,
+      exeName: 'LanStock.exe',
+      pid: 2147483646,
+      logFile
+    });
+    const result = runWindowsScript(dir, script);
+    expect(result.status, result.stderr).toBe(0);
+    expect(await fsp.readFile(path.join(targetDir, 'marker.txt'), 'utf8')).toBe('new-app');
+    expect(fs.existsSync(stagedDir)).toBe(false);
+    expect(fs.existsSync(backupDir)).toBe(false);
+    expect(fs.existsSync(logFile)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  });
+
+  it.skipIf(process.platform !== 'win32')('staged 复制失败时移除残缺目标、恢复备份并写入失败日志', async () => {
+    const dir = await tempDir('full-real-rollback');
+    const targetDir = path.join(dir, 'LanStock-win32-x64');
+    await fsp.mkdir(targetDir, { recursive: true });
+    await fsp.writeFile(path.join(targetDir, 'marker.txt'), 'old-app');
+    const backupDir = `${targetDir}.old-1700000000001`;
+    const stagedDir = path.join(dir, 'updates', 'missing-staged');
+    const userDataDir = path.join(dir, 'user-data');
+    const logFile = installErrorLogPath(userDataDir);
+    const script = buildWindowsApplyScript({
+      targetDir,
+      stagedDir,
+      backupDir,
+      exeName: 'LanStock.exe',
+      pid: 2147483646,
+      logFile
+    });
+    const result = runWindowsScript(dir, script);
+    expect(result.status, result.stderr).toBe(0);
+    expect(await fsp.readFile(path.join(targetDir, 'marker.txt'), 'utf8')).toBe('old-app');
+    expect(fs.existsSync(backupDir)).toBe(false);
+    expect(fs.existsSync(logFile)).toBe(true);
+    const reason = await consumeInstallErrorLog(userDataDir);
+    expect(reason).toContain('更新安装失败');
+    expect(fs.existsSync(logFile)).toBe(false);
+  });
+});
+
+describe('Linux 自替换脚本回滚（POSIX）', () => {
+  async function makeFakeTools(dir: string, stagedPath: string, appPath: string): Promise<string> {
+    const fakeBin = path.join(dir, 'fake-bin');
+    await fsp.mkdir(fakeBin, { recursive: true });
+    await fsp.writeFile(
+      path.join(fakeBin, 'mv'),
+      [
+        '#!/bin/sh',
+        `if [ "$1" = ${shQuote(stagedPath)} ] && [ "$2" = ${shQuote(appPath)} ]; then exit 1; fi`,
+        'exec /bin/mv "$@"',
+        ''
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    // 模拟 cp -a 中途失败留下残缺目标目录。
+    await fsp.writeFile(
+      path.join(fakeBin, 'cp'),
+      ['#!/bin/sh', 'target="$3"', 'mkdir -p "$target"', 'printf partial > "$target/partial.txt"', 'exit 1', ''].join(
+        '\n'
+      ),
+      { mode: 0o755 }
+    );
+    return fakeBin;
+  }
+
+  it.skipIf(process.platform === 'win32')(
+    '完整包 mv 失败且 cp -a 产生残缺目录时，先删除残缺目标再恢复备份',
+    async () => {
+      const dir = await tempDir('linux-full-rollback');
+      const targetDir = path.join(dir, 'LanStock-linux-x64');
+      await fsp.mkdir(path.join(targetDir, 'resources', 'app'), { recursive: true });
+      await fsp.writeFile(path.join(targetDir, 'marker.txt'), 'old-app');
+      await fsp.writeFile(path.join(targetDir, 'resources', 'app', 'marker.txt'), 'old-resource');
+      const stagedDir = path.join(dir, 'staged');
+      await fsp.mkdir(path.join(stagedDir, 'resources'), { recursive: true });
+      await fsp.writeFile(path.join(stagedDir, 'marker.txt'), 'new-app');
+      const backupDir = `${targetDir}.old-1`;
+      const userDataDir = path.join(dir, 'user-data');
+      const logFile = installErrorLogPath(userDataDir);
+      const fakeBin = await makeFakeTools(dir, stagedDir, targetDir);
+      const scriptPath = path.join(dir, 'apply-update.sh');
+      await fsp.writeFile(
+        scriptPath,
+        buildLinuxApplyScript({
+          targetDir,
+          stagedDir,
+          backupDir,
+          exeName: 'LanStock',
+          pid: 2147483647,
+          logFile
+        }),
+        { mode: 0o755 }
+      );
+      const env = { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ''}` };
+      const result = runPosixScript(scriptPath, env);
+      expect(result.status).toBe(1);
+      expect(await fsp.readFile(path.join(targetDir, 'marker.txt'), 'utf8')).toBe('old-app');
+      expect(await fsp.readFile(path.join(targetDir, 'resources', 'app', 'marker.txt'), 'utf8')).toBe(
+        'old-resource'
+      );
+      // 不得出现旧目录被嵌入残缺目录（target/LanStock-linux-x64/...）的情况。
+      expect(fs.existsSync(path.join(targetDir, path.basename(targetDir)))).toBe(false);
+      expect(fs.existsSync(path.join(targetDir, 'partial.txt'))).toBe(false);
+      expect(fs.existsSync(backupDir)).toBe(false);
+      expect(fs.existsSync(stagedDir)).toBe(true);
+      expect(await consumeInstallErrorLog(userDataDir)).toContain('更新安装失败');
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'OTA mv 失败且 cp -a 产生残缺目录时，先删除残缺 APP 再恢复备份',
+    async () => {
+      const dir = await tempDir('linux-ota-rollback');
+      const targetDir = path.join(dir, 'LanStock-linux-x64');
+      const appDir = path.join(targetDir, 'resources', 'app');
+      await fsp.mkdir(appDir, { recursive: true });
+      await fsp.writeFile(path.join(appDir, 'marker.txt'), 'old-app');
+      const stagedAppDir = path.join(dir, 'staged', 'resources', 'app');
+      await fsp.mkdir(stagedAppDir, { recursive: true });
+      await fsp.writeFile(path.join(stagedAppDir, 'marker.txt'), 'new-app');
+      const backupDir = path.join(targetDir, 'resources', 'app.old-1');
+      const userDataDir = path.join(dir, 'user-data');
+      const logFile = installErrorLogPath(userDataDir);
+      const fakeBin = await makeFakeTools(dir, stagedAppDir, appDir);
+      const scriptPath = path.join(dir, 'apply-update.sh');
+      await fsp.writeFile(
+        scriptPath,
+        buildLinuxOtaApplyScript({
+          targetDir,
+          stagedAppDir,
+          backupDir,
+          exeName: 'LanStock',
+          pid: 2147483647,
+          logFile
+        }),
+        { mode: 0o755 }
+      );
+      const env = { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ''}` };
+      const result = runPosixScript(scriptPath, env);
+      expect(result.status).toBe(1);
+      expect(await fsp.readFile(path.join(appDir, 'marker.txt'), 'utf8')).toBe('old-app');
+      expect(fs.existsSync(path.join(appDir, path.basename(appDir)))).toBe(false);
+      expect(fs.existsSync(path.join(appDir, 'partial.txt'))).toBe(false);
+      expect(fs.existsSync(backupDir)).toBe(false);
+      expect(fs.existsSync(stagedAppDir)).toBe(true);
+      expect(await consumeInstallErrorLog(userDataDir)).toContain('更新安装失败');
+    }
+  );
+});
+
+describe('安装权限探针与失败日志', () => {
+  it('probeDirectoryWritable 在可写目录创建并清理探针，不删除用户文件', async () => {
+    const dir = await tempDir('probe-ok');
+    await fsp.writeFile(path.join(dir, 'user-file.txt'), 'keep');
+    const before = (await fsp.readdir(dir)).sort();
+    await expect(probeDirectoryWritable(dir, '目录不可写')).resolves.toBeUndefined();
+    expect((await fsp.readdir(dir)).sort()).toEqual(before);
+    expect(await fsp.readFile(path.join(dir, 'user-file.txt'), 'utf8')).toBe('keep');
+  });
+
+  it('probeDirectoryWritable 对不存在或非目录目标报错且不改动目标', async () => {
+    const dir = await tempDir('probe-fail');
+    const missing = path.join(dir, 'missing');
+    await expect(probeDirectoryWritable(missing, '目录不可写')).rejects.toThrow('目录不可写');
+    expect(fs.existsSync(missing)).toBe(false);
+    const file = path.join(dir, 'not-a-directory');
+    await fsp.writeFile(file, 'user-data');
+    await expect(probeDirectoryWritable(file, '目录不可写')).rejects.toThrow('目录不可写');
+    expect(await fsp.readFile(file, 'utf8')).toBe('user-data');
+  });
+
+  it('安装失败日志经规范化/截断，消费后删除且只返回一次', async () => {
+    const dir = await tempDir('install-log');
+    const userDataDir = path.join(dir, 'user-data');
+    const logPath = installErrorLogPath(userDataDir);
+    await writeInstallErrorLog(userDataDir, `第一行\r\n\u0000第二行 ${'x'.repeat(2000)}`);
+    const raw = await fsp.readFile(logPath, 'utf8');
+    expect(raw.length).toBeLessThanOrEqual(1024);
+    expect(raw.trim()).not.toMatch(/[\r\n]/);
+    const reason = await consumeInstallErrorLog(userDataDir);
+    expect(reason).toBeTruthy();
+    expect(reason).toContain('第一行 第二行');
+    expect(fs.existsSync(logPath)).toBe(false);
+    await expect(consumeInstallErrorLog(userDataDir)).resolves.toBeNull();
+
+    // 兼容旧脚本/Windows PowerShell 写入的 UTF-8 BOM。
+    await fsp.mkdir(path.dirname(logPath), { recursive: true });
+    await fsp.writeFile(logPath, '\ufeff更新安装失败：带 BOM 的原因\n', 'utf8');
+    await expect(consumeInstallErrorLog(userDataDir)).resolves.toBe('更新安装失败：带 BOM 的原因');
+    await expect(consumeInstallErrorLog(path.join(dir, 'no-such-user-data'))).resolves.toBeNull();
+  });
+
+  it('平台映射仅支持 Windows/Linux，其它平台使用明确的不支持控制器', async () => {
+    expect(resolveDesktopUpdatePlatform('win32')).toBe('windows');
+    expect(resolveDesktopUpdatePlatform('linux')).toBe('linux');
+    expect(resolveDesktopUpdatePlatform('darwin')).toBeNull();
+    expect(resolveDesktopUpdatePlatform('freebsd')).toBeNull();
+    const controller = createUnsupportedDesktopUpdateController('1.0.0');
+    const status = controller.getStatus();
+    expect(status).toMatchObject({ platform: 'web', supported: false, installSupported: false, phase: 'idle' });
+    expect(status.platform).not.toBe('linux');
+    expect(status.message).toContain('不支持');
+    await expect(controller.check()).resolves.toMatchObject({ supported: false, installSupported: false });
+    await expect(controller.download()).resolves.toMatchObject({ supported: false });
+    await expect(controller.install()).resolves.toMatchObject({ supported: false });
+  });
+
+  it('OTA 在 targetDir/resources 缺失、完整包在父目录缺失时不启动安装脚本', async () => {
+    const dir = await tempDir('adapter-probe-fail');
+
+    const otaBuffer = await makeTarXz(
+      [
+        { name: 'resources/app/package.json', data: Buffer.from(JSON.stringify({ version: '9.9.9' })) },
+        { name: 'resources/app/main.cjs', data: Buffer.from('main') }
+      ],
+      path.join(dir, 'ota.tar.xz')
+    );
+    const otaAsset = makeUpdateAsset('LanStock-9.9.9-linux-x64-ota-electron45.8.2.tar.xz', otaBuffer, {
+      packageKind: 'ota'
+    });
+    const otaTarget = path.join(dir, 'ota-install', 'LanStock-linux-x64');
+    await fsp.mkdir(otaTarget, { recursive: true });
+    const otaSpawn = mockSpawn();
+    const otaAdapter = createDesktopUpdateAdapter({
+      userDataDir: path.join(dir, 'user-data-ota'),
+      exePath: path.join(otaTarget, 'LanStock'),
+      isPackaged: true,
+      platform: 'linux',
+      fetchImpl: vi.fn(async () => new Response(new Uint8Array(otaBuffer), { status: 200 })),
+      spawnImpl: otaSpawn.spawnImpl,
+      sevenZipPath
+    });
+    await otaAdapter.download(otaAsset, makeRelease(otaAsset), () => undefined, new AbortController().signal);
+    await expect(otaAdapter.install(makeRelease(otaAsset))).rejects.toThrow('不可写');
+    expect(otaSpawn.spawnImpl).not.toHaveBeenCalled();
+    expect(await fsp.readdir(otaTarget)).toEqual([]);
+
+    const fullBuffer = await makeTarXz(
+      [
+        { name: 'LanStock-linux-x64/LanStock', data: Buffer.from('#!/bin/sh\n'), mode: 0o755 },
+        {
+          name: 'LanStock-linux-x64/resources/app/package.json',
+          data: Buffer.from(JSON.stringify({ version: '9.9.9' }))
+        }
+      ],
+      path.join(dir, 'full.tar.xz')
+    );
+    const fullAsset = makeUpdateAsset('LanStock-9.9.9-linux-x64.tar.xz', fullBuffer);
+    const fullTarget = path.join(dir, 'missing-parent', 'LanStock-linux-x64');
+    const fullSpawn = mockSpawn();
+    const fullAdapter = createDesktopUpdateAdapter({
+      userDataDir: path.join(dir, 'user-data-full'),
+      exePath: path.join(fullTarget, 'LanStock'),
+      isPackaged: true,
+      platform: 'linux',
+      fetchImpl: vi.fn(async () => new Response(new Uint8Array(fullBuffer), { status: 200 })),
+      spawnImpl: fullSpawn.spawnImpl,
+      sevenZipPath
+    });
+    await fullAdapter.download(fullAsset, makeRelease(fullAsset), () => undefined, new AbortController().signal);
+    await expect(fullAdapter.install(makeRelease(fullAsset))).rejects.toThrow('不可写');
+    expect(fullSpawn.spawnImpl).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(dir, 'missing-parent'))).toBe(false);
   });
 });
