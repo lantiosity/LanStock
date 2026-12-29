@@ -32,6 +32,8 @@ export type UpdateControllerOptions = {
   currentVersion: string;
   platform: AppUpdatePlatform;
   arch: string;
+  /** 当前运行时的 Electron 版本（如 process.versions.electron）；用于优先匹配同版本的 OTA 增量包。 */
+  electronVersion?: string;
   adapter?: UpdateAdapter | null;
   fetchImpl?: UpdateFetchLike;
   /** 仅测试或镜像环境覆盖 GitHub 更新清单地址。 */
@@ -369,8 +371,13 @@ export function createUpdateController(options: UpdateControllerOptions): Update
             if (result.ok) currentChannels[result.channel] = result.payload;
           }
           return (
-            selectUpdateReleaseFromChannels(currentChannels, options.currentVersion, options.platform, options.arch) !==
-            null
+            selectUpdateReleaseFromChannels(
+              currentChannels,
+              options.currentVersion,
+              options.platform,
+              options.arch,
+              { electronVersion: options.electronVersion }
+            ) !== null
           );
         };
         const results = await collectMetadata(
@@ -401,7 +408,8 @@ export function createUpdateController(options: UpdateControllerOptions): Update
           channels,
           options.currentVersion,
           options.platform,
-          options.arch
+          options.arch,
+          { electronVersion: options.electronVersion }
         );
         if (release?.asset && !release.asset.sha256) {
           await resolveMissingDigest(release, channels, fetchImpl, timeoutMs, options.currentVersion);

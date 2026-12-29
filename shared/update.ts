@@ -75,18 +75,74 @@ export function isPrereleaseVersion(version: string): boolean {
   return (parseUpdateVersion(version)?.prerelease.length ?? 0) > 0;
 }
 
+export type UpdateArchiveMatcher = {
+  suffix: string;
+  packageKind: NonNullable<AppUpdateAsset['packageKind']>;
+};
+
+/** Linux 架构标签：Node 的 arm 统一映射为 armv7l；不支持的架构返回 null。 */
+function linuxArchLabel(arch: string): 'x64' | 'arm64' | 'armv7l' | null {
+  const label = arch === 'arm' || arch === 'armv7l' ? 'armv7l' : arch;
+  return label === 'x64' || label === 'arm64' || label === 'armv7l' ? label : null;
+}
+
+/** 清洗 Electron 版本号（trim、去掉开头 v、仅允许 [0-9A-Za-z.+-]）；空或非法返回空串。 */
+export function normalizeElectronVersion(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().replace(/^v/i, '');
+  return /^[0-9A-Za-z.+-]+$/.test(trimmed) ? trimmed : '';
+}
+
+/**
+ * 当前平台 / 架构可接受的完整包资产后缀，按优先级从高到低排列：
+ * Windows 新 7z 完整包优先于旧 zip；Linux 新 tar.xz 完整包优先于旧 tar.gz；Android 仅 universal APK。
+ */
 function archiveSuffix(platform: AppUpdatePlatform, arch: string): string[] {
   if (platform === 'windows') {
     if (arch !== 'x64' && arch !== 'arm64') return [];
-    return [`-windows-${arch}-portable.zip`];
+    return [`-windows-${arch}-portable.7z`, `-windows-${arch}-portable.zip`];
   }
   if (platform === 'linux') {
-    const label = arch === 'arm' || arch === 'armv7l' ? 'armv7l' : arch;
-    if (label !== 'x64' && label !== 'arm64' && label !== 'armv7l') return [];
-    return [`-linux-${label}.tar.gz`];
+    const label = linuxArchLabel(arch);
+    if (!label) return [];
+    return [`-linux-${label}.tar.xz`, `-linux-${label}.tar.gz`];
   }
   if (platform === 'android') return ['-android-universal.apk'];
   return [];
+}
+
+/** OTA 增量包只含 resources/app，后缀携带 Electron 版本，必须与当前运行时精确匹配。 */
+function otaArchiveSuffix(platform: AppUpdatePlatform, arch: string, electronVersion: string): string | null {
+  if (platform === 'windows') {
+    if (arch !== 'x64' && arch !== 'arm64') return null;
+    return `-windows-${arch}-ota-electron${electronVersion}.tar.xz`;
+  }
+  if (platform === 'linux') {
+    const label = linuxArchLabel(arch);
+    return label ? `-linux-${label}-ota-electron${electronVersion}.tar.xz` : null;
+  }
+  return null;
+}
+
+/**
+ * 按优先级返回当前平台 / 架构可匹配的资产后缀及包类型。
+ * 提供了合法 electronVersion 时 OTA 后缀排在完整包之前；否则只返回完整包后缀。
+ */
+function archiveSuffixes(
+  platform: AppUpdatePlatform,
+  arch: string,
+  electronVersion?: string
+): UpdateArchiveMatcher[] {
+  const suffixes = archiveSuffix(platform, arch);
+  if (suffixes.length === 0) return [];
+  const matchers: UpdateArchiveMatcher[] = [];
+  const electron = normalizeElectronVersion(electronVersion);
+  if (electron) {
+    const otaSuffix = otaArchiveSuffix(platform, arch, electron);
+    if (otaSuffix) matchers.push({ suffix: otaSuffix, packageKind: 'ota' });
+  }
+  for (const suffix of suffixes) matchers.push({ suffix, packageKind: 'full' });
+  return matchers;
 }
 
 export function isTrustedGithubAssetUrl(value: string): boolean {
@@ -348,71 +404,83 @@ function mergeReleasePayloads(channels: UpdateChannelPayloads): MergedRelease[] 
 function selectMergedAsset(
   release: MergedRelease,
   platform: AppUpdatePlatform,
-  arch: string
+  arch: string,
+  electronVersion?: string
 ): AppUpdateAsset | null {
-  const suffixes = archiveSuffix(platform, arch);
-  if (suffixes.length === 0) return null;
-  for (const [name, assets] of release.assets) {
-    if (!suffixes.some((suffix) => name.endsWith(suffix))) continue;
-    const unique = assets.filter((asset, index) => assets.findIndex((item) => item.url === asset.url) === index);
-    const github = unique.find((asset) => asset.channel === 'github');
-    const gitee = unique.find((asset) => asset.channel === 'gitee');
-    if (!github && !gitee) continue;
-    let giteeUsable = Boolean(gitee);
-    if (github && gitee) {
-      if (github.size > 0 && gitee.size > 0 && github.size !== gitee.size) giteeUsable = false;
-      if (github.sha256 && gitee.sha256 && github.sha256 !== gitee.sha256) giteeUsable = false;
+  const matchers = archiveSuffixes(platform, arch, electronVersion);
+  if (matchers.length === 0) return null;
+  // 按后缀优先级（OTA → 新完整包 → 旧完整包）查找，而不是按 API 返回的资产顺序。
+  for (const matcher of matchers) {
+    for (const [name, assets] of release.assets) {
+      if (!name.endsWith(matcher.suffix)) continue;
+      const unique = assets.filter((asset, index) => assets.findIndex((item) => item.url === asset.url) === index);
+      const github = unique.find((asset) => asset.channel === 'github');
+      const gitee = unique.find((asset) => asset.channel === 'gitee');
+      if (!github && !gitee) continue;
+      let giteeUsable = Boolean(gitee);
+      if (github && gitee) {
+        if (github.size > 0 && gitee.size > 0 && github.size !== gitee.size) giteeUsable = false;
+        if (github.sha256 && gitee.sha256 && github.sha256 !== gitee.sha256) giteeUsable = false;
+      }
+      const primary = github ?? gitee!;
+      const sources: AppUpdateSource[] = [];
+      if (gitee && giteeUsable) {
+        sources.push({ id: 'gitee', label: 'Gitee', url: gitee.url, kind: 'gitee' });
+      }
+      if (github) {
+        sources.push({ id: 'github', label: 'GitHub 官方', url: github.url, kind: 'github' });
+        sources.push(...buildGithubMirrorSources(github.url));
+      }
+      if (sources.length === 0) continue;
+      return {
+        name,
+        url: primary.url,
+        size: github?.size || (giteeUsable ? gitee?.size ?? 0 : 0) || 0,
+        sha256: github?.sha256 || (giteeUsable ? gitee?.sha256 ?? '' : '') || '',
+        packageKind: matcher.packageKind,
+        sources
+      };
     }
-    const primary = github ?? gitee!;
-    const sources: AppUpdateSource[] = [];
-    if (gitee && giteeUsable) {
-      sources.push({ id: 'gitee', label: 'Gitee', url: gitee.url, kind: 'gitee' });
-    }
-    if (github) {
-      sources.push({ id: 'github', label: 'GitHub 官方', url: github.url, kind: 'github' });
-      sources.push(...buildGithubMirrorSources(github.url));
-    }
-    if (sources.length === 0) continue;
-    return {
-      name,
-      url: primary.url,
-      size: github?.size || (giteeUsable ? gitee?.size ?? 0 : 0) || 0,
-      sha256: github?.sha256 || (giteeUsable ? gitee?.sha256 ?? '' : '') || '',
-      sources
-    };
   }
   return null;
 }
 
 type NormalizedRelease = AppUpdateRelease & { draft: boolean; rawAssets: unknown };
 
-/** 从单一 GitHub Release 的资产列表中选择当前平台 / 架构安装包，并附带官方与镜像来源。 */
+/**
+ * 从单一 GitHub Release 的资产列表中选择当前平台 / 架构安装包，并附带官方与镜像来源。
+ * 查找顺序遵循后缀优先级：匹配 Electron 版本的 OTA → 新完整包 → 旧完整包，不依赖资产数组顺序。
+ */
 export function selectUpdateAsset(
   rawAssets: unknown,
   platform: AppUpdatePlatform,
-  arch: string
+  arch: string,
+  electronVersion?: string
 ): AppUpdateAsset | null {
   if (!Array.isArray(rawAssets)) return null;
-  const suffixes = archiveSuffix(platform, arch);
-  if (suffixes.length === 0) return null;
-  for (const raw of rawAssets) {
-    if (!raw || typeof raw !== 'object') continue;
-    const record = raw as Record<string, unknown>;
-    const name = typeof record.name === 'string' ? record.name : '';
-    const url = typeof record.browser_download_url === 'string' ? record.browser_download_url : '';
-    if (!name || !suffixes.some((suffix) => name.endsWith(suffix))) continue;
-    if (!isTrustedGithubAssetUrl(url)) continue;
-    const size = Number(record.size);
-    return {
-      name,
-      url,
-      size: Number.isFinite(size) && size > 0 ? Math.trunc(size) : 0,
-      sha256: parseDigest(record),
-      sources: [
-        { id: 'github', label: 'GitHub 官方', url, kind: 'github' },
-        ...buildGithubMirrorSources(url)
-      ]
-    };
+  const matchers = archiveSuffixes(platform, arch, electronVersion);
+  if (matchers.length === 0) return null;
+  for (const matcher of matchers) {
+    for (const raw of rawAssets) {
+      if (!raw || typeof raw !== 'object') continue;
+      const record = raw as Record<string, unknown>;
+      const name = typeof record.name === 'string' ? record.name : '';
+      const url = typeof record.browser_download_url === 'string' ? record.browser_download_url : '';
+      if (!name || !name.endsWith(matcher.suffix)) continue;
+      if (!isTrustedGithubAssetUrl(url)) continue;
+      const size = Number(record.size);
+      return {
+        name,
+        url,
+        size: Number.isFinite(size) && size > 0 ? Math.trunc(size) : 0,
+        sha256: parseDigest(record),
+        packageKind: matcher.packageKind,
+        sources: [
+          { id: 'github', label: 'GitHub 官方', url, kind: 'github' },
+          ...buildGithubMirrorSources(url)
+        ]
+      };
+    }
   }
   return null;
 }
@@ -425,9 +493,10 @@ export function selectUpdateRelease(
   releases: unknown,
   currentVersion: string,
   platform: AppUpdatePlatform,
-  arch: string
+  arch: string,
+  electronVersion?: string
 ): AppUpdateRelease | null {
-  return selectUpdateReleaseFromChannels({ github: releases }, currentVersion, platform, arch);
+  return selectUpdateReleaseFromChannels({ github: releases }, currentVersion, platform, arch, { electronVersion });
 }
 
 /**
@@ -435,23 +504,26 @@ export function selectUpdateRelease(
  * - 忽略草稿与无法解析的标签；
  * - 当前为预发布版本时同时接受预发布与正式版本；当前为正式版本时只接受正式版本；
  * - 同一版本的安装包合并两端下载地址：Gitee、GitHub 官方与 GitHub 镜像；
+ * - 资产按后缀优先级选择：匹配 electronVersion 的 OTA → 新完整包 → 旧完整包，不依赖接口返回的资产顺序；
  * - 两端均无平台安装包的版本被忽略；按语义化版本选择，而不是按接口顺序或发布时间。
  */
 export function selectUpdateReleaseFromChannels(
   channels: UpdateChannelPayloads,
   currentVersion: string,
   platform: AppUpdatePlatform,
-  arch: string
+  arch: string,
+  options: { electronVersion?: string } = {}
 ): AppUpdateRelease | null {
   const current = parseUpdateVersion(currentVersion);
   if (!current || platform === 'web') return null;
   const allowPrerelease = current.prerelease.length > 0;
+  const electronVersion = options?.electronVersion;
   const candidates: NormalizedRelease[] = [];
   for (const release of mergeReleasePayloads(channels)) {
     if (release.draft) continue;
     if (!allowPrerelease && release.prerelease) continue;
     if (compareUpdateVersions(release.version, currentVersion) <= 0) continue;
-    const asset = selectMergedAsset(release, platform, arch);
+    const asset = selectMergedAsset(release, platform, arch, electronVersion);
     if (!asset) continue;
     candidates.push({
       version: release.version,

@@ -75,6 +75,12 @@ export type AppUpdateAsset = {
   /** 发布资产 digest（sha256 十六进制小写）；为空表示上游未提供校验值。 */
   sha256: string;
   /**
+   * 安装包类型：full 为完整包（首次安装或没有匹配 OTA 时的回退），
+   * ota 为仅包含 resources/app 的增量包（需匹配当前 Electron 版本）。
+   * 旧协议缺失该字段时按完整包处理。
+   */
+  packageKind?: 'full' | 'ota';
+  /**
    * 所有可信下载源。下载器会先测速再下载，失败时按排序回退到下一来源；
    * 缺省时兼容旧协议，仅使用 url（仍会校验来源白名单）。
    */

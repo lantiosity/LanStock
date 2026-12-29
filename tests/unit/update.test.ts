@@ -9,9 +9,11 @@ import {
   findUpdateChecksumSources,
   getUpdateAssetSources,
   isPrereleaseVersion,
+  normalizeElectronVersion,
   parseSha256Sums,
   parseUpdateVersion,
   probeUpdateSources,
+  selectUpdateAsset,
   selectUpdateRelease,
   selectUpdateReleaseFromChannels
 } from '../../shared/update';
@@ -172,6 +174,7 @@ describe('自动更新版本与发布选择', () => {
       url: androidUrl,
       size: 12345,
       sha256: 'a'.repeat(64),
+      packageKind: 'full',
       sources: [
         { id: 'github', label: 'GitHub 官方', url: androidUrl, kind: 'github' },
         ...expectedMirrorSources(androidUrl)
@@ -227,6 +230,7 @@ describe('自动更新版本与发布选择', () => {
       url: githubUrl,
       size: 12345,
       sha256: 'a'.repeat(64),
+      packageKind: 'full',
       sources: [
         { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' },
         { id: 'github', label: 'GitHub 官方', url: githubUrl, kind: 'github' },
@@ -346,6 +350,177 @@ describe('自动更新版本与发布选择', () => {
   });
 });
 
+describe('更新包格式与 OTA 优先级', () => {
+  const version = '0.4.0';
+  const electronVersion = '31.0.0';
+
+  it('优先选择新完整包（Windows .7z / Linux .tar.xz），旧格式仍可作为回退', () => {
+    const windowsZip = `LanStock-${version}-windows-x64-portable.zip`;
+    const windows7z = `LanStock-${version}-windows-x64-portable.7z`;
+    const windows = selectUpdateRelease(
+      [releaseFor(version, { assets: [assetFor(version, windowsZip), assetFor(version, windows7z)] })],
+      '0.2.0-alpha.2',
+      'windows',
+      'x64'
+    );
+    expect(windows?.asset).toMatchObject({ name: windows7z, packageKind: 'full' });
+
+    const linuxGz = `LanStock-${version}-linux-arm64.tar.gz`;
+    const linuxXz = `LanStock-${version}-linux-arm64.tar.xz`;
+    const linux = selectUpdateRelease(
+      [releaseFor(version, { assets: [assetFor(version, linuxGz), assetFor(version, linuxXz)] })],
+      '0.2.0-alpha.2',
+      'linux',
+      'arm64'
+    );
+    expect(linux?.asset).toMatchObject({ name: linuxXz, packageKind: 'full' });
+
+    // 发布中只有旧格式时继续兼容回退。
+    const legacyWindows = selectUpdateRelease(
+      [releaseFor(version, { assets: [assetFor(version, windowsZip)] })],
+      '0.2.0-alpha.2',
+      'windows',
+      'x64'
+    );
+    expect(legacyWindows?.asset).toMatchObject({ name: windowsZip, packageKind: 'full' });
+    const legacyLinux = selectUpdateRelease(
+      [releaseFor(version, { assets: [assetFor(version, linuxGz)] })],
+      '0.2.0-alpha.2',
+      'linux',
+      'arm64'
+    );
+    expect(legacyLinux?.asset).toMatchObject({ name: linuxGz, packageKind: 'full' });
+  });
+
+  it('electronVersion 匹配时 OTA 优先于完整包，即使完整包在资产列表中靠前', () => {
+    const fullName = `LanStock-${version}-windows-x64-portable.7z`;
+    const otaName = `LanStock-${version}-windows-x64-ota-electron${electronVersion}.tar.xz`;
+    const assets = [assetFor(version, fullName), assetFor(version, otaName)];
+    const release = releaseFor(version, { assets });
+
+    const selected = selectUpdateRelease([release], '0.2.0-alpha.2', 'windows', 'x64', electronVersion);
+    expect(selected?.asset).toMatchObject({ name: otaName, packageKind: 'ota' });
+    expect(selected?.asset?.url).toContain(otaName);
+
+    // 直接选择单 Release 的资产与合并通道入口都按同一优先级工作。
+    expect(selectUpdateAsset(assets, 'windows', 'x64', electronVersion)).toMatchObject({
+      name: otaName,
+      packageKind: 'ota'
+    });
+    const merged = selectUpdateReleaseFromChannels(
+      { github: [release] },
+      '0.2.0-alpha.2',
+      'windows',
+      'x64',
+      { electronVersion }
+    );
+    expect(merged?.asset).toMatchObject({ name: otaName, packageKind: 'ota' });
+  });
+
+  it('electronVersion 不匹配或未提供时回退到完整包', () => {
+    const fullName = `LanStock-${version}-windows-x64-portable.7z`;
+    const otaName = `LanStock-${version}-windows-x64-ota-electron${electronVersion}.tar.xz`;
+    const release = releaseFor(version, { assets: [assetFor(version, otaName), assetFor(version, fullName)] });
+
+    expect(selectUpdateRelease([release], '0.2.0-alpha.2', 'windows', 'x64')?.asset).toMatchObject({
+      name: fullName,
+      packageKind: 'full'
+    });
+    expect(selectUpdateRelease([release], '0.2.0-alpha.2', 'windows', 'x64', '30.5.1')?.asset).toMatchObject({
+      name: fullName,
+      packageKind: 'full'
+    });
+    // 仅有不匹配的 OTA 时不会把 OTA 当作完整包使用。
+    const otaOnly = releaseFor(version, { assets: [assetFor(version, otaName)] });
+    expect(selectUpdateRelease([otaOnly], '0.2.0-alpha.2', 'windows', 'x64', '30.5.1')).toBeNull();
+    expect(selectUpdateRelease([otaOnly], '0.2.0-alpha.2', 'windows', 'x64')).toBeNull();
+  });
+
+  it('Linux Node arm 映射为 armv7l，并优先匹配 armv7l OTA', () => {
+    const fullName = `LanStock-${version}-linux-armv7l.tar.xz`;
+    const otaName = `LanStock-${version}-linux-armv7l-ota-electron${electronVersion}.tar.xz`;
+    const release = releaseFor(version, { assets: [assetFor(version, fullName), assetFor(version, otaName)] });
+
+    const ota = selectUpdateRelease([release], '0.2.0-alpha.2', 'linux', 'arm', electronVersion);
+    expect(ota?.asset).toMatchObject({ name: otaName, packageKind: 'ota' });
+
+    const full = selectUpdateRelease([release], '0.2.0-alpha.2', 'linux', 'arm', '30.5.1');
+    expect(full?.asset).toMatchObject({ name: fullName, packageKind: 'full' });
+
+    // 显式传入 armv7l 时行为一致。
+    const rawAssets = releaseFor(version, { assets: [assetFor(version, otaName)] }).assets;
+    expect(selectUpdateAsset(rawAssets, 'linux', 'armv7l', electronVersion)).toMatchObject({
+      name: otaName,
+      packageKind: 'ota'
+    });
+  });
+
+  it('清洗 electronVersion：trim、去掉开头 v，非法值不生成 OTA 后缀', () => {
+    const fullName = `LanStock-${version}-windows-x64-portable.7z`;
+    const otaName = `LanStock-${version}-windows-x64-ota-electron${electronVersion}.tar.xz`;
+    const assets = [assetFor(version, otaName), assetFor(version, fullName)];
+    const release = releaseFor(version, { assets });
+
+    expect(normalizeElectronVersion(' v31.0.0 ')).toBe('31.0.0');
+    expect(normalizeElectronVersion('31.0.0-beta.1+build.2')).toBe('31.0.0-beta.1+build.2');
+    expect(normalizeElectronVersion('')).toBe('');
+    expect(normalizeElectronVersion('v')).toBe('');
+    expect(normalizeElectronVersion('31.0.0 beta')).toBe('');
+    expect(normalizeElectronVersion('31/0/0')).toBe('');
+    expect(normalizeElectronVersion(undefined)).toBe('');
+
+    // 带空白与前缀 v 的合法版本清洗后仍可匹配 OTA。
+    expect(selectUpdateRelease([release], '0.2.0-alpha.2', 'windows', 'x64', ' v31.0.0 ')?.asset).toMatchObject({
+      name: otaName,
+      packageKind: 'ota'
+    });
+    for (const invalid of ['', '   ', 'v', '31.0.0 beta', '31/0/0', '31_0_0', '31.0.0;rm']) {
+      expect(selectUpdateRelease([release], '0.2.0-alpha.2', 'windows', 'x64', invalid)?.asset).toMatchObject({
+        name: fullName,
+        packageKind: 'full'
+      });
+    }
+    // 只有 OTA 资产时，非法 electronVersion 不会命中任何后缀。
+    const otaOnly = releaseFor(version, { assets: [assetFor(version, otaName)] });
+    expect(selectUpdateRelease([otaOnly], '0.2.0-alpha.2', 'windows', 'x64', 'bad version')).toBeNull();
+  });
+
+  it('合并 GitHub 与 Gitee 同版本 OTA 资产时保留两端来源与 ota 类型', () => {
+    const otaName = `LanStock-${version}-linux-armv7l-ota-electron${electronVersion}.tar.xz`;
+    const fullName = `LanStock-${version}-linux-armv7l.tar.xz`;
+    const githubRelease = releaseFor(version, {
+      assets: [assetFor(version, fullName), assetFor(version, otaName)]
+    });
+    const giteeRelease = giteeReleaseFor(version, {
+      assets: [
+        giteeAssetFor(version, fullName),
+        giteeAssetFor(version, otaName, { digest: `sha256:${'a'.repeat(64)}`, size: 12345 })
+      ]
+    });
+    const merged = selectUpdateReleaseFromChannels(
+      { github: [githubRelease], gitee: [giteeRelease] },
+      '0.2.0-alpha.2',
+      'linux',
+      'arm',
+      { electronVersion }
+    );
+    expect(merged?.asset).toMatchObject({
+      name: otaName,
+      packageKind: 'ota',
+      size: 12345,
+      sha256: 'a'.repeat(64)
+    });
+    expect(merged?.asset?.sources?.map((source) => source.kind)).toEqual([
+      'gitee',
+      'github',
+      'github-mirror',
+      'github-mirror',
+      'github-mirror'
+    ]);
+    expect(merged?.asset?.sources?.[0]?.url).toBe(`${UPDATE_GITEE_DOWNLOAD_PREFIX}v${version}/${otaName}`);
+  });
+});
+
 describe('下载源测速', () => {
   function source(id: string, url: string, kind: AppUpdateSource['kind'] = 'github-mirror'): AppUpdateSource {
     return { id, label: id, url, kind };
@@ -455,6 +630,39 @@ describe('自动更新控制器', () => {
       now: () => new Date('2026-12-30T01:02:03.000Z')
     });
   }
+
+  it('控制器传入 electronVersion 时检查更新优先选择匹配的 OTA 安装包', async () => {
+    const { adapter } = makeAdapter();
+    const version = '0.3.0';
+    const otaName = `LanStock-${version}-windows-x64-ota-electron31.0.0.tar.xz`;
+    const fullName = `LanStock-${version}-windows-x64-portable.7z`;
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      if (url === UPDATE_RELEASES_API_URL) {
+        return new Response(
+          JSON.stringify([
+            releaseFor(version, {
+              // 完整包排在前面，验证控制器仍按后缀优先级选择 OTA。
+              assets: [assetFor(version, fullName), assetFor(version, otaName)]
+            })
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response('unexpected', { status: 404 });
+    };
+    const controller = createUpdateController({
+      currentVersion: '0.2.0-alpha.2',
+      platform: 'windows',
+      arch: 'x64',
+      electronVersion: '31.0.0',
+      adapter,
+      giteeReleasesUrl: null,
+      fetchImpl
+    });
+    const checked = await controller.check();
+    expect(checked.phase).toBe('available');
+    expect(checked.update?.asset).toMatchObject({ name: otaName, packageKind: 'ota' });
+  });
 
   it('检查更新 → 下载进度 → 就绪 → 安装的完整状态流转', async () => {
     const { adapter, download, install } = makeAdapter();
