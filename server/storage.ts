@@ -9,6 +9,7 @@
  * 该接口只接受配置的共享访问令牌；未配置 LANSTOCK_STORAGE_TOKEN 时保持禁用。
  */
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -19,6 +20,10 @@ import type {
   ServerStoragePutResponse,
   ServerStorageStatusResponse
 } from '../shared/contracts';
+import {
+  LCSC_IMAGE_HOST,
+  normalizeImageContentType
+} from './lcsc';
 
 export const STORAGE_FILE_NAME = 'inventory.json';
 export const DEFAULT_STORAGE_NAME = '团队库存服务器';
@@ -27,7 +32,17 @@ export const STORAGE_FORMAT_VERSION = 1;
 export const STORAGE_IMAGE_ASSET_FORMAT = 'lanstock-image';
 export const STORAGE_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 export const STORAGE_IMAGE_MAX_DATA_URL_LENGTH = 3_000_000;
+/** images/ 目录默认最多保存的主图资产文件数。 */
+export const STORAGE_IMAGE_DEFAULT_MAX_FILES = 10_000;
+/** images/ 目录默认最多占用的磁盘字节数（资产 JSON 文件大小之和，512MB）。 */
+export const STORAGE_IMAGE_DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+export const STORAGE_IMAGE_MAX_FILES_ENV = 'LANSTOCK_IMAGE_MAX_FILES';
+export const STORAGE_IMAGE_MAX_TOTAL_BYTES_ENV = 'LANSTOCK_IMAGE_MAX_TOTAL_BYTES';
 const STORAGE_IMAGE_ID_RE = /^[a-f0-9]{16,64}$/;
+const STORAGE_IMAGE_FILE_RE = /^[a-f0-9]{16,64}\.json$/;
+/** 标准 Base64（带填充、无空白字符）：仅允许 A-Z a-z 0-9 + / 与末尾 = 填充。 */
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const IMAGE_DATA_URL_RE = /^data:(image\/[a-z0-9.+-]+);base64,/i;
 
 export class StorageServiceError extends Error {
   readonly status: number;
@@ -72,6 +87,17 @@ export type ServerStorageOptions = {
   name?: string;
   /** 便于测试注入固定时间。 */
   now?: () => Date;
+  /** images/ 最大资产文件数；缺省读取 LANSTOCK_IMAGE_MAX_FILES，否则 10000。 */
+  maxImageFiles?: number;
+  /** images/ 最大总字节（磁盘占用）；缺省读取 LANSTOCK_IMAGE_MAX_TOTAL_BYTES，否则 512MB。 */
+  maxImageTotalBytes?: number;
+};
+
+type SnapshotFileSignature = {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
 };
 
 type StoredSnapshot = {
@@ -121,22 +147,71 @@ function validateImageAssetId(raw: unknown): string {
   return raw;
 }
 
+/**
+ * 严格解码标准 Base64：仅允许 A-Z a-z 0-9 + / 与规范 = 填充，拒绝空白字符、
+ * URL-safe 变体与非规范尾位；解码结果为空或重编码不一致时返回 null。
+ */
+export function decodeStrictBase64(encoded: unknown): Buffer | null {
+  if (typeof encoded !== 'string' || encoded.length === 0 || encoded.length % 4 !== 0) return null;
+  if (!STRICT_BASE64_RE.test(encoded)) return null;
+  let decoded: Buffer;
+  try {
+    decoded = Buffer.from(encoded, 'base64');
+  } catch {
+    return null;
+  }
+  if (decoded.length === 0) return null;
+  // Buffer.from 对非法字符较宽松；重编码比对确保是唯一规范表示且没有多余填充。
+  if (decoded.toString('base64') !== encoded) return null;
+  return decoded;
+}
+
+/** 主图资产 URL 必须是立创商城图片主机的 HTTPS 地址（无内嵌凭据、仅默认端口）。 */
+function isAllowedLcscImageAssetUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === 'https:' &&
+    url.hostname === LCSC_IMAGE_HOST &&
+    (!url.port || url.port === '443') &&
+    url.username === '' &&
+    url.password === ''
+  );
+}
+
 function validateImageAsset(value: unknown, expectedId: string): ImageAsset {
   if (!isRecord(value)) invalidFormat('imageAsset 必须为对象');
   if (value.format !== STORAGE_IMAGE_ASSET_FORMAT) invalidFormat('imageAsset.format 无效');
   if (value.version !== 1) invalidFormat('imageAsset.version 必须为 1');
   if (value.id !== expectedId) invalidFormat('imageAsset.id 与路径不一致');
-  if (typeof value.url !== 'string' || !/^https:\/\/alimg\.szlcsc\.com\//i.test(value.url)) {
+  if (typeof value.url !== 'string' || !isAllowedLcscImageAssetUrl(value.url)) {
     invalidFormat('imageAsset.url 必须为立创商城主图地址');
   }
-  if (typeof value.dataUrl !== 'string' || !/^data:image\/[a-z0-9.+-]+;base64,/i.test(value.dataUrl)) {
-    invalidFormat('imageAsset.dataUrl 必须为图片 data URL');
+  if (typeof value.dataUrl !== 'string' || value.dataUrl.length === 0) {
+    invalidFormat('imageAsset.dataUrl 必须为位图 data URL');
   }
   if (value.dataUrl.length > STORAGE_IMAGE_MAX_DATA_URL_LENGTH) {
     invalidFormat('imageAsset.dataUrl 超过大小限制');
   }
-  if (typeof value.contentType !== 'string' || !/^image\//i.test(value.contentType)) {
-    invalidFormat('imageAsset.contentType 必须为图片类型');
+  const dataUrlMatch = IMAGE_DATA_URL_RE.exec(value.dataUrl);
+  if (!dataUrlMatch) {
+    invalidFormat('imageAsset.dataUrl 必须为 Base64 编码的位图 data URL');
+  }
+  // 与同源主图代理保持一致：只接受位图白名单，显式拒绝 image/svg+xml 等可执行内容。
+  const dataUrlType = normalizeImageContentType(dataUrlMatch[1]);
+  if (!dataUrlType) {
+    invalidFormat('imageAsset.dataUrl 仅支持 JPEG、PNG、WebP、GIF 或 AVIF 位图');
+  }
+  const contentType = normalizeImageContentType(value.contentType);
+  if (!contentType) {
+    invalidFormat('imageAsset.contentType 仅支持 JPEG、PNG、WebP、GIF 或 AVIF 位图类型');
+  }
+  if (contentType !== dataUrlType) {
+    invalidFormat('imageAsset.contentType 与 dataUrl 声明的图片类型不一致');
   }
   if (
     typeof value.bytes !== 'number' ||
@@ -149,15 +224,16 @@ function validateImageAsset(value: unknown, expectedId: string): ImageAsset {
   if (typeof value.updatedAt !== 'string' || value.updatedAt.length === 0) {
     invalidFormat('imageAsset.updatedAt 必须为非空字符串');
   }
-  const encoded = value.dataUrl.slice(value.dataUrl.indexOf(',') + 1);
-  let decodedBytes = 0;
-  try {
-    decodedBytes = Buffer.from(encoded, 'base64').byteLength;
-  } catch {
-    invalidFormat('imageAsset.dataUrl 不是有效的 Base64');
+  const encoded = value.dataUrl.slice(dataUrlMatch[0].length);
+  const decoded = decodeStrictBase64(encoded);
+  if (!decoded) {
+    invalidFormat('imageAsset.dataUrl 不是有效的 Base64 数据');
   }
-  if (decodedBytes > STORAGE_IMAGE_MAX_BYTES) {
+  if (decoded.length > STORAGE_IMAGE_MAX_BYTES) {
     invalidFormat('imageAsset 图片数据超过大小限制');
+  }
+  if (decoded.length !== value.bytes) {
+    invalidFormat('imageAsset.bytes 与实际图片数据长度不一致');
   }
   return value as unknown as ImageAsset;
 }
@@ -254,6 +330,41 @@ function parseStoredSnapshot(raw: string): StoredSnapshot {
   return parsed as unknown as StoredSnapshot;
 }
 
+function parsePositiveIntegerEnv(raw: string | undefined): number | undefined {
+  const text = (raw ?? '').trim();
+  if (!/^\d+$/.test(text)) return undefined;
+  const value = Number(text);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function resolvePositiveLimit(optionValue: unknown, envValue: string | undefined, fallback: number): number {
+  if (typeof optionValue === 'number' && Number.isSafeInteger(optionValue) && optionValue > 0) return optionValue;
+  return parsePositiveIntegerEnv(envValue) ?? fallback;
+}
+
+function signatureOfStats(stats: Pick<Stats, 'size' | 'mtimeMs' | 'ctimeMs' | 'ino'>): SnapshotFileSignature {
+  return { size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, ino: stats.ino };
+}
+
+function sameFileSignature(a: SnapshotFileSignature | null, b: SnapshotFileSignature | null): boolean {
+  return (
+    a !== null &&
+    b !== null &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.ino === b.ino
+  );
+}
+
+function formatByteLimit(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (Number.isInteger(mb)) return `${mb}MB`;
+  const kb = bytes / 1024;
+  if (Number.isInteger(kb)) return `${kb}KB`;
+  return `${bytes} 字节`;
+}
+
 export function createServerStorage(options: ServerStorageOptions = {}): ServerStorageService {
   const configuredToken = options.token?.trim() ?? '';
   const enabled = configuredToken.length > 0;
@@ -263,9 +374,20 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
   const imagesDir = path.join(dir, 'images');
   const imageFilePath = (id: string) => path.join(imagesDir, `${id}.json`);
   const now = options.now ?? (() => new Date());
+  const maxImageFiles = resolvePositiveLimit(
+    options.maxImageFiles,
+    process.env[STORAGE_IMAGE_MAX_FILES_ENV],
+    STORAGE_IMAGE_DEFAULT_MAX_FILES
+  );
+  const maxImageTotalBytes = resolvePositiveLimit(
+    options.maxImageTotalBytes,
+    process.env[STORAGE_IMAGE_MAX_TOTAL_BYTES_ENV],
+    STORAGE_IMAGE_DEFAULT_MAX_TOTAL_BYTES
+  );
 
   let cacheLoaded = false;
   let cached: StoredSnapshot | null = null;
+  let cachedSignature: SnapshotFileSignature | null = null;
   let writeTail: Promise<void> = Promise.resolve();
 
   /** 串行化读写，保证并发 PUT 时修订号判断与文件写入原子一致。 */
@@ -293,34 +415,77 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
     }
   }
 
+  /**
+   * 读取快照；每次都先 stat 文件并比对大小 / mtime / ctime / inode，
+   * 管理员在外部热恢复或替换 inventory.json 后无需重启即可生效。
+   * 通过同一文件句柄 stat + 读取，避免与外部原子重命名交错读到不匹配的内容与签名。
+   */
   async function loadSnapshot(): Promise<StoredSnapshot | null> {
-    if (cacheLoaded) return cached;
+    let handle: fsp.FileHandle | undefined;
     try {
-      const raw = await fsp.readFile(filePath, 'utf8');
+      handle = await fsp.open(filePath, 'r');
+      const signature = signatureOfStats(await handle.stat());
+      if (cacheLoaded && cached !== null && sameFileSignature(cachedSignature, signature)) {
+        return cached;
+      }
+      const raw = await handle.readFile({ encoding: 'utf8' });
       cached = parseStoredSnapshot(raw);
+      cacheLoaded = true;
+      cachedSignature = signature;
+      return cached;
     } catch (error) {
+      if (error instanceof StorageServiceError) throw error;
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
         cached = null;
-      } else if (error instanceof StorageServiceError) {
-        throw error;
-      } else {
-        throw new StorageServiceError(500, 'INTERNAL', '读取团队库存数据失败，请检查服务器存储目录');
+        cacheLoaded = true;
+        cachedSignature = null;
+        return null;
       }
+      throw new StorageServiceError(500, 'INTERNAL', '读取团队库存数据失败，请检查服务器存储目录');
+    } finally {
+      await handle?.close().catch(() => undefined);
     }
-    cacheLoaded = true;
-    return cached;
   }
 
-  async function persistSnapshot(snapshot: StoredSnapshot): Promise<void> {
+  async function persistSnapshot(snapshot: StoredSnapshot): Promise<SnapshotFileSignature> {
     const tempPath = path.join(dir, `.${STORAGE_FILE_NAME}.${process.pid}.${randomUUID()}.tmp`);
     try {
       await fsp.mkdir(dir, { recursive: true });
       await fsp.writeFile(tempPath, JSON.stringify(snapshot), { encoding: 'utf8', mode: 0o600 });
+      // 记录临时文件签名：rename 后 inode 不变，可准确对应刚写入的快照内容。
+      const stats = await fsp.stat(tempPath);
       await fsp.rename(tempPath, filePath);
+      return signatureOfStats(stats);
     } catch {
       await fsp.rm(tempPath, { force: true }).catch(() => undefined);
       throw new StorageServiceError(500, 'INTERNAL', '保存团队库存数据失败，请检查服务器存储目录权限');
     }
+  }
+
+  /** 统计 images/ 下合法资产 JSON 文件的数量与磁盘占用（忽略临时文件与非法文件名）。 */
+  async function measureImagesUsage(): Promise<{ files: number; bytes: number }> {
+    let entries: string[];
+    try {
+      entries = await fsp.readdir(imagesDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { files: 0, bytes: 0 };
+      throw new StorageServiceError(500, 'INTERNAL', '读取团队服务器主图资产目录失败，请检查存储目录权限');
+    }
+    let files = 0;
+    let bytes = 0;
+    for (const entry of entries) {
+      if (!STORAGE_IMAGE_FILE_RE.test(entry)) continue;
+      try {
+        const stats = await fsp.stat(path.join(imagesDir, entry));
+        if (!stats.isFile()) continue;
+        files += 1;
+        bytes += stats.size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw new StorageServiceError(500, 'INTERNAL', '读取团队服务器主图资产信息失败，请检查存储目录权限');
+      }
+    }
+    return { files, bytes };
   }
 
   return {
@@ -366,9 +531,10 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
           updatedAt,
           data: input.data
         };
-        await persistSnapshot(next);
+        const signature = await persistSnapshot(next);
         cached = next;
         cacheLoaded = true;
+        cachedSignature = signature;
         return { revision, updatedAt };
       });
     },
@@ -406,10 +572,39 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
       const asset = validateImageAsset(assetRaw, id);
       return enqueue(async () => {
         const target = imageFilePath(id);
+        const serialized = JSON.stringify(asset);
+        const nextBytes = Buffer.byteLength(serialized, 'utf8');
+        let existingBytes: number | null = null;
+        try {
+          const stats = await fsp.stat(target);
+          if (stats.isFile()) existingBytes = stats.size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            throw new StorageServiceError(500, 'INTERNAL', '读取团队服务器主图资产失败，请检查存储目录权限');
+          }
+        }
+        // 配额：按 images/ 目录内资产 JSON 的磁盘占用计算；覆盖同一资产只计算增量，不重复占用配额。
+        const usage = await measureImagesUsage();
+        const projectedFiles = usage.files + (existingBytes === null ? 1 : 0);
+        const projectedBytes = usage.bytes - (existingBytes ?? 0) + nextBytes;
+        if (projectedFiles > maxImageFiles) {
+          throw new StorageServiceError(
+            413,
+            'STORAGE_QUOTA_EXCEEDED',
+            `团队服务器主图资产数量已达上限（${maxImageFiles} 个），请管理员清理后再试`
+          );
+        }
+        if (projectedBytes > maxImageTotalBytes) {
+          throw new StorageServiceError(
+            413,
+            'STORAGE_QUOTA_EXCEEDED',
+            `团队服务器主图资产存储空间不足（上限 ${formatByteLimit(maxImageTotalBytes)}），请管理员清理后再试`
+          );
+        }
         const tempPath = path.join(imagesDir, `.${id}.${process.pid}.${randomUUID()}.tmp`);
         try {
           await fsp.mkdir(imagesDir, { recursive: true });
-          await fsp.writeFile(tempPath, JSON.stringify(asset), { encoding: 'utf8', mode: 0o600 });
+          await fsp.writeFile(tempPath, serialized, { encoding: 'utf8', mode: 0o600 });
           await fsp.rename(tempPath, target);
         } catch {
           await fsp.rm(tempPath, { force: true }).catch(() => undefined);

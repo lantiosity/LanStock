@@ -4,11 +4,14 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import {
   APP_VERSION,
   CONTENT_SECURITY_POLICY,
+  GIT_PUT_JSON_BODY_LIMIT,
   JSON_BODY_LIMIT,
+  LCSC_IMAGE_CONTENT_SECURITY_POLICY,
+  STORAGE_JSON_BODY_LIMIT,
   createApp,
   staticCacheControl,
   type CreateAppOptions,
@@ -44,9 +47,6 @@ import type {
   LcscProduct,
   LcscSearchResponse
 } from '../../shared/contracts';
-
-const SERVER_TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const FIXTURE_C8734 = fs.readFileSync(path.resolve(SERVER_TEST_DIR, '../fixtures/lcsc/c8734-page1.html'), 'utf8');
 
 /* ------------------------------ 测试基础设施 ------------------------------ */
 
@@ -279,7 +279,11 @@ describe('GET /api/health 与安全响应头', () => {
   });
 
   it('CSP 常量包含规范要求的全部指令，且不允许 unsafe-eval', () => {
-    expect(JSON_BODY_LIMIT).toBe('25mb');
+    // 普通 API 默认 1MB；只有团队存储与 Git file/put 放宽到 25MB。
+    expect(JSON_BODY_LIMIT).toBe('1mb');
+    expect(STORAGE_JSON_BODY_LIMIT).toBe('25mb');
+    expect(GIT_PUT_JSON_BODY_LIMIT).toBe('25mb');
+    expect(LCSC_IMAGE_CONTENT_SECURITY_POLICY).toBe("default-src 'none'; sandbox");
     expect(CONTENT_SECURITY_POLICY).toBe(
       "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; worker-src 'self' blob:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
     );
@@ -579,6 +583,8 @@ describe('GET /api/lcsc/detail/:code 与 /api/lcsc/item/:id', () => {
     const res = await request(`/api/lcsc/image?url=${encodeURIComponent(source)}`);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('image/png');
+    expect(res.headers.get('content-security-policy')).toBe(LCSC_IMAGE_CONTENT_SECURITY_POLICY);
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     expect(res.headers.get('cache-control')).toContain('private');
     expect(Array.from(new Uint8Array(await res.arrayBuffer()))).toEqual([1, 2, 3]);
 
@@ -596,6 +602,9 @@ describe('GET /api/lcsc/detail/:code 与 /api/lcsc/item/:id', () => {
       `/api/lcsc/image?url=${encodeURIComponent('https://alimg.szlcsc.com/badtype.jpg')}`
     );
     expect(badType.status).toBe(502);
+    await expect(badType.json()).resolves.toMatchObject({ error: { code: 'LCSC_UPSTREAM' } });
+    // 错误响应同样带主图代理的独立 CSP，且不继承页面 CSP。
+    expect(badType.headers.get('content-security-policy')).toBe(LCSC_IMAGE_CONTENT_SECURITY_POLICY);
   });
 });
 

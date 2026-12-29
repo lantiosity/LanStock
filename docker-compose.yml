@@ -11,5 +11,14 @@ services:
       LANSTOCK_STORAGE_TOKEN: "${LANSTOCK_STORAGE_TOKEN:-}"
       LANSTOCK_STORAGE_DIR: "/data"
       LANSTOCK_STORAGE_NAME: "${LANSTOCK_STORAGE_NAME:-团队库存服务器}"
+      # images/ 主图资产配额：文件数上限与总磁盘字节上限（默认 10000 个 / 512MB）。
+      LANSTOCK_IMAGE_MAX_FILES: "${LANSTOCK_IMAGE_MAX_FILES:-10000}"
+      LANSTOCK_IMAGE_MAX_TOTAL_BYTES: "${LANSTOCK_IMAGE_MAX_TOTAL_BYTES:-536870912}"
     volumes:
-      - ./data:/data
+      # 容器以非 root 用户 node（uid/gid 1000）运行。命名卷由镜像初始化，/data 属主会自动继承为 node；
+      # 若改用宿主机目录（如 ./data:/data），请先在宿主机执行 chown -R 1000:1000 ./data，否则服务无法写入。
+      # 注意：旧版本使用 ./data:/data 时的数据不会自动迁移到命名卷，升级前请先备份或手动复制旧数据。
+      - lanstock-data:/data
+
+volumes:
+  lanstock-data:

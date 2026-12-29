@@ -39,6 +39,13 @@ import {
 import { GitServiceError, createGitService, type GitFetchLike, type GitService } from './git';
 import { createGitOAuthService, type GitOAuthService } from './oauth';
 import { createServerStorage, StorageServiceError, type ServerStorageService } from './storage';
+import {
+  DEFAULT_RATE_LIMITS,
+  createRateLimiter,
+  rateLimitMiddleware,
+  type RateLimitBucket,
+  type RateLimitRule
+} from './rate-limit';
 import { createUpdateController, type UpdateController } from './update';
 import {
   canExposeLocalSystemIdentity,
@@ -48,8 +55,15 @@ import {
 import { APP_VERSION } from '../shared/version';
 
 export { APP_VERSION };
-export const JSON_BODY_LIMIT = '25mb';
+/** 普通 API 的 JSON 请求体上限：仅需要大负载的路由单独放宽，避免所有接口都接受 25MB。 */
+export const JSON_BODY_LIMIT = '1mb';
+/** 团队存储快照与主图资产（dataUrl 最长约 3MB、解码后最多 2MB）需要较大请求体上限。 */
+export const STORAGE_JSON_BODY_LIMIT = '25mb';
+/** Git file/put 可能提交完整库存快照或 base64 主图资产，保留与存储一致的较大上限。 */
+export const GIT_PUT_JSON_BODY_LIMIT = '25mb';
 export const DEFAULT_STATIC_DIR = 'dist';
+/** 同源立创主图代理的独立 CSP：禁止脚本、插件与网络请求，并启用 sandbox。 */
+export const LCSC_IMAGE_CONTENT_SECURITY_POLICY = "default-src 'none'; sandbox";
 
 /** 仅对非 /api 路径下发的 CSP（不含 unsafe-eval；ZXing 扫码所需的 worker/blob 与摄像头由 worker-src / Permissions-Policy 放行）。 */
 export const CONTENT_SECURITY_POLICY = [
@@ -97,6 +111,20 @@ export interface CreateAppOptions {
    * 令牌仅存在于进程内存中，不写入磁盘或响应体。
    */
   apiToken?: string;
+  /**
+   * 进程内限流配置（按来源 IP + 路由桶）：
+   * - enabled=false 可完全关闭（测试 / 受信内网部署）；
+   * - now 可注入时钟（毫秒），便于测试窗口重置；
+   * - rules 可覆盖各路由桶的阈值与时间窗。
+   * 限流状态随 createApp() 实例创建，不同实例之间不共享。
+   */
+  rateLimit?: AppRateLimitOptions;
+}
+
+export interface AppRateLimitOptions {
+  enabled?: boolean;
+  now?: () => number;
+  rules?: Partial<Record<RateLimitBucket, Partial<RateLimitRule>>>;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -111,6 +139,17 @@ function isApiPath(pathname: string): boolean {
 function sendError(res: Response, status: number, code: string, message: string): void {
   const body: ApiErrorBody = { error: { code, message } };
   res.status(status).json(body);
+}
+
+/** 通用请求参数错误：不归属具体业务域（Git / 存储 / 立创），统一映射为 400 BAD_REQUEST。 */
+export class BadRequestError extends Error {
+  readonly status = 400;
+  readonly code = 'BAD_REQUEST';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'BadRequestError';
+  }
 }
 
 type RouteHandler = (req: Request, res: Response) => Promise<void> | void;
@@ -141,7 +180,7 @@ function parsePageQuery(raw: unknown): number {
 function readJsonObject(req: Request): JsonObject {
   const body: unknown = req.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    throw new GitServiceError(400, 'BAD_REQUEST', '请求体必须为 JSON 对象（请设置 Content-Type: application/json）');
+    throw new BadRequestError('请求体必须为 JSON 对象（请设置 Content-Type: application/json）');
   }
   return body as JsonObject;
 }
@@ -200,7 +239,14 @@ export function staticCacheControl(relativePath: string): string {
 
 /* ------------------------------ 错误中间件辅助 ------------------------------ */
 
-type BodyParserError = { status?: number; statusCode?: number; type?: string; expose?: boolean };
+type BodyParserError = {
+  status?: number;
+  statusCode?: number;
+  type?: string;
+  expose?: boolean;
+  /** body-parser 超限错误上携带的实际字节上限。 */
+  limit?: number;
+};
 
 function isBodyParserError(err: unknown): err is BodyParserError {
   if (!err || typeof err !== 'object') return false;
@@ -213,6 +259,16 @@ function isBodyParserError(err: unknown): err is BodyParserError {
       type.startsWith('request.') ||
       type.startsWith('stream.'))
   );
+}
+
+/** 把 body-parser 的字节上限格式化为简洁的中文提示标签（1MB / 25MB 等）。 */
+function describeBodyLimit(limit: unknown): string {
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit <= 0) return '';
+  const mb = limit / (1024 * 1024);
+  if (Number.isInteger(mb)) return `${mb}MB`;
+  const kb = limit / 1024;
+  if (Number.isInteger(kb)) return `${kb}KB`;
+  return `${limit} 字节`;
 }
 
 /* ------------------------------ 应用工厂 ------------------------------ */
@@ -230,6 +286,16 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const contentSecurityPolicy = options.cspConnectSrc
     ? CONTENT_SECURITY_POLICY.replace("connect-src 'self'", `connect-src ${options.cspConnectSrc}`)
     : CONTENT_SECURITY_POLICY;
+  // 限流状态随应用实例创建，不共享全局状态；测试可注入时钟、覆盖阈值或关闭。
+  const rateLimitOptions = options.rateLimit ?? {};
+  const rateLimitsEnabled = rateLimitOptions.enabled !== false;
+  const rateLimiter = createRateLimiter({ now: rateLimitOptions.now });
+  const rateLimitRules: Record<RateLimitBucket, RateLimitRule> = {
+    lcsc: { ...DEFAULT_RATE_LIMITS.lcsc, ...rateLimitOptions.rules?.lcsc },
+    lcscImage: { ...DEFAULT_RATE_LIMITS.lcscImage, ...rateLimitOptions.rules?.lcscImage },
+    git: { ...DEFAULT_RATE_LIMITS.git, ...rateLimitOptions.rules?.git },
+    storage: { ...DEFAULT_RATE_LIMITS.storage, ...rateLimitOptions.rules?.storage }
+  };
 
   const staticDir = path.resolve(options.staticDir ?? path.resolve(process.cwd(), DEFAULT_STATIC_DIR));
   const indexHtmlPath = path.join(staticDir, 'index.html');
@@ -245,7 +311,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // 桌面内嵌服务的进程级访问令牌：在安全响应头之后、路由与静态资源之前校验。
   const apiToken = typeof options.apiToken === 'string' && options.apiToken.length > 0 ? options.apiToken : null;
 
-  // 安全响应头（所有响应）；API 不缓存，非 API 才下发 CSP。
+  // 安全响应头（所有响应）；API 不缓存，非 API 才下发页面 CSP；
+  // 同源主图代理单独下发严格 CSP（default-src 'none'; sandbox），即使被直接导航也不会执行脚本。
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -253,6 +320,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
     if (isApiPath(req.path)) {
       res.setHeader('Cache-Control', 'no-store');
+      const normalizedPath = req.path.toLowerCase().replace(/\/+$/, '') || '/';
+      if (normalizedPath === '/api/lcsc/image') {
+        res.setHeader('Content-Security-Policy', LCSC_IMAGE_CONTENT_SECURITY_POLICY);
+      }
     } else {
       res.setHeader('Content-Security-Policy', contentSecurityPolicy);
     }
@@ -279,6 +350,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     res.setHeader('Access-Control-Max-Age', '600');
+    // 允许跨源的桌面 / Android 客户端读取限流与重试提示头。
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Retry-After, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset'
+    );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -286,7 +362,41 @@ export function createApp(options: CreateAppOptions = {}): Express {
     next();
   });
 
-  app.use(express.json({ limit: JSON_BODY_LIMIT }));
+  // 速率限制只认 Express 的 req.ip（未开启 trust proxy，不采信 X-Forwarded-For），
+  // 按路由桶分开计数；/api/health 不在任何限流桶内，不会被误限流。
+  if (rateLimitsEnabled) {
+    const lcscApiLimit = rateLimitMiddleware({
+      limiter: rateLimiter,
+      bucket: 'lcsc',
+      rule: rateLimitRules.lcsc
+    });
+    const lcscImageLimit = rateLimitMiddleware({
+      limiter: rateLimiter,
+      bucket: 'lcscImage',
+      rule: rateLimitRules.lcscImage
+    });
+    app.use('/api/lcsc', (req: Request, res: Response, next: NextFunction) => {
+      // 在主图代理挂载点内 req.path 为去掉 /api/lcsc 前缀后的路径；图片单独分桶，避免批量主图挤占查询配额。
+      const subPath = req.path.toLowerCase().replace(/\/+$/, '');
+      (subPath === '/image' ? lcscImageLimit : lcscApiLimit)(req, res, next);
+    });
+    app.use(
+      '/api/git',
+      rateLimitMiddleware({ limiter: rateLimiter, bucket: 'git', rule: rateLimitRules.git })
+    );
+    app.use(
+      '/api/storage',
+      rateLimitMiddleware({ limiter: rateLimiter, bucket: 'storage', rule: rateLimitRules.storage })
+    );
+  }
+
+  // JSON 请求体上限按路由区分：默认 1MB；团队存储与 Git file/put（可能包含 base64 主图或完整快照）放宽到 25MB。
+  const defaultJsonParser = express.json({ limit: JSON_BODY_LIMIT });
+  const storageJsonParser = express.json({ limit: STORAGE_JSON_BODY_LIMIT });
+  const gitPutJsonParser = express.json({ limit: GIT_PUT_JSON_BODY_LIMIT });
+  app.use('/api/storage', storageJsonParser);
+  app.use('/api/git/file/put', gitPutJsonParser);
+  app.use('/api', defaultJsonParser);
 
   /* ------------------------------ 健康检查 ------------------------------ */
 
@@ -456,6 +566,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       const image = await fetchLcscImage(url, { fetchImpl: options.fetchImpl });
       res.status(200);
       res.setHeader('Content-Type', image.contentType);
+      res.setHeader('Content-Security-Policy', LCSC_IMAGE_CONTENT_SECURITY_POLICY);
       res.setHeader('Content-Length', String(image.bytes.byteLength));
       res.setHeader('Cache-Control', 'private, max-age=86400');
       res.end(Buffer.from(image.bytes));
@@ -681,6 +792,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
       next(err);
       return;
     }
+    if (err instanceof BadRequestError) {
+      sendError(res, err.status, err.code, err.message);
+      return;
+    }
     if (err instanceof LcscError) {
       sendError(res, err.status, err.code, err.message);
       return;
@@ -695,7 +810,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
     if (isBodyParserError(err)) {
       if (err.type === 'entity.too.large' || err.status === 413) {
-        sendError(res, 413, 'PAYLOAD_TOO_LARGE', '请求体过大，超过 25MB 限制');
+        const label = describeBodyLimit(err.limit);
+        sendError(res, 413, 'PAYLOAD_TOO_LARGE', label ? `请求体过大，超过 ${label} 限制` : '请求体过大');
         return;
       }
       if (err.type === 'entity.parse.failed') {

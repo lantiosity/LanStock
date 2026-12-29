@@ -21,7 +21,7 @@ describe('立创主图同源代理', () => {
     expect(image.contentType).toBe('image/jpeg');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(fetchImpl.mock.calls[0][0]).toBe(IMAGE_URL);
-    expect(fetchImpl.mock.calls[0][1]).toMatchObject({ method: 'GET', redirect: 'follow' });
+    expect(fetchImpl.mock.calls[0][1]).toMatchObject({ method: 'GET', redirect: 'manual' });
     expect(fetchImpl.mock.calls[0][1]?.headers).toMatchObject({
       Accept: expect.stringContaining('image/')
     });

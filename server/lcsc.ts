@@ -34,6 +34,19 @@ export const LCSC_DETAIL_CACHE_TTL_MS = 30 * 60 * 1000;
 export const LCSC_DETAIL_CACHE_MAX_ENTRIES = 500;
 export const LCSC_IMAGE_HOST = 'alimg.szlcsc.com';
 export const LCSC_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+/** 同源主图代理允许的位图类型白名单；SVG 可携带脚本，必须显式拒绝。 */
+export const LCSC_IMAGE_ALLOWED_CONTENT_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif'
+] as const;
+export type LcscImageContentType = (typeof LCSC_IMAGE_ALLOWED_CONTENT_TYPES)[number];
+const LCSC_IMAGE_ALLOWED_TYPE_SET: ReadonlySet<string> = new Set(LCSC_IMAGE_ALLOWED_CONTENT_TYPES);
+/** 主图代理允许跟随的最大重定向跳数（逐跳校验目标协议与主机）。 */
+export const LCSC_IMAGE_MAX_REDIRECTS = 5;
+const LCSC_IMAGE_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 const MOBILE_DETAIL_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 export const LCSC_DEFAULT_PAGE_SIZE = 30;
@@ -667,8 +680,7 @@ const LCEDA_HEADERS: Record<string, string> = {
 
 function withTimeout<T>(
   timeoutMs: number,
-  fetchImpl: LcscFetchLike,
-  work: (signal: AbortSignal) => Promise<T>
+  work: (signal: AbortSignal, abort: () => void) => Promise<T>
 ): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -680,7 +692,7 @@ function withTimeout<T>(
   });
   const run = (async () => {
     try {
-      return await work(controller.signal);
+      return await work(controller.signal, () => controller.abort());
     } catch (error) {
       if (error instanceof LcscError) throw error;
       if (controller.signal.aborted) throw timeoutError();
@@ -705,7 +717,7 @@ async function fetchLcedaSearchJson(
     pageSize: String(LCSC_DEFAULT_PAGE_SIZE)
   }).toString();
 
-  return withTimeout(timeoutMs, fetchImpl, async (signal) => {
+  return withTimeout(timeoutMs, async (signal) => {
     let response: Response;
     try {
       response = await fetchImpl(LCEDA_SEARCH_URL, {
@@ -749,7 +761,7 @@ async function fetchLcedaItemParams(
     return {};
   }
   if (target.protocol !== 'https:' || target.hostname !== 'item.szlcsc.com') return {};
-  const html = await withTimeout(timeoutMs, fetchImpl, async (signal) => {
+  const html = await withTimeout(timeoutMs, async (signal) => {
     const response = await fetchImpl(target.toString(), {
       method: 'GET',
       headers: {
@@ -784,7 +796,7 @@ async function fetchMobileJson(
   fetchImpl: LcscFetchLike,
   timeoutMs: number
 ): Promise<Record<string, unknown>> {
-  return withTimeout(timeoutMs, fetchImpl, async (signal) => {
+  return withTimeout(timeoutMs, async (signal) => {
     let response: Response;
     try {
       response = await fetchImpl(url, {
@@ -818,7 +830,7 @@ async function fetchQueryProductJson(
   fetchImpl: LcscFetchLike,
   timeoutMs: number
 ): Promise<unknown> {
-  return withTimeout(timeoutMs, fetchImpl, async (signal) => {
+  return withTimeout(timeoutMs, async (signal) => {
     let response: Response;
     try {
       response = await fetchImpl(LCSC_QUERY_PRODUCT_URL, {
@@ -1041,75 +1053,176 @@ export function parseQueryProductResponse(data: unknown, expectedCode = ''): Lcs
   return null;
 }
 
-/**
- * 同源代理立创商城主图，供客户端在空闲时下载并缓存。
- * 只允许 https://alimg.szlcsc.com 主机，限制响应体大小与类型，避免成为通用代理。
- */
-export async function fetchLcscImage(
-  urlInput: unknown,
-  options: LcscServiceOptions = {}
-): Promise<{ bytes: Uint8Array; contentType: string }> {
-  const raw = text(urlInput).trim();
+/** 解析并规范化 Content-Type：忽略大小写与参数（如 charset），只接受位图白名单。 */
+export function normalizeImageContentType(raw: unknown): LcscImageContentType | null {
+  if (typeof raw !== 'string') return null;
+  const essence = (raw.split(';', 1)[0] ?? '').trim().toLowerCase();
+  return LCSC_IMAGE_ALLOWED_TYPE_SET.has(essence) ? (essence as LcscImageContentType) : null;
+}
+
+/** 主图代理允许的上游地址：HTTPS、精确主机、无内嵌凭据、仅默认 443 端口。 */
+function isAllowedLcscImageUrl(url: URL): boolean {
+  return (
+    url.protocol === 'https:' &&
+    url.hostname === LCSC_IMAGE_HOST &&
+    (!url.port || url.port === '443') &&
+    url.username === '' &&
+    url.password === ''
+  );
+}
+
+function parseInitialImageUrl(raw: string): URL {
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
     throw new LcscError(400, 'BAD_REQUEST', '图片地址格式不正确');
   }
-  if (
-    url.protocol !== 'https:' ||
-    url.hostname !== LCSC_IMAGE_HOST ||
-    (url.port && url.port !== '443') ||
-    url.username ||
-    url.password
-  ) {
+  if (!isAllowedLcscImageUrl(url)) {
     throw new LcscError(400, 'BAD_REQUEST', '仅支持立创商城 https://alimg.szlcsc.com 主图地址');
   }
-  const target = url.toString();
+  url.hash = '';
+  return url;
+}
+
+function imageUpstreamError(message: string): LcscError {
+  return new LcscError(502, 'LCSC_UPSTREAM', message);
+}
+
+/**
+ * 读取最终位图响应：流式累计字节，超过 LCSC_IMAGE_MAX_BYTES 立即取消 reader 并中止上游连接。
+ * 不依赖 Content-Length（仅作提前拒绝），因此缺少该头时也不会把超大响应整体缓冲进内存。
+ */
+async function readLcscImageBytes(
+  response: Response,
+  signal: AbortSignal,
+  abort: () => void
+): Promise<{ bytes: Uint8Array; contentType: LcscImageContentType }> {
+  const contentType = normalizeImageContentType(response.headers.get('content-type'));
+  if (!contentType) {
+    void response.body?.cancel().catch(() => undefined);
+    throw imageUpstreamError('立创商城主图返回了无法识别的格式');
+  }
+  const contentLengthRaw = response.headers.get('content-length');
+  if (contentLengthRaw !== null && contentLengthRaw.trim() !== '') {
+    const contentLength = Number(contentLengthRaw);
+    if (Number.isFinite(contentLength) && contentLength > LCSC_IMAGE_MAX_BYTES) {
+      void response.body?.cancel().catch(() => undefined);
+      abort();
+      throw imageUpstreamError('立创商城主图超过缓存大小限制');
+    }
+  }
+  if (!response.body) {
+    throw imageUpstreamError('立创商城主图为空');
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > LCSC_IMAGE_MAX_BYTES) {
+        // 立即中止上游连接并取消读取器，避免继续接收剩余数据。
+        abort();
+        await reader.cancel().catch(() => undefined);
+        throw imageUpstreamError('立创商城主图超过缓存大小限制');
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (error instanceof LcscError) throw error;
+    if (signal.aborted) throw timeoutError();
+    throw imageUpstreamError('读取立创商城主图失败，请稍后重试');
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // 读取器已释放或流已终止时忽略。
+    }
+  }
+  if (total === 0) {
+    throw imageUpstreamError('立创商城主图为空');
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, contentType };
+}
+
+/**
+ * 同源代理立创商城主图，供客户端在空闲时下载并缓存。
+ * - 仅允许 https://alimg.szlcsc.com 主图地址，且只接受位图白名单（拒绝 SVG 等可执行内容）；
+ * - 手动处理重定向并逐跳校验目标，拒绝跨主机、降级到 HTTP、内嵌凭据、循环与超过 5 跳；
+ * - 流式读取并累计字节，超过 LCSC_IMAGE_MAX_BYTES 立即取消 reader 并中止请求；
+ * - 错误信息只包含中文提示与 HTTP 状态码，不回显上游 URL / 查询串。
+ */
+export async function fetchLcscImage(
+  urlInput: unknown,
+  options: LcscServiceOptions = {}
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  const initial = parseInitialImageUrl(text(urlInput).trim());
   const timeoutMs = options.timeoutMs ?? LCSC_FETCH_TIMEOUT_MS;
   const fetchImpl = options.fetchImpl ?? defaultFetchImpl;
-  return withTimeout(timeoutMs, fetchImpl, async (signal) => {
-    let response: Response;
-    try {
-      response = await fetchImpl(target, {
-        method: 'GET',
-        headers: {
-          'User-Agent': DESKTOP_USER_AGENT,
-          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          Referer: 'https://www.szlcsc.com/'
-        },
-        redirect: 'follow',
-        signal
-      });
-    } catch {
-      if (signal.aborted) throw timeoutError();
-      throw new LcscError(502, 'LCSC_UPSTREAM', '无法连接立创商城图片服务，请检查网络后重试');
+  return withTimeout(timeoutMs, async (signal, abort) => {
+    let current = initial;
+    const visited = new Set<string>([current.toString()]);
+    let redirects = 0;
+    for (;;) {
+      let response: Response;
+      try {
+        response = await fetchImpl(current.toString(), {
+          method: 'GET',
+          headers: {
+            'User-Agent': DESKTOP_USER_AGENT,
+            Accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5',
+            Referer: 'https://www.szlcsc.com/'
+          },
+          redirect: 'manual',
+          signal
+        });
+      } catch {
+        if (signal.aborted) throw timeoutError();
+        throw new LcscError(502, 'LCSC_UPSTREAM', '无法连接立创商城图片服务，请检查网络后重试');
+      }
+      if (LCSC_IMAGE_REDIRECT_STATUSES.has(response.status)) {
+        void response.body?.cancel().catch(() => undefined);
+        const location = response.headers.get('location');
+        if (!location) {
+          throw imageUpstreamError('立创商城主图重定向缺少目标地址');
+        }
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          throw imageUpstreamError('立创商城主图重定向地址无效');
+        }
+        if (!isAllowedLcscImageUrl(next)) {
+          throw imageUpstreamError('立创商城主图重定向到了不受信任的地址');
+        }
+        next.hash = '';
+        if (visited.has(next.toString())) {
+          throw imageUpstreamError('立创商城主图重定向存在循环');
+        }
+        if (redirects >= LCSC_IMAGE_MAX_REDIRECTS) {
+          throw imageUpstreamError('立创商城主图重定向次数过多');
+        }
+        redirects += 1;
+        visited.add(next.toString());
+        current = next;
+        continue;
+      }
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined);
+        throw new LcscError(502, 'LCSC_UPSTREAM', `立创商城主图暂时不可用（HTTP ${response.status}）`);
+      }
+      return readLcscImageBytes(response, signal, abort);
     }
-    if (!response.ok) {
-      throw new LcscError(502, 'LCSC_UPSTREAM', `立创商城主图暂时不可用（HTTP ${response.status}）`);
-    }
-    const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
-    if (!contentType.startsWith('image/')) {
-      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图返回了无法识别的格式');
-    }
-    const contentLength = Number(response.headers.get('content-length'));
-    if (Number.isFinite(contentLength) && contentLength > LCSC_IMAGE_MAX_BYTES) {
-      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图超过缓存大小限制');
-    }
-    let buffer: ArrayBuffer;
-    try {
-      buffer = await response.arrayBuffer();
-    } catch {
-      if (signal.aborted) throw timeoutError();
-      throw new LcscError(502, 'LCSC_UPSTREAM', '读取立创商城主图失败，请稍后重试');
-    }
-    if (buffer.byteLength === 0) {
-      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图为空');
-    }
-    if (buffer.byteLength > LCSC_IMAGE_MAX_BYTES) {
-      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图超过缓存大小限制');
-    }
-    return { bytes: new Uint8Array(buffer), contentType };
   });
 }
 
