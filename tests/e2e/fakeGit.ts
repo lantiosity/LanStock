@@ -19,7 +19,8 @@ export function createFakeGitRemote() {
     putFileCalls: 0,
     assetGetCalls: 0,
     assetPutCalls: 0,
-    assets: new Map<string, { content: string; version: number }>()
+    assets: new Map<string, { content: string; version: number }>(),
+    lastIdentity: null as { name: string; email: string } | null
   };
   const VALID_TOKEN = 'ghp_e2e_valid_token';
 
@@ -113,8 +114,16 @@ export function createFakeGitRemote() {
 
     if (url.pathname.endsWith('/api/git/file/put')) {
       const path = typeof body.path === 'string' ? body.path : '';
+      const identity =
+        body.identity && typeof body.identity === 'object'
+          ? {
+              name: String((body.identity as Record<string, unknown>).name ?? ''),
+              email: String((body.identity as Record<string, unknown>).email ?? '')
+            }
+          : null;
       if (path.startsWith('lanstock-images/')) {
         state.assetPutCalls++;
+        state.lastIdentity = identity;
         const asset = state.assets.get(path);
         const currentVersion = asset ? String(asset.version) : null;
         if (currentVersion !== (body.version ?? null)) {
@@ -132,6 +141,7 @@ export function createFakeGitRemote() {
         });
       }
       state.putFileCalls++;
+      state.lastIdentity = identity;
       const currentVersion = state.exists ? String(state.version) : null;
       if (currentVersion !== (body.version ?? null)) {
         return json(409, { error: { code: 'CONFLICT', message: '同步文件已被其他设备更新，请重试' } });

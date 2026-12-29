@@ -18,6 +18,7 @@ import type {
   GitGetRepoResponse,
   GitOAuthProviderId,
   GitProviderId,
+  GitPutFileRequest,
   GitPutFileResponse,
   GitRepoInfo,
   GitVerifyResponse,
@@ -38,6 +39,7 @@ import {
 import { GitServiceError, createGitService, type GitFetchLike, type GitService } from './git';
 import { createGitOAuthService, type GitOAuthService } from './oauth';
 import { createServerStorage, StorageServiceError, type ServerStorageService } from './storage';
+import { createUpdateController, type UpdateController } from './update';
 import {
   canExposeLocalSystemIdentity,
   sanitizeSystemIdentityText,
@@ -79,6 +81,8 @@ export interface CreateAppOptions {
   oauthClientIds?: Partial<Record<GitOAuthProviderId, string>>;
   /** 团队服务器存储服务；缺省为未启用（需在服务入口按环境配置创建并传入） */
   storage?: ServerStorageService;
+  /** 应用自动更新控制器；桌面端注入真实下载 / 安装适配器，Web 默认不支持应用内安装 */
+  updater?: UpdateController;
   /** 当前设备所在主机的系统身份；仅在直接回环访问且未经代理时返回 */
   systemIdentity?: LocalSystemIdentity | null;
   /** 覆盖静态资源 CSP 中的 connect-src；缺省为 'self'，桌面壳可允许连接远程团队服务器 */
@@ -221,6 +225,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const oauth: GitOAuthService =
     options.oauth ?? createGitOAuthService({ fetchImpl: options.fetchImpl, clientIds: options.oauthClientIds });
   const storage: ServerStorageService = options.storage ?? createServerStorage({});
+  const updater: UpdateController =
+    options.updater ?? createUpdateController({ currentVersion: APP_VERSION, platform: 'web', arch: '' });
   const contentSecurityPolicy = options.cspConnectSrc
     ? CONTENT_SECURITY_POLICY.replace("connect-src 'self'", `connect-src ${options.cspConnectSrc}`)
     : CONTENT_SECURITY_POLICY;
@@ -456,6 +462,36 @@ export function createApp(options: CreateAppOptions = {}): Express {
     })
   );
 
+  /* ------------------------------ 应用自动更新 ------------------------------ */
+
+  app.get(
+    '/api/update/status',
+    wrap(async (_req, res) => {
+      res.json(updater.getStatus());
+    })
+  );
+
+  app.post(
+    '/api/update/check',
+    wrap(async (_req, res) => {
+      res.json(await updater.check());
+    })
+  );
+
+  app.post(
+    '/api/update/download',
+    wrap(async (_req, res) => {
+      res.json(await updater.download());
+    })
+  );
+
+  app.post(
+    '/api/update/install',
+    wrap(async (_req, res) => {
+      res.json(await updater.install());
+    })
+  );
+
   /* ------------------------------ Git 同步代理 ------------------------------ */
 
   app.post(
@@ -542,7 +578,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
         message,
         contentBase64: body.contentBase64,
         version: body.version as string | null | undefined,
-        revision: body.revision as string | null | undefined
+        revision: body.revision as string | null | undefined,
+        ...(body.identity !== undefined
+          ? { identity: body.identity as GitPutFileRequest['identity'] }
+          : {})
       });
       res.json(response);
     })

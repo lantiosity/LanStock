@@ -17,6 +17,7 @@ import {
   type ImageAssetStore
 } from '@/lib/image-sync';
 import type { GitSyncClient } from '@/lib/sync/engine';
+import { gitCommitIdentityForDevice } from '@/lib/git-commit-identity';
 
 const IMAGE_URL = 'https://alimg.szlcsc.com/upload/public/product/middle/20261112/abc.jpg';
 const DATA_URL = `data:image/jpeg;base64,${Buffer.from('fake-jpeg').toString('base64')}`;
@@ -329,6 +330,26 @@ describe('Git 主图资产仓库与连接模式选择', () => {
     const asset = makeAsset();
     await storeA.put(asset);
     expect(await storeB.get(asset.id)).toEqual(asset);
+  });
+
+  it('上传主图资产时使用设备名作为提交身份', async () => {
+    let captured: Parameters<GitSyncClient['putFile']>[0] | undefined;
+    const putFile = vi.fn(async (args: Parameters<GitSyncClient['putFile']>[0]) => {
+      captured = args;
+      return { version: 'v1', revision: 'v1', commit: 'c' };
+    });
+    const git: GitSyncClient = {
+      getFile: vi.fn(async () => ({ exists: false, content: null, version: null, revision: null })),
+      putFile
+    };
+    const identity = gitCommitIdentityForDevice({ id: 'device-1234', name: '实验室电脑 A' });
+    const store = createGitImageAssetStore(makeSyncConfig(), git, identity);
+    await store.put(makeAsset());
+    expect(identity).toEqual({ name: '实验室电脑 A', email: 'lanstock+device-1234@lanstock.local' });
+    expect(captured).toMatchObject({
+      path: `lanstock-images/${makeAsset().id}.json`,
+      identity
+    });
   });
 
   it('按配置选择团队服务器资产仓库、Git 资产仓库或仅本机缓存', () => {

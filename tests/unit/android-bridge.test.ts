@@ -381,6 +381,114 @@ describe('Android 原生 API 桥接：立创查询', () => {
   });
 });
 
+describe('Android 原生 API 桥接：应用自动更新', () => {
+  const releasePayload = [
+    {
+      tag_name: 'v0.3.0',
+      name: 'LanStock 0.3.0',
+      body: 'Android 自动更新测试',
+      html_url: 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0',
+      published_at: '2026-12-30T00:00:00Z',
+      prerelease: true,
+      draft: false,
+      assets: [
+        {
+          name: 'LanStock-0.3.0-android-universal.apk',
+          size: 1234,
+          browser_download_url:
+            'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk',
+          digest: `sha256:${'c'.repeat(64)}`
+        }
+      ]
+    }
+  ];
+
+  it('通过原生插件检查、下载并安装更新，未授权时引导打开系统设置后重试', async () => {
+    let granted = false;
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30') {
+        return nativeResponse(200, releasePayload);
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const plugin = {
+      getInstallPermission: vi.fn(async () => ({ granted })),
+      openInstallPermissionSettings: vi.fn(async () => {
+        granted = true;
+      }),
+      downloadApk: vi.fn(async () => ({ path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk' })),
+      installApk: vi.fn(async () => {})
+    };
+    const bridge = createAndroidBridge({ http, updatePlugin: plugin });
+    const call = (path: string, method = 'GET') => bridge.handle(`https://localhost${path}`, { method });
+    const readStatus = async () => (await (await call('/api/update/status'))!.json()) as { phase: string; [key: string]: unknown };
+
+    expect(await readStatus()).toMatchObject({
+      platform: 'android',
+      supported: true,
+      installSupported: true,
+      phase: 'idle'
+    });
+
+    const checked = await call('/api/update/check', 'POST');
+    expect(checked?.status).toBe(200);
+    expect(await checked!.json()).toMatchObject({
+      phase: 'available',
+      update: { version: '0.3.0', asset: { name: 'LanStock-0.3.0-android-universal.apk' } }
+    });
+    expect(calls[0].url).toBe('https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30');
+    expect(calls[0].headers?.['User-Agent']).toContain('LanStock/');
+
+    const downloadRes = await call('/api/update/download', 'POST');
+    expect(await downloadRes!.json()).toMatchObject({ phase: 'downloading' });
+    // 下载由原生插件在后台完成，轮询状态直至就绪
+    await vi.waitFor(async () => {
+      expect(await readStatus()).toMatchObject({ phase: 'ready', progress: 100 });
+    });
+    expect(plugin.downloadApk).toHaveBeenCalledWith({
+      url: releasePayload[0].assets[0].browser_download_url,
+      fileName: 'LanStock-0.3.0-android-universal.apk',
+      sha256: 'c'.repeat(64)
+    });
+
+    // 第一次安装未授权：打开系统设置并保持就绪状态，可再次点击安装
+    const blocked = await call('/api/update/install', 'POST');
+    expect(await blocked!.json()).toMatchObject({
+      phase: 'ready',
+      message: expect.stringContaining('允许 LanStock 安装未知应用')
+    });
+    expect(plugin.openInstallPermissionSettings).toHaveBeenCalledTimes(1);
+    expect(plugin.installApk).not.toHaveBeenCalled();
+
+    const installed = await call('/api/update/install', 'POST');
+    expect(await installed!.json()).toMatchObject({
+      phase: 'ready',
+      message: expect.stringContaining('系统安装程序')
+    });
+    expect(plugin.getInstallPermission).toHaveBeenCalledTimes(2);
+    expect(plugin.installApk).toHaveBeenCalledWith({
+      path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk'
+    });
+  });
+
+  it('检查更新失败时返回错误状态，不崩溃或泄露原始响应', async () => {
+    const { http } = makeHttp(() => nativeResponse(403, { message: 'rate limit secret' }));
+    const plugin = {
+      getInstallPermission: vi.fn(async () => ({ granted: false })),
+      openInstallPermissionSettings: vi.fn(async () => {}),
+      downloadApk: vi.fn(),
+      installApk: vi.fn()
+    };
+    const bridge = createAndroidBridge({ http, updatePlugin: plugin });
+    const res = await bridge.handle('https://localhost/api/update/check', { method: 'POST' });
+    expect(res?.status).toBe(200);
+    const body = (await res!.json()) as { phase: string; error: string };
+    expect(body.phase).toBe('error');
+    expect(body.error).toContain('请求过于频繁');
+    expect(body.error).not.toContain('secret');
+  });
+});
+
 describe('Android 原生 API 桥接：Git 加密同步代理', () => {
   it('可通过 gitBaseUrls 将请求指向本地模拟上游（跨端联调测试开关）', async () => {
     const { http, calls } = makeHttp((options) => {

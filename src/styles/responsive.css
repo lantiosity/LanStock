@@ -1431,6 +1431,38 @@
     width: 100%;
   }
 
+  .update-status-panel {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .update-version-block {
+    padding-right: 0;
+    padding-bottom: 10px;
+    border-right: none;
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  .update-action-buttons {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .update-action-buttons .btn {
+    flex: 1;
+  }
+
+  .update-ready-fab {
+    right: 12px;
+    bottom: calc(74px + var(--safe-bottom));
+    left: 12px;
+    max-width: none;
+  }
+
+  .update-ready-fab-action {
+    margin-left: auto;
+  }
+
   .about-card,
   .settings-links-card,
   .settings-note-card {

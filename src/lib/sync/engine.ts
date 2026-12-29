@@ -1,5 +1,12 @@
-import type { GitFileInfo, GitProviderId, GitPutFileResponse, GitRepoInfo } from '@shared/contracts';
+import type {
+  GitCommitIdentity,
+  GitFileInfo,
+  GitProviderId,
+  GitPutFileResponse,
+  GitRepoInfo
+} from '@shared/contracts';
 import type { DeviceInfo, SyncData } from '@/types';
+import { gitCommitIdentityForDevice } from '@/lib/git-commit-identity';
 import { decodeSyncEnvelope, encodeSyncData, parseSyncEnvelope, utf8ToBase64 } from './crypto';
 import { emptyMergeStats, mergeSyncData, type MergeStats } from './merge';
 
@@ -17,6 +24,7 @@ export type GitSyncClient = {
     contentBase64: string;
     version?: string | null;
     revision?: string | null;
+    identity?: GitCommitIdentity;
   }): Promise<GitPutFileResponse>;
 };
 
@@ -160,7 +168,8 @@ export async function runSync(options: SyncRunOptions, deps: SyncRunDeps): Promi
         message,
         contentBase64,
         version: file.version,
-        revision: file.revision
+        revision: file.revision,
+        identity: gitCommitIdentityForDevice(deps.device)
       });
       totalStats = addStats(totalStats, step.stats);
       lastMerged = step.merged;

@@ -40,6 +40,7 @@ import type {
   GitVerifyRequest,
   GitVerifyResponse,
   HealthResponse,
+  AppUpdateStatus,
   LcscProduct,
   LcscSearchResponse
 } from '../../shared/contracts';
@@ -759,6 +760,109 @@ describe('POST /api/git/* 路由转发', () => {
     expect(arg.version).toBeUndefined();
     expect(arg.revision).toBeUndefined();
     expect(arg.repo).toEqual(REPO);
+  });
+
+  it('POST /api/git/file/put 透传设备提交身份 identity', async () => {
+    const fakeGit = makeFakeGit();
+    const { request } = await startApp({ lcsc: makeFakeLcsc().service, git: fakeGit.service, staticDir: MISSING_STATIC_DIR });
+    const identity = { name: '车间测试电脑', email: 'lanstock+ws-01@lanstock.local' };
+    const res = await postJson(request, '/api/git/file/put', {
+      provider: 'github',
+      token: 'ghp_route_test_token',
+      repo: REPO,
+      path: 'lanstock/sync.json',
+      message: 'sync: update',
+      contentBase64: 'e30=',
+      version: 'sha-1',
+      revision: 'sha-1',
+      identity
+    });
+    expect(res.status).toBe(200);
+    expect(fakeGit.putFile).toHaveBeenCalledWith(expect.objectContaining({ identity }));
+  });
+});
+
+describe('应用自动更新路由 /api/update/*', () => {
+  function updateStatus(over: Partial<AppUpdateStatus> = {}): AppUpdateStatus {
+    return {
+      platform: 'windows',
+      currentVersion: APP_VERSION,
+      supported: true,
+      installSupported: true,
+      phase: 'idle',
+      update: null,
+      progress: 0,
+      message: '',
+      error: '',
+      checkedAt: null,
+      ...over
+    };
+  }
+
+  it('GET /api/update/status 与 POST check/download/install 转发到更新控制器', async () => {
+    const states = {
+      status: updateStatus({ message: '初始状态' }),
+      check: updateStatus({
+        phase: 'available',
+        update: {
+          version: '0.3.0',
+          tagName: 'v0.3.0',
+          name: 'LanStock 0.3.0',
+          notes: '更新说明',
+          htmlUrl: 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0',
+          publishedAt: '2026-12-31T00:00:00Z',
+          prerelease: false,
+          asset: {
+            name: 'LanStock-0.3.0-windows-x64-portable.zip',
+            url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
+            size: 123,
+            sha256: 'a'.repeat(64)
+          }
+        }
+      }),
+      download: updateStatus({ phase: 'downloading', progress: 12 }),
+      install: updateStatus({ phase: 'installing', message: '正在重启并安装更新…' })
+    };
+    const updater = {
+      getStatus: vi.fn(() => states.status),
+      check: vi.fn(async () => states.check),
+      download: vi.fn(async () => states.download),
+      install: vi.fn(async () => states.install)
+    };
+    const { request } = await startApp({ updater, staticDir: MISSING_STATIC_DIR });
+
+    const statusRes = await request('/api/update/status');
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual(states.status);
+    expect(updater.getStatus).toHaveBeenCalledTimes(1);
+
+    const checkRes = await request('/api/update/check', { method: 'POST' });
+    expect(checkRes.status).toBe(200);
+    expect(await checkRes.json()).toEqual(states.check);
+    expect(updater.check).toHaveBeenCalledTimes(1);
+
+    const downloadRes = await request('/api/update/download', { method: 'POST' });
+    expect(downloadRes.status).toBe(200);
+    expect(await downloadRes.json()).toEqual(states.download);
+    expect(updater.download).toHaveBeenCalledTimes(1);
+
+    const installRes = await request('/api/update/install', { method: 'POST' });
+    expect(installRes.status).toBe(200);
+    expect(await installRes.json()).toEqual(states.install);
+    expect(updater.install).toHaveBeenCalledTimes(1);
+  });
+
+  it('未注入更新控制器（Web 服务）时 status 返回当前版本且不支持应用内安装', async () => {
+    const { request } = await startApp({ staticDir: MISSING_STATIC_DIR });
+    const res = await request('/api/update/status');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      platform: 'web',
+      currentVersion: APP_VERSION,
+      supported: false,
+      installSupported: false,
+      phase: 'idle'
+    });
   });
 });
 

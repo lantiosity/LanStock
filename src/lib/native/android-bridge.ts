@@ -17,6 +17,7 @@ import type {
   GitGetRepoResponse,
   GitOAuthProviderId,
   GitProviderId,
+  GitPutFileRequest,
   GitPutFileResponse,
   GitRepoInfo,
   GitVerifyResponse,
@@ -28,6 +29,7 @@ import type {
 import { registerPlugin } from '@capacitor/core';
 import { createGitService, GitServiceError, type GitFetchLike, type GitService } from '../../../server/git';
 import { createGitOAuthService, type GitOAuthService } from '../../../server/oauth';
+import { createUpdateController, type UpdateController } from '../../../server/update';
 import {
   createLcscService,
   fetchLcscImage,
@@ -51,7 +53,15 @@ interface NativeSystemIdentityPlugin {
   getIdentity(): Promise<{ deviceName?: string; username?: string }>;
 }
 
+interface AppUpdaterPluginHandle {
+  getInstallPermission(): Promise<{ granted?: boolean }>;
+  openInstallPermissionSettings(): Promise<void>;
+  downloadApk(options: { url: string; fileName: string; sha256: string }): Promise<{ path?: string }>;
+  installApk(options: { path: string }): Promise<void>;
+}
+
 const nativeSystemIdentity = registerPlugin<NativeSystemIdentityPlugin>('SystemIdentity');
+const nativeAppUpdater = registerPlugin<AppUpdaterPluginHandle>('AppUpdater');
 
 export interface AndroidBridgeDeps {
   /** 原生 HTTP 客户端（测试可注入假实现） */
@@ -62,6 +72,10 @@ export interface AndroidBridgeDeps {
   git?: GitService;
   /** Git OAuth 直接登录授权服务（测试可注入桩） */
   oauth?: GitOAuthService;
+  /** Android 自动更新控制器（测试可注入） */
+  updater?: UpdateController;
+  /** Android 原生更新插件（测试可注入假实现） */
+  updatePlugin?: AppUpdaterPluginHandle;
   /** 可选的 Git API 根地址覆盖（仅用于跨端联调自动化测试） */
   gitBaseUrls?: Partial<Record<GitProviderId, string>>;
   /** 构建时预配置的 OAuth Client ID（当前支持 github / gitlab） */
@@ -163,6 +177,48 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
       fetchImpl: nativeFetch,
       clientIds: deps.oauthClientIds,
       builtInClientIds: deps.builtInOAuthClientIds
+    });
+  const updatePlugin = deps.updatePlugin ?? nativeAppUpdater;
+  let downloadedApkPath = '';
+  const updater =
+    deps.updater ??
+    createUpdateController({
+      currentVersion: APP_VERSION,
+      platform: 'android',
+      arch: 'universal',
+      fetchImpl: nativeFetch,
+      adapter: {
+        installSupported: true,
+        async download(asset) {
+          const result = await updatePlugin.downloadApk({
+            url: asset.url,
+            fileName: asset.name,
+            sha256: asset.sha256
+          });
+          const path = typeof result?.path === 'string' ? result.path : '';
+          if (!path) throw new Error('更新包下载完成但未返回文件路径');
+          downloadedApkPath = path;
+        },
+        async install() {
+          let granted = false;
+          try {
+            granted = Boolean((await updatePlugin.getInstallPermission())?.granted);
+          } catch {
+            granted = false;
+          }
+          if (!granted) {
+            try {
+              await updatePlugin.openInstallPermissionSettings();
+            } catch {
+              // 即使无法自动打开设置页，也提示用户手动授权。
+            }
+            return { message: '请先在系统设置中允许 LanStock 安装未知应用，返回后再次点击“打开安装程序”。' };
+          }
+          if (!downloadedApkPath) throw new Error('更新包尚未下载完成，请重新下载');
+          await updatePlugin.installApk({ path: downloadedApkPath });
+          return { message: '已打开系统安装程序，请按提示确认安装；完成后重新打开 LanStock。' };
+        }
+      }
     });
   const systemIdentity = deps.systemIdentity ?? (() => nativeSystemIdentity.getIdentity());
 
@@ -324,7 +380,10 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
         message,
         contentBase64: body.contentBase64,
         version: body.version as string | null | undefined,
-        revision: body.revision as string | null | undefined
+        revision: body.revision as string | null | undefined,
+        ...(body.identity !== undefined
+          ? { identity: body.identity as GitPutFileRequest['identity'] }
+          : {})
       });
       return json(200, response);
     }
@@ -359,6 +418,18 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
         }
         if (method === 'GET' && url.pathname === '/api/git/oauth/status') {
           return json(200, oauth.status());
+        }
+        if (method === 'GET' && url.pathname === '/api/update/status') {
+          return json(200, updater.getStatus());
+        }
+        if (method === 'POST' && url.pathname === '/api/update/check') {
+          return json(200, await updater.check());
+        }
+        if (method === 'POST' && url.pathname === '/api/update/download') {
+          return json(200, await updater.download());
+        }
+        if (method === 'POST' && url.pathname === '/api/update/install') {
+          return json(200, await updater.install());
         }
         if (method === 'GET' && url.pathname.startsWith('/api/lcsc/')) {
           return await handleLcscGet(url);

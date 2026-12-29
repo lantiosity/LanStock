@@ -8,6 +8,7 @@
  *   message 为中文可操作提示（附带已脱敏的上游简短原始信息）。
  */
 import type {
+  GitCommitIdentity,
   GitCreateRepoRequest,
   GitCreateRepoResponse,
   GitErrorCode,
@@ -196,6 +197,20 @@ function validateCommitMessage(value: unknown): string {
   const message = value.trim();
   if (message.length > 2000) throw badRequest('提交说明 message 过长（最多 2000 个字符）');
   return message;
+}
+
+function validateCommitIdentity(value: unknown): GitCommitIdentity | null {
+  if (value === undefined || value === null) return null;
+  const raw = asRecord(value);
+  if (!raw) throw badRequest('提交身份 identity 格式不正确');
+  const name = text(raw.name).trim();
+  const email = text(raw.email).trim();
+  if (!name) throw badRequest('提交身份缺少名称 name');
+  if (name.length > 80 || /[\u0000-\u001f\u007f]/.test(name)) throw badRequest('提交身份名称 name 格式不正确');
+  if (!email || email.length > 254 || /[\s\u0000-\u001f\u007f]/.test(email) || !/^[^@<>]+@[^@<>]+$/.test(email)) {
+    throw badRequest('提交身份邮箱 email 格式不正确');
+  }
+  return { name, email };
 }
 
 function normalizeContentBase64(value: unknown): string {
@@ -799,12 +814,17 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
   const content = normalizeContentBase64(req.contentBase64);
   const version = optionalId(req.version, '文件版本 version');
   const revision = optionalId(req.revision, '文件修订 revision');
+  const identity = validateCommitIdentity(req.identity);
   const base = ctx.apiBases[provider];
 
   if (provider === 'github') {
     const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}`;
     const body: Record<string, unknown> = { message, content, branch: repo.branch };
     if (version) body.sha = version;
+    if (identity) {
+      body.author = identity;
+      body.committer = identity;
+    }
     const res = await callGitApi(ctx, provider, token, {
       method: 'PUT',
       url,
@@ -826,6 +846,12 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
     const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}`;
     const form = new URLSearchParams({ access_token: token, content, message, branch: repo.branch });
     if (version) form.set('sha', version);
+    if (identity) {
+      form.set('author[name]', identity.name);
+      form.set('author[email]', identity.email);
+      form.set('committer[name]', identity.name);
+      form.set('committer[email]', identity.email);
+    }
     const method = version ? 'PUT' : 'POST';
     const res = await callGitApi(ctx, provider, token, {
       method,
@@ -850,6 +876,11 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
   const url = `${base}/projects/${encodeURIComponent(gitlabProjectRef(repo))}/repository/files/${encodeURIComponent(filePath)}`;
   const body: Record<string, unknown> = { branch: repo.branch, content, commit_message: message };
   if (revision) body.last_commit_id = revision;
+  if (identity) {
+    // GitLab 文件 API 只支持自定义作者；提交者仍由令牌账号决定。
+    body.author_name = identity.name;
+    body.author_email = identity.email;
+  }
   const method = version ? 'PUT' : 'POST';
   const res = await callGitApi(ctx, provider, token, {
     method,

@@ -404,6 +404,29 @@ describe('GitHub provider', () => {
     expect(result).toEqual({ version: 'newblobsha', revision: 'newblobsha', commit: 'commit-sha-1' });
   });
 
+  it('putFile：支持自定义提交身份 identity，同时写入 author 与 committer', async () => {
+    const { git, calls } = gitWith(() =>
+      jsonResponse({ content: { sha: 'newblobsha' }, commit: { sha: 'commit-sha-id' } }, 201)
+    );
+    const identity = { name: '研发笔记本 · 上海', email: 'lanstock+device-01@lanstock.local' };
+    await git.putFile({
+      provider: 'github',
+      token: GH_TOKEN,
+      repo: ghRepo,
+      path: 'lanstock/sync.json',
+      message: 'sync: from device',
+      contentBase64: UPLOAD_B64,
+      identity
+    });
+    expect(parseJsonBody(calls[0])).toEqual({
+      message: 'sync: from device',
+      content: UPLOAD_B64,
+      branch: 'main',
+      author: identity,
+      committer: identity
+    });
+  });
+
   it('putFile（更新）：version 存在时 JSON 体带 sha，且不会带空的 version/revision 字段', async () => {
     const { git, calls } = gitWith(() => jsonResponse({ content: { sha: 'updated-sha' }, commit: { sha: 'commit-2' } }));
     const result = await git.putFile({
@@ -705,6 +728,25 @@ describe('Gitee provider', () => {
     expect(form.get('branch')).toBe('master');
     expect(form.has('sha')).toBe(false);
     expect(result).toEqual({ version: 'new-gitee-sha', revision: 'new-gitee-sha', commit: 'gitee-commit-1' });
+  });
+
+  it('putFile：支持自定义提交身份 identity，表单带 author/committer 名称与邮箱', async () => {
+    const { git, calls } = gitWith(() => jsonResponse({ content: { sha: 'new-gitee-sha' } }, 201));
+    await git.putFile({
+      provider: 'gitee',
+      token: GITEE_TOKEN,
+      repo: giteeRepo,
+      path: 'lanstock/sync.json',
+      message: 'sync: from device',
+      contentBase64: UPLOAD_B64,
+      identity: { name: '书房台式机', email: 'lanstock+pc-01@lanstock.local' }
+    });
+    const form = formBody(calls[0]);
+    expect(form.get('author[name]')).toBe('书房台式机');
+    expect(form.get('author[email]')).toBe('lanstock+pc-01@lanstock.local');
+    expect(form.get('committer[name]')).toBe('书房台式机');
+    expect(form.get('committer[email]')).toBe('lanstock+pc-01@lanstock.local');
+    expect(form.get('message')).toBe('sync: from device');
   });
 
   it('putFile（更新）：version 存在时用 PUT 且表单带 sha', async () => {
@@ -1033,6 +1075,29 @@ describe('GitLab provider', () => {
     expect(body.content).toBe(UPLOAD_B64);
     expect(Buffer.from(body.content, 'base64').toString('utf8')).toBe(UPLOAD_TEXT);
     expect(result).toEqual({ version: 'new-blob-id', revision: 'new-last-commit-id', commit: 'new-commit-id' });
+  });
+
+  it('putFile：支持自定义作者 author_name/author_email（GitLab 文件 API 不设置 committer）', async () => {
+    const { git, calls } = gitWith(() => jsonResponse({ blob_id: 'new-blob-id' }, 201));
+    await git.putFile({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: gitlabRepo,
+      path: 'lanstock/sync.json',
+      message: 'sync: from device',
+      contentBase64: UPLOAD_B64,
+      identity: { name: '办公室工作站', email: 'lanstock+ws-01@lanstock.local' }
+    });
+    const body = parseJsonBody(calls[0]);
+    expect(body).toMatchObject({
+      branch: 'main',
+      content: UPLOAD_B64,
+      commit_message: 'sync: from device',
+      author_name: '办公室工作站',
+      author_email: 'lanstock+ws-01@lanstock.local'
+    });
+    expect('committer_name' in body).toBe(false);
+    expect('committer_email' in body).toBe(false);
   });
 
   it('putFile（更新）：version 存在时用 PUT，revision 作为 last_commit_id 发送（version 本身不发送）', async () => {
@@ -1723,7 +1788,12 @@ describe('请求校验：provider / token / 仓库 / 路径 / 内容', () => {
       { ...base, contentBase64: 'abc' },
       { ...base, contentBase64: 'ab=c' },
       { ...base, version: { sha: 'x' } },
-      { ...base, revision: ['x'] }
+      { ...base, revision: ['x'] },
+      { ...base, identity: 'not-object' },
+      { ...base, identity: { name: '', email: 'device@lanstock.local' } },
+      { ...base, identity: { name: '设备\n换行', email: 'device@lanstock.local' } },
+      { ...base, identity: { name: '设备', email: 'not-an-email' } },
+      { ...base, identity: { name: '设备', email: 'a b@lanstock.local' } }
     ];
     for (const request of invalid) {
       const error = await catchGitError(() => git.putFile(request as never));

@@ -26,8 +26,9 @@ Web / PWA / 桌面 / Android（共用 React 前端与领域层）
        ▼
   Dexie / IndexedDB: items · movements · operations · devices · meta · images（主图本机缓存）
        │
-        ├──► /api/lcsc/*  ──► LCEDA 搜索 + query/product 快速价格 + 移动端详情 + 主图同源代理
-       └──► /api/git/*   ──► GitHub / Gitee / GitLab REST API（私有仓库）
+        ├──► /api/lcsc/*   ──► LCEDA 搜索 + query/product 快速价格 + 移动端详情 + 主图同源代理
+        ├──► /api/git/*    ──► GitHub / Gitee / GitLab REST API（私有仓库）
+        └──► /api/update/* ──► 公开仓库 lantiosity/LanStock GitHub Releases（自动更新）
 ```
 
 渲染进程负责：解析（订单 / BOM / 二维码 / 表格）、FIFO 规划、成本计算、加密合并、IndexedDB 读写。
@@ -52,6 +53,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 | 领域核心 | `src/lib/inventory.ts`, `src/lib/cost.ts`, `src/lib/selectors.ts` | 纯函数：条目匹配、FIFO 规划、成本、撤销判断、统计口径 |
 | 解析 / 导出 | `src/lib/parsers/*`, `src/lib/exporters.ts` | 二维码、订单、BOM、批量出库、库存导入、CSV / XLSX / JSON 导出 |
 | 立创补全 | `src/lib/lcsc-enrichment.ts`, `src/lib/lcsc-inventory-enrichment.ts`, `src/lib/lcsc-enrichment-runtime.ts`, `src/components/LcscInfoSyncHost.tsx` | 主图 / 参数 / 价格补全、现有库存立创信息补全与成本补全、后台空闲任务与全局任务互斥 |
+| 自动更新 | `shared/update.ts`, `server/update.ts`, `desktop/update-install.ts`, `src/lib/update-client.ts`, `src/components/UpdateHost.tsx`, `src/components/settings/UpdateSettingsCard.tsx` | GitHub Releases 版本选择、后台下载与 SHA-256 校验、桌面自替换 / Android 安装、设置页与全局更新提示 |
 | 同步引擎 | `src/lib/sync/*` | HLC、AES-GCM + PBKDF2、合并、负库存校正、冲突重试、Git 代理客户端 |
 | PWA | `vite.config.ts`, `public/` | vite-plugin-pwa 生成 Service Worker / Manifest；`autoUpdate` |
 
@@ -298,6 +300,14 @@ for attempt in 1..3:
 - 客户端仅接受 `private === true` 的仓库，公开仓库拒绝绑定；
 - 客户端在创建前允许指定仓库名；同名仓库存在时返回「同名仓库已存在，可直接绑定已有仓库」提示，引导切换绑定已有仓库。
 
+**提交身份（设备名）**：`putFile` 支持可选 `identity: { name, email }`。客户端 `gitCommitIdentityForDevice` 用当前设备的 `DeviceInfo` 生成：`name` 为设置中的「本机设备名称」（去除控制字符、空白归一化、最多 80 字符，空值回退「LanStock 设备」）；`email` 为 `lanstock+<设备ID>@lanstock.local`（设备 ID 仅保留安全字符，最多 64 字符），稳定且不暴露真实邮箱。`runSync` 的同步提交与 `createGitImageAssetStore` 的主图资产提交都携带该身份。服务端校验 `identity`（名称 1–80 字符且无控制字符、邮箱为非空合法单地址）后：
+
+- GitHub Contents API：JSON 体同时加入 `author` 与 `committer`（已实测自定义名称与本地邮箱可成功提交并写入 commit 元数据）；
+- Gitee Contents API：表单加入 `author[name]`、`author[email]`、`committer[name]`、`committer[email]`；
+- GitLab Repository Files API：JSON 体加入 `author_name` 与 `author_email`（该接口不支持自定义 committer，提交者仍为令牌账号）。
+
+历史提交不会被改写；用户修改设备名称后，后续同步与主图资产提交使用新名称，设备 ID 与派生邮箱不变。未携带 `identity` 的旧客户端保持平台默认（令牌账号）身份。Android 原生桥接同样透传 `identity`。
+
 ### 3.7 直接登录授权（GitHub App / OAuth 2.0 设备授权，`server/oauth.ts`）
 
 - **支持平台与权限模型**：GitHub 使用内置公开 GitHub App **LanStock Sync**（slug `lanstock-sync`）的 Device Flow；GitLab 使用 OAuth Application 的 Device Authorization Grant（GitLab 17.1+）。Gitee 无设备授权流程，继续使用访问令牌。两端都只使用公开 Client ID，不发送也不接收 Client Secret，适用于桌面、Android 与浏览器等公共客户端。
@@ -342,6 +352,17 @@ for attempt in 1..3:
 - **隐私边界**：`GET /api/system/identity` 只在请求来自回环地址、`Host` 为 `localhost` / `127.0.0.1` / `[::1]` 且不存在 `forwarded`、`x-forwarded-*`、`x-real-ip`、`via` 等代理转发头时返回 `{ available:true, deviceName, username }`；远程或经反向代理访问一律返回 `{ available:false, deviceName:'', username:'' }`。桌面内嵌服务仍受 `X-LanStock-Client` 随机令牌保护。浏览器/远程客户端回退到 User-Agent 平台名称与“我”。
 - **默认值与迁移**：`InventoryRepository` 在 `meta.identityDefaultsVersion` 中记录版本 1。首次初始化写入自动获取的设备名和用户名；旧版本数据库中该标记缺失时，仅将仍是旧自动默认值（用户名“我”、设备名“Windows 电脑”/“Linux 电脑”/“Mac 电脑”/“手机端”/“我的设备”）的字段替换为探测值，手动自定义名称保持不变；迁移完成后用户主动改回旧名称也不会再次被覆盖。设置页显示的名称可继续手动修改。
 
+### 3.10 应用自动更新
+
+源码与 GitHub Releases 位于公开仓库 `lantiosity/LanStock`；自动更新只读取公开发布信息，不需要也不嵌入任何访问令牌。
+
+- **更新源与版本选择**（`shared/update.ts`）：`GET https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30`；`parseUpdateVersion` / `compareUpdateVersions` 实现 SemVer 比较（预发布标识按数字 / 字典序比较）。`selectUpdateRelease` 忽略草稿与非法标签，按语义化版本取最新（不按时间或接口顺序）：当前版本为预发布（含 `-alpha` 等）时接受预发布与正式版本；当前为正式版时只接受正式版本。只选择包含当前平台 / 架构资产的版本：Windows `windows-x64|arm64-portable.zip`、Linux `linux-x64|arm64|armv7l.tar.gz`（Node `arm` 映射为 `armv7l`）、Android `android-universal.apk`。资产下载地址必须是 `https://github.com/lantiosity/LanStock/releases/download/...`；从 GitHub 资产的 `digest` 读取 `sha256:<hex>`，缺失时仍可发现更新但禁止下载。
+- **更新控制器**（`server/update.ts`）：`createUpdateController` 持有进程内状态 `{ platform, currentVersion, supported, installSupported, phase, update, progress, message, error, checkedAt }`，阶段为 `idle / checking / available / downloading / ready / installing / up-to-date / error`。`check()` 拉取 Releases 并分类错误（超时、网络、403 限流、404、非法 JSON 均返回中文提示，不回传上游原始内容）；`download()` 启动后台下载并立即返回 `downloading`，由适配器回调更新进度；`install()` 调用适配器，失败时保留 `ready` 与 `error` 字段，允许用户修正权限 / 文件占用后重试；Android 安装成功后回到 `ready` 并提示已打开系统安装程序。Web 服务默认创建 `platform: 'web'` 控制器：`supported=false`，不访问更新源。
+- **桌面适配器**（`desktop/update-install.ts`，由 `desktop/main.ts` 注入内嵌服务）：`userData/updates/<version>/` 下流式下载（Node fetch），按资产大小与 SHA-256 校验，错误时删除文件；ZIP 用 `yauzl`、tar.gz 用 `tar-stream` 安全解压到独立目录，拒绝绝对路径、`..` 穿越、符号链接 / 非常规文件、未知类型与超过 1 GB 的解压体积；定位包含 `LanStock.exe` / `LanStock` 与 `resources/app/package.json` 的应用根目录，并校验 `package.json.version` 与发布版本一致。安装前检查应用父目录对当前用户可写；生成到用户数据目录的自替换脚本并作为独立进程启动：Windows 使用 PowerShell（UTF-8 BOM 脚本，轮询等待当前进程退出，`Move-Item` 目录替换失败重试并回滚，`Start-Process` 启动新版本），Linux 使用 `/bin/sh`（等待 PID 退出、`mv` 或跨文件系统 `cp -a` 回退、恢复可执行权限后 `nohup` 启动新版本）；启动脚本后调用 `app.quit()`。仅 `app.isPackaged` 且 `win32` / `linux` 时 `installSupported=true`。桌面安装包未做商业代码签名，因此安全边界依赖 GitHub 发布权限、HTTPS 资产摘要（SHA-256）与包内版本校验；更新源为公开仓库的 Releases，仓库维护者需保护发布权限。
+- **Android 原生适配器**（`android/.../AppUpdaterPlugin.java` + `src/lib/native/android-bridge.ts`）：桥接内的控制器使用 `platform: 'android'`、`arch: 'universal'`，通过 Capacitor 插件 `AppUpdater` 下载 / 安装。`downloadApk` 在应用私有缓存 `updates/` 中下载，仅允许 HTTPS 与 `github.com` / `*.githubusercontent.com`（初始地址必须是 `https://github.com/lantiosity/LanStock/releases/download/`），手动处理最多 6 次重定向，限制 150 MB，边下载边计算 SHA-256 并与资产摘要比对，失败删除临时文件；`installApk` 仅接受缓存 `updates/` 内的 APK，校验 `REQUEST_INSTALL_PACKAGES` 权限（未授权时返回提示并打开系统“安装未知应用”设置页，控制器保持 `ready` 供再次点击），通过既有 `FileProvider`（`${applicationId}.fileprovider`，缓存目录）以 `application/vnd.android.package-archive` 打开系统安装程序。Android 系统强制同包名、同签名覆盖安装；不执行静默安装，用户需在系统界面确认。Android 控制器路由与桌面一致：`GET /api/update/status`、`POST /api/update/check`、`/api/update/download`、`/api/update/install`。
+- **前端自动更新**（`src/lib/update-client.ts`、`src/components/UpdateHost.tsx`、`src/components/settings/UpdateSettingsCard.tsx`）：模块级外部 store 封装 `/api/update/*` 与下载轮询（每 500ms，直到 `ready` / `error`）。`UpdateHost` 挂载于 `SyncProvider` 内，应用启动执行一次 `runAutoUpdateOnce`：读取状态 → 若支持安装且本机偏好开启（`localStorage['lanstock.update.auto.v1']`，默认开启）则检查更新 → 发现可用版本后自动调用下载；下载完成后 Toast 提示并显示右下角悬浮条（显示版本与“立即更新”，窄屏避开底部导航）。任何安装操作都必须经过确认对话框；`UpdateSettingsCard` 显示平台、当前版本、状态、发布说明、资产大小、下载进度、检查 / 下载 / 安装按钮与自动更新开关；Web/PWA 显示部署更新说明与 GitHub Releases 链接。自动下载不会自动安装或重启。
+- **发布约定**：GitHub Release 资产必须包含各平台安装包，且 GitHub 为每个资产提供 `digest`（`sha256:`）；Windows / Linux 归档根目录需包含可执行文件与 `resources/app/package.json`（版本与 `package.json` 一致的完整发布包）；Android 使用同一发布签名密钥签名。当前发布流程手动上传资产到公开仓库 `lantiosity/LanStock`（原 `LanStock_Dev` 已重命名并公开），预发布 Release 需勾选 Pre-release；客户端根据版本标签而非 Latest 标记选择候选版本。
+
 ## 4. 服务端 API
 
 所有 API 返回 JSON；错误统一为 `{ "error": { "code": "...", "message": "中文消息" } }`。
@@ -365,11 +386,15 @@ for attempt in 1..3:
 | POST | `/api/git/repo/create` | `{ provider, token, name, description? }` | `{ repo }` |
 | POST | `/api/git/repo/get` | `{ provider, token, owner, repo, repoId? }` | `{ repo }` |
 | POST | `/api/git/file/get` | `{ provider, token, repo, path }` | `{ file: { exists, content, version, revision } }` |
-| POST | `/api/git/file/put` | `{ provider, token, repo, path, message, contentBase64, version?, revision? }` | `{ version, revision, commit }` |
+| POST | `/api/git/file/put` | `{ provider, token, repo, path, message, contentBase64, version?, revision?, identity?: { name, email } }` | `{ version, revision, commit }`；`identity` 用于自定义提交作者 / 提交者 |
 | GET | `/api/git/oauth/status` | — | `{ providers: { github: { enabled, customizable, installUrl? }, gitee: { enabled:false, customizable:false }, gitlab: { enabled, customizable } } }`；不返回 Client ID |
 | POST | `/api/git/oauth/start` | `{ provider: 'github' \| 'gitlab', clientId? }` | `{ provider, deviceCode, userCode, verificationUri, verificationUriComplete, expiresIn, interval }`；优先级为部署配置 > 本机自定义 > 内置默认；未配置 503 `OAUTH_NOT_CONFIGURED` |
 | POST | `/api/git/oauth/poll` | `{ provider, deviceCode, clientId? }` | `{ status: 'pending' \| 'slow_down' \| 'success' \| 'expired' \| 'denied', token?, refreshToken?, expiresIn?, refreshTokenExpiresIn?, interval? }` |
 | POST | `/api/git/oauth/refresh` | `{ provider: 'github', refreshToken, clientId? }` | `{ token, refreshToken?, expiresIn?, refreshTokenExpiresIn? }`；刷新令牌失效 401 `AUTH`；仅 GitHub App |
+| GET | `/api/update/status` | — | `AppUpdateStatus`：平台、当前版本、支持标记、阶段、更新信息、下载进度、提示 / 错误、检查时间 |
+| POST | `/api/update/check` | — | 检查公开仓库最新发布并返回更新后的 `AppUpdateStatus`；网络 / HTTP 错误转为 `phase: 'error'` |
+| POST | `/api/update/download` | — | 启动后台下载与校验并立即返回 `phase: 'downloading'`；通过 status 查询进度与 `ready` / `error` |
+| POST | `/api/update/install` | — | 启动桌面重启替换或 Android 系统安装程序，返回更新后的 `AppUpdateStatus`；桌面 Web 服务默认 `supported:false` |
 
 ### 4.1 立创代理实现
 
@@ -434,20 +459,22 @@ for attempt in 1..3:
 
 ### 6.2 Android（Capacitor 9：`android/`、`src/lib/native/`）
 
-- **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity`，在 `super.onCreate` 前注册 `SystemIdentityPlugin` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
+- **WebView 外壳**：`android/` 为 Capacitor 9.2.1 生成的原生工程（applicationId `cn.lanstock.app`，minSdk 26 / compileSdk 37 / targetSdk 37）。`dist-android` 由 `vite build --mode android` 生成并同步进 `android/app/src/main/assets/public`。`MainActivity` 继承 `BridgeActivity`，在 `super.onCreate` 前注册 `SystemIdentityPlugin`、`LabelPrinterPlugin`、`AppUpdaterPlugin` 并开启 Edge-to-Edge；`@capacitor/app` 负责硬件返回键。
 - **原生 HTTP 适配**（`src/lib/native/native-http.ts`）：`createCapacitorFetch` 把 `CapacitorHttp.request` 包装成标准 `fetch`（支持 GET/POST/PUT、表单与 JSON 字符串请求体、超时、`AbortSignal`、状态码与响应头；原生层把 JSON 自动解析为对象时重新序列化为 `Response` 文本，供服务端逻辑继续用 `.text()` / `.json()` 解析）。`connectTimeout`/`readTimeout` 设为 25 秒兜底，上层服务（Git 20 秒、立创 15 秒）自带 `AbortController` 超时。
 - **API 桥接**（`src/lib/native/android-bridge.ts`）：`createAndroidBridge` 直接在 WebView 内实例化与桌面相同的 `createGitService` / `createGitOAuthService` / `createLcscService`，并复刻 `server/app.ts` 的请求校验与错误映射：
-  - `GET /api/health`、`GET /api/system/identity`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`；
+  - `GET /api/health`、`GET /api/system/identity`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`、`/api/lcsc/price/:code`；
   - `POST /api/git/verify`、`/api/git/repo/create`、`/api/git/repo/get`、`/api/git/file/get`、`/api/git/file/put`。
   - `GET /api/git/oauth/status`、`POST /api/git/oauth/start`、`POST /api/git/oauth/poll`、`POST /api/git/oauth/refresh`。
+  - `GET /api/update/status`、`POST /api/update/check`、`POST /api/update/download`、`POST /api/update/install`（控制器使用 `platform: 'android'`，由 `AppUpdater` 插件下载并打开系统安装程序）。
   `GET /api/system/identity` 调用 `SystemIdentity` 原生插件返回设备名与系统用户名，插件不可用时静默返回 `available:false`，不影响启动。`installAndroidBridge()` 在渲染 React 前替换 `window.fetch`，只接管同源 `/api`（`https://localhost/api/*`），其它请求原样交给 WebView。错误统一为 `{ error: { code, message } }`，不泄露令牌。因直接复用 `server/git.ts`，三平台协议、加密前合并、冲突重试与桌面/Web 完全一致。
 - **浏览器授权页**：Android 发起设备授权后先展示设备码并提示复制，不自动拉起浏览器；用户手动点击「打开授权页面」后才通过 `@capacitor/browser` 的 `Browser.open` 打开 GitHub/GitLab 官方授权页（不用 WebView 内嵌登录），移动浏览器同样不自动打开新页面。Web/桌面保持自动使用 `window.open` / Electron 外部浏览器；授权完成后回到应用自动轮询换令牌。Android 发布构建把内置 Client ID 编入延迟加载的桥接 chunk，界面不读取也不展示该值。
 - **外部链接**：`src/lib/external-browser.ts` 的 `openExternalPage` 统一打开外部页面并校验仅允许 HTTP(S) URL：Android 使用 `@capacitor/browser` 的 `Browser.open`，Web / 桌面使用 `window.open`（桌面再由 Electron 主进程 `setWindowOpenHandler` 交给系统浏览器）。同步页的 GitHub App 安装链接、OAuth 帮助 / 授权页链接、访问令牌创建链接与已连接仓库链接均通过该函数打开；Android 点击 GitHub App 安装链接会直接拉起系统浏览器而不是在应用 WebView 内导航，打开失败时提示用户复制链接。Capacitor 插件代理会把任意属性访问（包括 `then`）当作原生方法调用，因此必须先 `await import('@capacitor/browser')` 取得模块，再读取 `Browser` 并调用 `open`；不能把 `Browser` 代理本身作为 Promise 链的返回值 `await`（否则触发 `Browser.then() is not implemented on android`，点击表现为无响应）。
 - **移动端安全区**：`index.html` 使用 `viewport-fit=cover`；`capacitor.config.json` 配置 `SystemBars` 采用 `native` 安全区处理、`initialViewportFitValueHint: cover` 与 `LIGHT` 深色状态栏图标，兼容 WebView 140+ 的边到边 `env(safe-area-inset-*)` 与旧版 WebView 的原生内边距。全局样式以 `--safe-top / --safe-bottom` 映射安全区：`.app-shell` 顶部避让，`.app-status-bar-scrim` 固定遮住状态栏区域防止滚动内容透出；顶栏、侧栏、Toast、抽屉、弹窗、全局搜索面板、移动端底部导航与更多面板分别避让安全区，Web / 桌面无安全区时变量为 `0px`，不改变原布局。
 - **硬件返回键**：`src/main.tsx` 监听 `@capacitor/app` 的 `backButton` 并派发 `lanstock:android-back` 事件；`AndroidBackHandler` 与 `src/lib/android-back.ts` 统一决策：存在打开的 Radix 对话框/抽屉/菜单时派发 `Escape` 关闭最上层；否则按路由层级导航——`/inbound/*` → `/inbound`、`/outbound/*` → `/outbound`，其余非首页页面 → `/`，首页再返回则派发 `lanstock:android-back-exit` 并调用 `App.exitApp()`。该逻辑不读取 `window.history`，因此不会回到任意上一访问页面。
 - **系统打印**：`LabelPrinterPlugin` 在 `MainActivity` 注册；标签打印走 `PrintManager` 系统服务，不使用弹窗或 `@capacitor/browser`。
+- **应用更新插件**：`AppUpdaterPlugin` 提供 `getInstallPermission`、`openInstallPermissionSettings`、`downloadApk`、`installApk`；下载仅允许 HTTPS 的 GitHub 域名（含重定向校验）并校验 SHA-256，文件保存在应用私有缓存 `updates/`，安装通过既有 `FileProvider` 打开系统安装程序，不执行静默安装。
 - **可移植性改造**：`server/git.ts` 的 `decodeBase64Utf8` 改为 `atob` + `TextDecoder`，不再依赖 Node `Buffer`；`server/lcsc.ts` 本就只依赖标准 `fetch` / `AbortController` / `URL` 与注入的 `fetchImpl`。Android 生产构建不设置任何 Git 基址覆盖，所有请求直连官方 API。
-- **权限与清单**：`INTERNET`、`CAMERA`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。
+- **权限与清单**：`INTERNET`、`CAMERA`、`REQUEST_INSTALL_PACKAGES`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。安装未知应用权限由用户在系统设置中授予，首次未授权时更新卡片会引导打开设置页并保留已下载的更新包。
 - **构建与签名**：`scripts/build-android.mjs` 串联图标生成 → Vite（android 模式）→ `cap sync android` → `./gradlew assembleRelease` → 复制并 `apksigner` 校验。首次构建用 `keytool` 生成 RSA 2048 / PKCS12 发布密钥与随机口令，保存在被 Git 忽略的 `android/keystore/` 与 `android/keystore.properties`。R8 开启。
 - **品牌资源**：`scripts/generate-android-assets.mjs` 从 `public/icons/icon-512.png` 生成各密度 launcher / round / adaptive foreground 图标与各方向启动屏，并覆盖 Capacitor 默认模板资源；启动屏背景与主题色为品牌深绿 / 琥珀。
 
@@ -459,11 +486,11 @@ for attempt in 1..3:
 
 | 层 | 工具 | 位置 | 覆盖重点 |
 | --- | --- | --- | --- |
-| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据、系统身份回退/旧默认迁移/自定义保留、批量资料补全、零价格成本调整与重放撤销、补全任务互斥与抢占 |
+| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密、合并、引擎重试、演示数据、系统身份回退/旧默认迁移/自定义保留、批量资料补全、零价格成本调整与重放撤销、补全任务互斥与抢占、同步提交设备身份、自动更新版本选择 / 控制器状态机 / 桌面下载校验与解压自替换 |
 | 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、Git 三平台请求 / 错误 / 冲突、OAuth 设备授权开始/轮询/刷新/错误映射/Client ID 优先级/内置默认/超时、系统身份接口与本机回环/代理防护、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
-| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、默认设备名/用户名自动获取与手动修改保留、Android 返回键层级导航与覆盖层关闭、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索、库存立创资料后台 / 主动补全、跳过剩余价格与成本调整撤销 |
+| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、默认设备名/用户名自动获取与手动修改保留、Android 返回键层级导航与覆盖层关闭、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索、库存立创资料后台 / 主动补全、跳过剩余价格与成本调整撤销、设置页软件更新状态 / 自动检查下载 / 手动更新流程 |
 | 团队服务器存储 | Vitest（临时文件目录 / 内存传输）与 Playwright（独立临时服务器） | `tests/server/storage.test.ts`、`tests/unit/server-storage.test.ts`、`tests/e2e/serverStorage.spec.ts` | 服务端持久化、令牌认证、乐观锁并发冲突、原子写与损坏保护、格式 / 演示数据校验、路由与 CORS；客户端合并重试、拉取不丢失本地改动、清除本地数据后从服务器恢复、本地破坏性操作保护、与 Git 同步互斥、退出回本地模式 |
-| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、系统身份桥接与失败回退、立创搜索/详情参数、Git 验证与文件读取、OAuth 状态/开始/轮询/刷新、内置默认与显式覆盖、令牌自动续期、手机端手动打开策略、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行 |
+| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort）、同源 `/api` 拦截、系统身份桥接与失败回退、立创搜索/详情/快速价格参数、Git 验证与文件读取、OAuth 状态/开始/轮询/刷新、内置默认与显式覆盖、令牌自动续期、手机端手动打开策略、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行、Android 自动更新插件路由与安装权限流程 |
 | 桌面打包后运行 | Electron 打包应用 / 解压产物运行 | 人工与脚本检查（流程见 `docs/RELEASE.md`） | 打包应用启动、在线立创搜索、演示数据写入与重启持久化；其他架构检查二进制与归档结构 |
 | 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化 |
 | 发布产物 | Node（yauzl / tar-stream）+ `apksigner` | `scripts/verify-release.mjs`、`scripts/build-android.mjs` | SHA-256/大小、PE/ELF 架构、Linux 权限位、APK 签名与正式配置、桥接路由完整性 |

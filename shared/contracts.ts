@@ -50,6 +50,56 @@ export type ApiErrorBody = {
   };
 };
 
+/* ------------------------------ 应用自动更新 ------------------------------ */
+
+export type AppUpdatePlatform = 'windows' | 'linux' | 'android' | 'web';
+
+export type AppUpdateAsset = {
+  name: string;
+  url: string;
+  size: number;
+  /** 发布资产 digest（sha256 十六进制小写）；为空表示上游未提供校验值。 */
+  sha256: string;
+};
+
+export type AppUpdateRelease = {
+  version: string;
+  tagName: string;
+  name: string;
+  notes: string;
+  htmlUrl: string;
+  publishedAt: string;
+  prerelease: boolean;
+  /** 当前平台 / 架构对应的安装包；没有匹配资产时为 null。 */
+  asset: AppUpdateAsset | null;
+};
+
+export type AppUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  | 'up-to-date'
+  | 'error';
+
+export type AppUpdateStatus = {
+  platform: AppUpdatePlatform;
+  currentVersion: string;
+  /** 当前运行形态是否支持应用内更新（桌面 / Android / Web 由平台适配器决定）。 */
+  supported: boolean;
+  /** 是否允许下载并安装（Web 或桌面开发模式为 false）。 */
+  installSupported: boolean;
+  phase: AppUpdatePhase;
+  update: AppUpdateRelease | null;
+  /** 下载进度 0–100。 */
+  progress: number;
+  message: string;
+  error: string;
+  checkedAt: string | null;
+};
+
 /* ------------------------------ Git 同步代理 ------------------------------ */
 
 export type GitProviderId = 'github' | 'gitee' | 'gitlab';
@@ -111,6 +161,12 @@ export type GitGetFileRequest = {
 };
 export type GitGetFileResponse = { file: GitFileInfo };
 
+/** 同步仓库提交作者 / 提交者身份；名称通常为设备名，邮箱为设备派生地址。 */
+export type GitCommitIdentity = {
+  name: string;
+  email: string;
+};
+
 export type GitPutFileRequest = {
   provider: GitProviderId;
   token: string;
@@ -120,6 +176,8 @@ export type GitPutFileRequest = {
   contentBase64: string;
   version?: string | null;
   revision?: string | null;
+  /** 可选自定义提交身份；缺省时由 Git 平台使用令牌账号身份。 */
+  identity?: GitCommitIdentity;
 };
 export type GitPutFileResponse = {
   version: string | null;

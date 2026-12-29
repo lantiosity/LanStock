@@ -28,6 +28,7 @@ import { Field, Input } from '@/components/ui/Field';
 import { Badge } from '@/components/ui/Badge';
 import { BrandMark } from '@/components/layout/Logo';
 import { ThemeSettingsCard } from '@/components/settings/ThemeSettingsCard';
+import { UpdateSettingsCard } from '@/components/settings/UpdateSettingsCard';
 import { formatDateTime, formatNumber } from '@/lib/format';
 import { inventoryTotals } from '@/lib/selectors';
 
@@ -194,6 +195,7 @@ export default function Settings() {
       <div className="settings-grid">
         <div className="settings-main">
           <ThemeSettingsCard />
+          <UpdateSettingsCard />
           <form className="card settings-card" onSubmit={handleSave} noValidate>
             <div className="data-card-head">
               <div>
@@ -215,7 +217,7 @@ export default function Settings() {
               <Field label="操作人名称" required htmlFor="set-actor" hint="默认自动获取当前系统用户名，可修改；记录在单据与流水上">
                 <Input id="set-actor" value={actorName} onChange={(e) => { setActorName(e.target.value); setFormError(''); }} maxLength={30} />
               </Field>
-              <Field label="本机设备名称" required htmlFor="set-device" hint="默认自动获取当前设备名，可修改；用于在多端同步中区分不同设备">
+              <Field label="本机设备名称" required htmlFor="set-device" hint="默认自动获取当前设备名，可修改；作为同步仓库提交身份（作者/提交者）并在多端同步中区分不同设备">
                 <Input id="set-device" value={deviceName} onChange={(e) => { setDeviceName(e.target.value); setFormError(''); }} maxLength={40} />
               </Field>
               <Field label="默认库位" required htmlFor="set-location" hint="入库表单的默认库位；已有物料不会被改写">

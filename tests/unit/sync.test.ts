@@ -13,6 +13,7 @@ import {
 } from '@/lib/sync/crypto';
 import { emptySyncData, mergeSyncData, replayStockCost } from '@/lib/sync/merge';
 import { runSync, SYNC_FILE_PATH, type GitSyncClient } from '@/lib/sync/engine';
+import { gitCommitIdentityForDevice } from '@/lib/git-commit-identity';
 
 const repoInfo: GitRepoInfo = {
   provider: 'github',
@@ -50,6 +51,7 @@ class FakeGit implements GitSyncClient {
   getCalls = 0;
   putCalls = 0;
   beforePut?: (args: Parameters<GitSyncClient['putFile']>[0]) => Promise<void> | void;
+  lastPutArgs?: Parameters<GitSyncClient['putFile']>[0];
 
   async getFile(): Promise<GitFileInfo> {
     this.getCalls++;
@@ -63,6 +65,7 @@ class FakeGit implements GitSyncClient {
 
   async putFile(args: Parameters<GitSyncClient['putFile']>[0]): Promise<GitPutFileResponse> {
     this.putCalls++;
+    this.lastPutArgs = args;
     if (this.beforePut) await this.beforePut(args);
     const currentVersion = this.exists ? String(this.version) : null;
     if (currentVersion !== (args.version ?? null)) {
@@ -261,6 +264,12 @@ describe('同步引擎（模拟 Git 远端）', () => {
     // 远端内容已加密，不含明文型号
     expect(git.content).not.toContain('STM32F103C8T6');
     expect(git.content).toContain('"encrypted":true');
+    // 提交身份使用当前设备名，邮箱由设备 ID 稳定派生，不暴露真实邮箱。
+    const deviceA = await a.getDeviceInfo();
+    expect(git.lastPutArgs?.identity).toEqual(gitCommitIdentityForDevice(deviceA));
+    expect(git.lastPutArgs?.identity?.name).toBe(deviceA.name);
+    expect(git.lastPutArgs?.identity?.email).toBe(`lanstock+${deviceA.id}@lanstock.local`);
+    expect(git.lastPutArgs?.message).toContain(deviceA.name);
 
     const bState0 = await b.loadSyncData();
     expect(bState0.items).toHaveLength(0);

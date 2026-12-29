@@ -28,7 +28,10 @@ import { createApp } from '../server/app';
 import { createGitService } from '../server/git';
 import { oauthClientIdsFromEnv } from '../server/oauth';
 import { getLocalSystemIdentity } from '../server/system-identity';
+import { createUpdateController } from '../server/update';
+import { APP_VERSION } from '../shared/version';
 import type { GitProviderId } from '../shared/contracts';
+import { createDesktopUpdateAdapter } from './update-install';
 
 const APP_SCHEME = 'lanstock';
 const APP_HOST = 'app';
@@ -107,6 +110,18 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     if (override) baseUrls[provider] = override;
   }
   const git = Object.keys(baseUrls).length > 0 ? createGitService(undefined, { baseUrls }) : undefined;
+  const updater = createUpdateController({
+    currentVersion: APP_VERSION,
+    platform: process.platform === 'win32' ? 'windows' : 'linux',
+    arch: process.arch,
+    adapter: createDesktopUpdateAdapter({
+      userDataDir: app.getPath('userData'),
+      exePath: app.getPath('exe'),
+      isPackaged: app.isPackaged,
+      platform: process.platform,
+      quit: () => app.quit()
+    })
+  });
   const expressApp = createApp({
     staticDir,
     apiToken: token,
@@ -114,6 +129,7 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     systemIdentity: getLocalSystemIdentity(),
     // 桌面壳可通过团队服务器模式连接用户指定的远程 LanStock 服务器；仍只允许 HTTP(S) 网络请求。
     cspConnectSrc: "'self' https: http:",
+    updater,
     ...(git ? { git } : {})
   });
   const server = http.createServer(expressApp);

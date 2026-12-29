@@ -162,7 +162,8 @@ function buildVersionReadme(manifest) {
     '- 立创主图空闲同步：主图图片在空闲时缓存到本机，离线刷新仍可显示；Git 模式保存为私有仓库 lanstock-images/ 下的独立资产文件，团队服务器模式保存到存储目录 images/ 并经 /api/storage/assets/:id 同步，不混入库存文本快照、不阻塞文本同步。',
     '- 多格式库存导入与跨端体验：兼容 components / inventory_items / storage_locations 多表库存备份及已展平衍生格式；支持四套主题与深色模式、关于页面、立创原始类目标签与跨端标签打印、Android 系统浏览器外链与安全区避让，以及自动读取设备名与操作人名称。',
     '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令。发布构建内置公开的 OAuth Client ID：GitHub 使用仅申请 Contents 读写、Repository creation 读写与 Metadata 只读的 GitHub App（仅能访问安装时选择的仓库，过期令牌自动续期）；GitLab OAuth 仍使用账号级的 `api` scope，需要按项目最小权限时可改用 Fine-grained PAT。远端同步文件使用 AES-256-GCM 端到端加密。也可将库存集中保存在自定义 LanStock 团队服务器（访问令牌保护，不启用端到端加密），详见源码仓库 `docs/USER_GUIDE.md`。',
-    '- 分发与更新：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架、商业桌面签名或自动更新。',
+    '- 自动更新：Windows / Linux 桌面版与 Android 应用从公开仓库 lantiosity/LanStock 的 GitHub Releases 自动检查高于当前版本的更新（稳定版只接受正式版，预发布版也接受预发布版），后台下载并校验 SHA-256 与包内版本；就绪后在设置页或右下角提示中由用户确认安装（桌面重启替换程序目录，Android 打开系统安装程序），不会自动静默安装。Web/PWA 随部署服务器更新。',
+    '- 分发与更新限制：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架或商业桌面签名。桌面自动更新要求程序目录对当前用户可写；Android 需在系统设置中允许本应用安装未知应用。',
     '- 完整说明、构建方法与已知限制见源码仓库 `docs/RELEASE.md`。',
     ''
   );

@@ -2235,6 +2235,11 @@
   color: var(--accent-strong);
 }
 
+.settings-card-icon.blue {
+  background: var(--tone-blue-bg);
+  color: var(--tone-blue-fg);
+}
+
 .settings-save-row {
   display: flex;
   flex-wrap: wrap;
@@ -2329,6 +2334,252 @@
 
 .settings-action-row.danger-row strong {
   color: var(--danger-strong);
+}
+
+.update-card code {
+  font-size: 10.5px;
+}
+
+.update-status-panel {
+  display: grid;
+  grid-template-columns: 170px minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+  padding: 15px 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: 15px;
+  background: var(--surface-warm);
+}
+
+.update-version-block {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-right: 16px;
+  border-right: 1px solid var(--line-soft);
+}
+
+.update-version-block span {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.update-version-block strong {
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 23px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.update-version-block small {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.update-status-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.update-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-status-line .muted {
+  font-size: 10.5px;
+}
+
+.update-status-copy p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.update-status-copy .update-muted {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.update-progress-track {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--line-soft);
+}
+
+.update-progress-track span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--brand);
+  transition: width 0.25s ease;
+}
+
+.update-progress small {
+  color: var(--ink-2);
+  font-size: 10.5px;
+}
+
+.update-release {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--brand-border);
+  border-radius: 15px;
+  background: var(--brand-mist);
+}
+
+.update-release-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.update-release-head h3 {
+  margin: 2px 0 0;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 750;
+}
+
+.update-release-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 14px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.update-release-meta strong {
+  color: var(--ink-2);
+}
+
+.update-release-notes {
+  max-height: 190px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-release-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  color: var(--brand-ink);
+  font-size: 11px;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.update-release-link:hover {
+  text-decoration: underline;
+}
+
+.update-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.update-ready-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--brand-3);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.update-ready-fab {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 9px 12px 9px 10px;
+  border: 1px solid var(--brand-border);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+  cursor: pointer;
+  text-align: left;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.update-ready-fab:hover {
+  transform: translateY(-2px);
+}
+
+.update-ready-fab-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+
+.update-ready-fab-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+}
+
+.update-ready-fab-text small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.update-ready-fab-text strong {
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 750;
+}
+
+.update-ready-fab-action {
+  flex-shrink: 0;
+  margin-left: 4px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--brand);
+  color: var(--surface);
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .about-card {

@@ -9,6 +9,7 @@ import {
   hydrateImageCache
 } from '@/lib/image-cache';
 import { resolveImageAssetStore, syncImageAsset } from '@/lib/image-sync';
+import { gitCommitIdentityForDevice } from '@/lib/git-commit-identity';
 
 type IdleWindow = Window & {
   requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
@@ -38,7 +39,7 @@ function wait(ms: number): Promise<void> {
  * 主图不写入库存文本同步文件，也不阻塞文本同步。
  */
 export function ImageSyncHost() {
-  const { ready, items, syncConfig, serverStorage } = useApp();
+  const { ready, items, settings, syncConfig, serverStorage } = useApp();
   const { syncing } = useSync();
   const [cacheReady, setCacheReady] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
@@ -47,9 +48,13 @@ export function ImageSyncHost() {
 
   const urls = useMemo(() => collectLcscImageUrls(items), [items]);
   const urlsKey = urls.join('\n');
+  const commitIdentity = useMemo(
+    () => gitCommitIdentityForDevice({ id: settings.deviceId, name: settings.deviceName }),
+    [settings.deviceId, settings.deviceName]
+  );
   const binding = useMemo(
-    () => resolveImageAssetStore(syncConfig, serverStorage),
-    [syncConfig, serverStorage]
+    () => resolveImageAssetStore(syncConfig, serverStorage, commitIdentity),
+    [syncConfig, serverStorage, commitIdentity]
   );
 
   useEffect(() => {

@@ -1,4 +1,4 @@
-import type { ImageAsset } from '@shared/contracts';
+import type { GitCommitIdentity, ImageAsset } from '@shared/contracts';
 import type { ServerStorageConfig, SyncConfig } from '@/types';
 import { getServerImageAsset, putServerImageAsset } from '@/lib/storage/client';
 import { gitClient, repoInfoFromConfig } from '@/lib/sync/client';
@@ -38,7 +38,8 @@ function isGitConflict(error: unknown): boolean {
  */
 export function createGitImageAssetStore(
   config: Pick<SyncConfig, 'provider' | 'token' | 'repo' | 'owner' | 'repoId' | 'branch' | 'repoUrl'>,
-  git: GitSyncClient = gitClient
+  git: GitSyncClient = gitClient,
+  identity?: GitCommitIdentity
 ): ImageAssetStore {
   const repo = repoInfoFromConfig(config);
   const auth = { provider: config.provider, token: config.token, repo };
@@ -63,7 +64,8 @@ export function createGitImageAssetStore(
             message: `sync: 立创主图 ${asset.id.slice(0, 12)}`,
             contentBase64: utf8ToBase64(serializeImageAsset(asset)),
             version: file.version,
-            revision: file.revision
+            revision: file.revision,
+            ...(identity ? { identity } : {})
           });
           return;
         } catch (error) {
@@ -92,7 +94,8 @@ export function createServerImageAssetStore(serverUrl: string, token: string): I
  */
 export function resolveImageAssetStore(
   syncConfig: SyncConfig | null | undefined,
-  serverStorage: Pick<ServerStorageConfig, 'enabled' | 'serverUrl' | 'token'> | null | undefined
+  serverStorage: Pick<ServerStorageConfig, 'enabled' | 'serverUrl' | 'token'> | null | undefined,
+  identity?: GitCommitIdentity
 ): ImageAssetStoreBinding {
   if (serverStorage?.enabled && serverStorage.serverUrl && serverStorage.token) {
     return {
@@ -104,7 +107,7 @@ export function resolveImageAssetStore(
     const repo = repoInfoFromConfig(syncConfig);
     return {
       key: `git:${repo.provider}:${repo.fullName}@${repo.branch}`,
-      store: createGitImageAssetStore(syncConfig)
+      store: createGitImageAssetStore(syncConfig, gitClient, identity)
     };
   }
   return { key: '', store: null };

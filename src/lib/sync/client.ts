@@ -1,6 +1,7 @@
 import type {
   ApiErrorBody,
   GitAccount,
+  GitCommitIdentity,
   GitCreateRepoRequest,
   GitCreateRepoResponse,
   GitFileInfo,
@@ -126,6 +127,7 @@ export const gitClient = {
     contentBase64: string;
     version?: string | null;
     revision?: string | null;
+    identity?: GitCommitIdentity;
   }): Promise<GitPutFileResponse> {
     const body: GitPutFileRequest = args;
     return postJson<GitPutFileResponse>('/api/git/file/put', body);

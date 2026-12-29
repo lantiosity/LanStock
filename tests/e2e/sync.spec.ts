@@ -93,6 +93,13 @@ test.describe('多端同步（模拟私有仓库）', () => {
     await expect(pageA.locator('.device-row')).toHaveCount(1);
     await expect(pageA.locator('.sync-log-row').first()).toContainText('初始化云端');
     await disableAutoSync(pageA);
+    // 同步提交使用当前设备名与设备派生邮箱，而不是同步账号的显示名
+    expect(remote.state.lastIdentity).toEqual({
+      name: expect.any(String),
+      email: expect.stringMatching(/^lanstock\+[A-Za-z0-9._-]+@lanstock\.local$/)
+    });
+    expect(remote.state.lastIdentity?.name.length).toBeGreaterThan(0);
+    expect(remote.state.lastIdentity?.name).not.toBe('Lan Dev');
 
     // B：全新设备（空库）登录并绑定同一个私有仓库，使用相同口令拉取数据
     await pageB.goto('/sync');

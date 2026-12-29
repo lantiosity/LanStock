@@ -216,7 +216,13 @@ for (const artifact of manifest.artifacts) {
       if (!bridgeEntry) issues.push('APK 缺少 Android 原生桥接 chunk');
       else {
         const bridgeText = buffers.get(bridgeEntry)?.toString('utf8') ?? '';
-        if (!bridgeText.includes('/api/lcsc/search') || !bridgeText.includes('/api/git/file/put')) issues.push('桥接 chunk 未包含完整 API 路由');
+        if (
+          !bridgeText.includes('/api/lcsc/search') ||
+          !bridgeText.includes('/api/git/file/put') ||
+          !bridgeText.includes('/api/update/status')
+        ) {
+          issues.push('桥接 chunk 未包含完整 API 路由');
+        }
         if (bridgeText.includes('127.0.0.1:19555')) issues.push('APK 仍包含联调测试地址');
       }
       const configText = buffers.get('assets/capacitor.config.json')?.toString('utf8') ?? '{}';
