@@ -80,7 +80,10 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       const task = (async (): Promise<SyncOutcome> => {
         let base: SyncConfig | null = null;
         try {
-          if (serverStorage?.enabled) {
+          // H-5：每次同步都读取最新的持久化配置，不能依赖可能过期的闭包状态。
+          // 退出团队服务器模式后无需刷新页面即可立即恢复 Git 同步（也覆盖跨标签页切换）。
+          const serverStorageNow = await repo.getServerStorageConfig();
+          if (serverStorageNow?.enabled) {
             return {
               ok: false,
               error: '已启用团队服务器存储，Git 多端同步已停用；请先在「团队服务器」页退出服务器模式'
@@ -123,7 +126,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
               device
             }
           );
-          const summary = summarize(result.stats, result.remoteExisted);
+          const summary = result.pending
+            ? `${summarize(result.stats, result.remoteExisted)}（上传期间本机又有新改动，稍后会继续同步）`
+            : summarize(result.stats, result.remoteExisted);
           const updated: SyncConfig = {
             ...effective,
             lastSyncAt: result.at,
@@ -150,8 +155,10 @@ export function SyncProvider({ children }: { children: ReactNode }) {
               pushed: result.pushed
             }
           });
-          const fresh = await refresh();
-          lastSyncedSigRef.current = computeDataSignature(fresh.items, fresh.movements, fresh.operations);
+          // R08：基线只能是本次实际上传的快照签名；刷新后的本地数据可能包含上传等待期间的新写入，
+          // 绝不能把最新本地签名当作“已同步”，否则后续自动同步会误判为已是最新。
+          lastSyncedSigRef.current = result.uploadedSignature;
+          await refresh();
           const changed =
             result.stats.itemsAdded +
               result.stats.itemsUpdated +
@@ -196,8 +203,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
           return { ok: false, error: message };
         } finally {
           syncingRef.current = false;
-          setSyncing(false);
           runningRef.current = null;
+          setSyncing(false);
         }
       })();
       runningRef.current = task;
@@ -232,7 +239,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       void syncNow(undefined, { auto: true });
     }, 8000);
     return () => clearTimeout(timer);
-  }, [signature, ready, syncConfig?.token, syncConfig?.autoSync, syncConfig?.repo, syncConfig?.provider, serverStorage?.enabled, syncNow]);
+    // syncing 必须在依赖里：同步期间数据发生变化时上面的提前返回会被跳过，
+    // 同步结束（syncing 变回 false）后需要重新评估签名并安排下一次同步（R08）。
+  }, [signature, ready, syncing, syncConfig?.token, syncConfig?.autoSync, syncConfig?.repo, syncConfig?.provider, serverStorage?.enabled, syncNow]);
 
   return <SyncContext.Provider value={{ syncing, syncNow }}>{children}</SyncContext.Provider>;
 }

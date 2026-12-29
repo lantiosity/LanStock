@@ -6,6 +6,7 @@ import { createRepository, type InventoryRepository } from '@/db/repository';
 import { seedDemoData } from '@/db/demo';
 import { AsyncMutex } from '@/lib/lock';
 import {
+  assertRuntimeAllowsServerUrl,
   getServerImageAsset,
   normalizeServerBaseUrl,
   putServerImageAsset,
@@ -13,11 +14,13 @@ import {
 } from '@/lib/storage/client';
 import {
   isServerSyncConflict,
+  resolveServerPullState,
   runServerPull,
   runServerSync,
   SERVER_SYNC_RETRY_LIMIT,
   type ServerStorageTransport
 } from '@/lib/storage/engine';
+import { syncDataContentSignature } from '@/lib/sync/engine';
 
 const openDbs: LanStockDB[] = [];
 let seq = 0;
@@ -32,6 +35,7 @@ async function makeRepo(): Promise<InventoryRepository> {
 
 afterEach(async () => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   while (openDbs.length) {
     const db = openDbs.pop()!;
     db.close();
@@ -118,6 +122,7 @@ describe('团队服务器存储：客户端引擎', () => {
     await addItem(repoA, 'STM32F103C8T6', 15);
     const first = await syncRepo(repoA, server);
     expect(first.pushed).toBe(true);
+    expect(first.pending).toBe(false);
     expect(first.remoteExisted).toBe(false);
     expect(server.current).not.toBeNull();
     expect(server.current!.revision).toBe(first.revision);
@@ -230,6 +235,8 @@ describe('团队服务器存储：客户端引擎', () => {
     const pulled = await pullRepo(repoB, server);
     expect(pulled.remoteExisted).toBe(true);
     expect(pulled.changed).toBe(true);
+    // 本机未上传的新增数据使合并结果包含服务器尚未保存的改动
+    expect(pulled.pending).toBe(true);
     expect(server.putCalls).toBe(putCallsBefore);
     expect(server.current!.revision).toBe(revisionBeforePull);
     let localB = await repoB.loadAll();
@@ -244,6 +251,7 @@ describe('团队服务器存储：客户端引擎', () => {
     // 没有新数据时拉取不修改本地
     const stable = await pullRepo(repoB, server);
     expect(stable.changed).toBe(false);
+    expect(stable.pending).toBe(false);
     expect(stable.remoteExisted).toBe(true);
   });
 
@@ -272,6 +280,127 @@ describe('团队服务器存储：客户端引擎', () => {
         device
       })
     ).rejects.toThrow('无法识别');
+  });
+
+  it('R09 只读拉取等待期间本机新增数据：返回 pending，服务器与基线都不能记为已保存', async () => {
+    const server = new FakeStorageServer();
+    const repo = await makeRepo();
+    await addItem(repo, 'BASE', 1);
+    await syncRepo(repo, server);
+    const revisionBefore = server.current!.revision;
+    const putCallsBefore = server.putCalls;
+
+    let releaseGet!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGet = resolve;
+    });
+    let getStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      getStarted = resolve;
+    });
+    const base = server.transport();
+    let firstGet = true;
+    const transport: ServerStorageTransport = {
+      getSnapshot: async () => {
+        const snapshot = await base.getSnapshot();
+        if (firstGet) {
+          firstGet = false;
+          getStarted();
+          await gate;
+        }
+        return snapshot;
+      },
+      putSnapshot: (baseRevision, data) => base.putSnapshot(baseRevision, data)
+    };
+
+    const pullPromise = pullRepo(repo, server, transport);
+    await started;
+    // 只读拉取等待响应期间，本机入库 4 件
+    await addItem(repo, 'LOCAL-DURING-PULL', 4);
+    releaseGet();
+    const pulled = await pullPromise;
+
+    expect(pulled.remoteExisted).toBe(true);
+    expect(pulled.pending).toBe(true);
+    expect(pulled.merged).not.toBeNull();
+    // 只读拉取不提交；服务器仍是旧快照
+    expect(server.putCalls).toBe(putCallsBefore);
+    expect(server.current!.revision).toBe(revisionBefore);
+    expect(modelsOf(server.current!.data)).toEqual(['BASE']);
+    expect(modelsOf(pulled.merged!)).toEqual(['BASE', 'LOCAL-DURING-PULL']);
+    expect(syncDataContentSignature(pulled.merged!)).not.toBe(syncDataContentSignature(server.current!.data));
+    const local = await repo.loadAll();
+    expect(local.items.map((item) => item.mpn).sort()).toEqual(['BASE', 'LOCAL-DURING-PULL']);
+
+    // 界面层基线决策：pending 时保留旧基线且必须继续推送，不能把合并结果当作已保存
+    const mergedSig = syncDataContentSignature(pulled.merged!);
+    expect(
+      resolveServerPullState({
+        pending: true,
+        currentBaseline: 'baseline-before-pull',
+        latestLocalSignature: mergedSig,
+        mergedSignature: mergedSig
+      })
+    ).toEqual({ baseline: 'baseline-before-pull', needsPush: true });
+    // 无 pending 但最新本地签名已变化（拉取结束后的新写入）同样需要推送
+    expect(
+      resolveServerPullState({
+        pending: false,
+        currentBaseline: 'old',
+        latestLocalSignature: 'local-newer',
+        mergedSignature: 'merged'
+      })
+    ).toEqual({ baseline: 'merged', needsPush: true });
+    // 合并结果与服务端一致且本地未再变化时才可记为已保存
+    expect(
+      resolveServerPullState({
+        pending: false,
+        currentBaseline: 'old',
+        latestLocalSignature: 'merged',
+        mergedSignature: 'merged'
+      })
+    ).toEqual({ baseline: 'merged', needsPush: false });
+  });
+
+  it('R09 完整同步提交等待期间本机新增数据：返回 pending，服务器快照未包含该改动', async () => {
+    const server = new FakeStorageServer();
+    const repo = await makeRepo();
+    await addItem(repo, 'BASE', 1);
+    await syncRepo(repo, server);
+
+    let releasePut!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let putStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      putStarted = resolve;
+    });
+    const base = server.transport();
+    let firstPut = true;
+    const transport: ServerStorageTransport = {
+      getSnapshot: () => base.getSnapshot(),
+      putSnapshot: async (baseRevision, data) => {
+        if (firstPut) {
+          firstPut = false;
+          putStarted();
+          await gate;
+        }
+        return base.putSnapshot(baseRevision, data);
+      }
+    };
+
+    const syncPromise = syncRepo(repo, server, transport);
+    await started;
+    await addItem(repo, 'LOCAL-DURING-PUT', 3);
+    releasePut();
+    const result = await syncPromise;
+
+    expect(result.pushed).toBe(true);
+    expect(result.pending).toBe(true);
+    expect(modelsOf(server.current!.data)).toEqual(['BASE']);
+    const local = await repo.loadAll();
+    expect(local.items.map((item) => item.mpn).sort()).toEqual(['BASE', 'LOCAL-DURING-PUT']);
   });
 });
 
@@ -433,6 +562,37 @@ describe('团队服务器地址校验', () => {
     for (const bad of ['', 'inventory.example.com', 'ftp://example.com', 'https://example.com/path', 'https://example.com/?a=1', 'https://example.com/#x', 'https://user:pass@example.com']) {
       expect(() => normalizeServerBaseUrl(bad)).toThrow(ServerStorageClientError);
     }
+  });
+
+  it('M-3 Web 端跨源 HTTPS 地址先被同源检查拒绝，不能被 https:// 提前放行', () => {
+    vi.stubEnv('VITE_TARGET', 'web');
+    vi.stubGlobal('window', {
+      location: { protocol: 'https:', origin: 'https://team.example.com' }
+    });
+    expect(() => assertRuntimeAllowsServerUrl('https://team.example.com')).not.toThrow();
+    expect(() => assertRuntimeAllowsServerUrl('https://other.example.com')).toThrow(/Web 版需要直接通过团队服务器地址/);
+    // 同页 HTTPS 下的 http 地址仍被混合内容检查拒绝
+    expect(() => assertRuntimeAllowsServerUrl('http://team.example.com')).toThrow(/必须使用 HTTPS/);
+
+    vi.stubGlobal('window', {
+      location: { protocol: 'http:', origin: 'http://localhost:5173' }
+    });
+    expect(() => assertRuntimeAllowsServerUrl('https://team.example.com')).toThrow(/Web 版需要直接通过团队服务器地址/);
+    expect(() => assertRuntimeAllowsServerUrl('http://team.example.com')).toThrow(/Web 版需要直接通过团队服务器地址/);
+    expect(() => assertRuntimeAllowsServerUrl('http://localhost:5173')).not.toThrow();
+  });
+
+  it('M-3 桌面/Android 端保持原行为：允许跨源 HTTPS，Android 拒绝明文 HTTP', () => {
+    vi.stubGlobal('window', {
+      location: { protocol: 'https:', origin: 'https://team.example.com' }
+    });
+    vi.stubEnv('VITE_TARGET', 'electron');
+    expect(() => assertRuntimeAllowsServerUrl('https://other.example.com')).not.toThrow();
+    expect(() => assertRuntimeAllowsServerUrl('http://192.168.1.20:8787')).not.toThrow();
+
+    vi.stubEnv('VITE_TARGET', 'android');
+    expect(() => assertRuntimeAllowsServerUrl('https://other.example.com')).not.toThrow();
+    expect(() => assertRuntimeAllowsServerUrl('http://192.168.1.20:8787')).toThrow(/Android 正式版仅支持 HTTPS/);
   });
 });
 

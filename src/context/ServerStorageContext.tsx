@@ -18,7 +18,9 @@ import {
   getServerStorageStatus,
   normalizeServerBaseUrl
 } from '@/lib/storage/client';
+import { resolveServerPullState } from '@/lib/storage/engine';
 import {
+  assertServerStorageActive,
   describeServerStorageError,
   executeServerPull,
   executeServerReload,
@@ -59,6 +61,10 @@ function signatureOfData(data: {
   return computeDataSignature(data.items, data.movements, data.operations, data.devices);
 }
 
+function configKeyOf(config: Pick<ServerStorageConfig, 'serverUrl' | 'token'> | null | undefined): string {
+  return config ? `${config.serverUrl}\u0000${config.token}` : '';
+}
+
 function summarizeSync(stats: MergeStats, remoteExisted: boolean): string {
   if (!remoteExisted) return '已创建团队库存并完成首次保存';
   const parts: string[] = [];
@@ -71,17 +77,20 @@ function summarizeSync(stats: MergeStats, remoteExisted: boolean): string {
 }
 
 const RETRY_DELAYS = [5000, 15000, 30000];
+const ABORTED_RESULT = '团队服务器连接已变更，已取消本次操作';
 
 export function ServerStorageProvider({ children }: { children: ReactNode }) {
   const { serverStorage, items, movements, operations, devices, refresh, ready } = useApp();
   const [syncing, setSyncing] = useState(false);
+  // 每次后台同步（含只读轮询）结束都会递增，用于在同步结束后重新评估“本地有未保存改动”的 effect。
+  const [syncTick, setSyncTick] = useState(0);
 
   const signature = useMemo(
     () => computeDataSignature(items, movements, operations, devices),
     [items, movements, operations, devices]
   );
   const enabled = Boolean(serverStorage?.enabled);
-  const configKey = enabled ? `${serverStorage!.serverUrl}\u0000${serverStorage!.token}` : '';
+  const configKey = enabled ? configKeyOf(serverStorage) : '';
 
   const configRef = useRef<ServerStorageConfig | null>(serverStorage);
   configRef.current = serverStorage;
@@ -91,8 +100,14 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
   localCountRef.current = items.length + movements.length + operations.length;
 
   const syncedSigRef = useRef<string | null>(enabled ? signature : null);
+  const syncedConfigKeyRef = useRef<string>(enabled ? configKey : '');
   const syncingRef = useRef(false);
   const mountedRef = useRef(true);
+  /**
+   * R01：会话代次。退出/切换连接时递增，进行中的旧同步/轮询/重载任务在提交与写回状态的
+   * 每一处都会检查代次并失效，绝不能再上传数据或把旧配置写回。
+   */
+  const sessionEpochRef = useRef(0);
   const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
@@ -133,13 +148,16 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
     }, delay);
   }, []);
 
-  /** 仅当配置仍是发起同步时的那一份时才写回状态，避免断开/切换后写回过期结果。 */
+  /** 仅当配置仍是发起同步时的那一份（且会话代次未变）时才写回状态，避免断开/切换后写回过期结果。 */
   const saveConfigIfCurrent = useCallback(
     async (
       active: Pick<ServerStorageConfig, 'serverUrl' | 'token'>,
-      patch: Partial<ServerStorageConfig>
+      patch: Partial<ServerStorageConfig>,
+      epoch?: number
     ): Promise<ServerStorageConfig | null> => {
+      if (epoch !== undefined && epoch !== sessionEpochRef.current) return null;
       const current = await repo.getServerStorageConfig();
+      if (epoch !== undefined && epoch !== sessionEpochRef.current) return null;
       if (!current?.enabled || current.serverUrl !== active.serverUrl || current.token !== active.token) {
         return null;
       }
@@ -153,45 +171,62 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
 
   const runFullSync = useCallback(
     async (
-      opts?: { silent?: boolean; reason?: 'local' | 'manual' | 'retry' | 'wake' }
+      _opts?: { silent?: boolean; reason?: 'local' | 'manual' | 'retry' | 'wake' }
     ): Promise<ServerActionResult> => {
       const active = configRef.current;
       if (!active?.enabled) return { ok: false, error: '尚未连接团队服务器' };
       if (syncingRef.current) return { ok: false, error: '团队服务器同步正在进行，请稍后再试' };
+      const epoch = sessionEpochRef.current;
+      const epochCurrent = () => epoch === sessionEpochRef.current;
       syncingRef.current = true;
       if (mountedRef.current) setSyncing(true);
       clearPushTimer();
       clearRetryTimer();
 
       const markFailure = async (message: string): Promise<void> => {
-        const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: message });
-        if (!saved) return;
+        if (!epochCurrent()) return;
+        const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: message }, epoch);
+        if (!saved || !epochCurrent()) return;
         await refresh().catch(() => undefined);
+        if (!epochCurrent()) return;
         const delay = RETRY_DELAYS[Math.min(retryCountRef.current, RETRY_DELAYS.length - 1)];
         retryCountRef.current += 1;
         scheduleRetry(delay);
       };
 
       try {
-        const outcome = await executeServerSync(active);
+        // R01：引擎会在合并前、提交快照前重新读取持久化配置确认仍启用且连接一致。
+        const outcome = await executeServerSync(active, {
+          beforeCommit: () => assertServerStorageActive(active)
+        });
+        if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
         if (!outcome.ok) {
+          if (outcome.aborted) return { ok: false, error: outcome.error };
           await markFailure(outcome.error);
           return { ok: false, error: outcome.error };
         }
-        const saved = await saveConfigIfCurrent(active, {
-          lastStatus: 'success',
-          lastSyncAt: outcome.at,
-          lastError: '',
-          lastRevision: outcome.revision
-        });
-        if (!saved) return { ok: false, error: '团队服务器连接已变更，已忽略本次同步结果' };
+        const saved = await saveConfigIfCurrent(
+          active,
+          {
+            lastStatus: 'success',
+            lastSyncAt: outcome.at,
+            lastError: '',
+            lastRevision: outcome.revision
+          },
+          epoch
+        );
+        if (!saved || !epochCurrent()) return { ok: false, error: ABORTED_RESULT };
         retryCountRef.current = 0;
+        // R09：已保存基线是本次真正上传的合并快照，刷新后的本地数据若包含上传期间的新写入，
+        // 必须继续视为 dirty 并安排下一次推送。
         const mergedSig = signatureOfData(outcome.merged);
         syncedSigRef.current = mergedSig;
+        syncedConfigKeyRef.current = configKeyOf(active);
         const fresh = await refresh();
+        if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
         const freshSig = computeDataSignature(fresh.items, fresh.movements, fresh.operations, fresh.devices);
         latestSignatureRef.current = freshSig;
-        if (freshSig !== mergedSig) schedulePush(150);
+        if (outcome.pending || freshSig !== mergedSig) schedulePush(150);
         return {
           ok: true,
           summary: summarizeSync(outcome.stats, outcome.remoteExisted),
@@ -200,11 +235,16 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
         };
       } catch (err) {
         const message = describeServerStorageError(err);
-        await markFailure(message).catch(() => undefined);
+        if (epochCurrent()) await markFailure(message).catch(() => undefined);
         return { ok: false, error: message };
       } finally {
-        syncingRef.current = false;
-        if (mountedRef.current) setSyncing(false);
+        if (epochCurrent()) {
+          syncingRef.current = false;
+          if (mountedRef.current) {
+            setSyncing(false);
+            setSyncTick((n) => n + 1);
+          }
+        }
       }
     },
     [clearPushTimer, clearRetryTimer, refresh, saveConfigIfCurrent, schedulePush, scheduleRetry]
@@ -217,13 +257,21 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
     if (!active?.enabled || syncingRef.current) return;
     if (latestSignatureRef.current !== syncedSigRef.current) return;
     if (active.lastStatus === 'error') return;
+    const epoch = sessionEpochRef.current;
+    const epochCurrent = () => epoch === sessionEpochRef.current;
     syncingRef.current = true;
     try {
-      const outcome = await executeServerPull(active);
+      const outcome = await executeServerPull(active, {
+        beforeCommit: () => assertServerStorageActive(active)
+      });
+      if (!epochCurrent()) return;
       if (!outcome.ok) {
-        const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: outcome.error });
-        if (saved) {
+        // 退出/切换连接导致的取消不写错误状态、不安排重试。
+        if (outcome.aborted) return;
+        const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: outcome.error }, epoch);
+        if (saved && epochCurrent()) {
           await refresh().catch(() => undefined);
+          if (!epochCurrent()) return;
           scheduleRetry(RETRY_DELAYS[Math.min(retryCountRef.current, RETRY_DELAYS.length - 1)]);
           retryCountRef.current += 1;
         }
@@ -235,10 +283,10 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
       }
       const mergedSig = signatureOfData(outcome.merged);
       const current = await repo.getServerStorageConfig();
+      if (!epochCurrent()) return;
       if (!current?.enabled || current.serverUrl !== active.serverUrl || current.token !== active.token) return;
       const needsStatusUpdate =
         current.lastStatus !== 'success' || current.lastRevision !== outcome.revision || outcome.changed;
-      syncedSigRef.current = mergedSig;
       if (needsStatusUpdate) {
         const next: ServerStorageConfig = {
           ...current,
@@ -250,33 +298,62 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
         configRef.current = next;
         await repo.saveServerStorageConfig(next);
       }
+      let latestSig: string;
       if (outcome.changed) {
         const fresh = await refresh();
-        const freshSig = computeDataSignature(fresh.items, fresh.movements, fresh.operations, fresh.devices);
-        latestSignatureRef.current = freshSig;
-        if (freshSig !== mergedSig) schedulePush(150);
+        if (!epochCurrent()) return;
+        latestSig = computeDataSignature(fresh.items, fresh.movements, fresh.operations, fresh.devices);
+      } else {
+        // 合并期间（或等待响应期间）本机可能又有写入：直接读最新本地数据参与 saved/dirty 判定。
+        const localNow = await repo.loadSyncData();
+        if (!epochCurrent()) return;
+        latestSig = signatureOfData(localNow);
       }
+      latestSignatureRef.current = latestSig;
+      // R09：合并结果包含服务器尚未保存的本地改动时不能记为已保存基线，并必须安排推送。
+      const decision = resolveServerPullState({
+        pending: outcome.pending,
+        currentBaseline: syncedSigRef.current,
+        latestLocalSignature: latestSig,
+        mergedSignature: mergedSig
+      });
+      syncedSigRef.current = decision.baseline;
+      if (decision.baseline !== null) syncedConfigKeyRef.current = configKeyOf(active);
+      if (decision.needsPush) schedulePush(150);
     } catch (err) {
+      if (!epochCurrent()) return;
       const message = describeServerStorageError(err);
-      const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: message }).catch(() => null);
-      if (saved) {
+      const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: message }, epoch).catch(() => null);
+      if (saved && epochCurrent()) {
         await refresh().catch(() => undefined);
+        if (!epochCurrent()) return;
         scheduleRetry(RETRY_DELAYS[Math.min(retryCountRef.current, RETRY_DELAYS.length - 1)]);
         retryCountRef.current += 1;
       }
     } finally {
-      syncingRef.current = false;
-      if (configRef.current?.enabled && latestSignatureRef.current !== syncedSigRef.current && retryTimerRef.current === null) {
-        schedulePush(250);
+      if (epochCurrent()) {
+        syncingRef.current = false;
+        if (mountedRef.current) setSyncTick((n) => n + 1);
+        if (
+          configRef.current?.enabled &&
+          latestSignatureRef.current !== syncedSigRef.current &&
+          retryTimerRef.current === null
+        ) {
+          schedulePush(250);
+        }
       }
     }
-  }, [clearRetryTimer, refresh, saveConfigIfCurrent, schedulePush, scheduleRetry]);
+  }, [refresh, saveConfigIfCurrent, schedulePush, scheduleRetry]);
 
   const connect = useCallback(
     async (input: ConnectServerInput): Promise<ServerActionResult> => {
       if (syncingRef.current) return { ok: false, error: '团队服务器同步正在进行，请稍后再试' };
+      // 新连接开始即开启新会话代次，使任何遗留的旧会话任务失效。
+      const epoch = ++sessionEpochRef.current;
+      const epochCurrent = () => epoch === sessionEpochRef.current;
       try {
         const gitConfig = await repo.getSyncConfig();
+        if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
         if (gitConfig?.token && gitConfig.repo) {
           return { ok: false, error: '当前已连接 Git 多端同步，请先在「多端同步」页断开连接后再启用团队服务器' };
         }
@@ -286,23 +363,28 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
         assertRuntimeAllowsServerUrl(baseUrl);
 
         const status = await getServerStorageStatus(baseUrl);
+        if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
         if (!status.enabled) {
           return { ok: false, error: '该服务器尚未启用团队库存存储；请在服务器配置 LANSTOCK_STORAGE_TOKEN 并重启后再试' };
         }
         const local = await repo.loadSyncData();
+        if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
         if (local.items.some((item) => item.isDemo) || local.movements.some((item) => item.isDemo) || local.operations.some((item) => item.isDemo)) {
           return { ok: false, error: '当前设备包含演示数据，请先在「设置」中清除演示数据后再连接团队服务器' };
         }
         // 先用 GET 校验地址与令牌，令牌错误时不改动本地数据
         await getServerStorageSnapshot(baseUrl, token);
+        if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
 
         syncingRef.current = true;
         if (mountedRef.current) setSyncing(true);
         clearPushTimer();
         clearRetryTimer();
         try {
-          const outcome = await executeServerSync({ serverUrl: baseUrl, token });
+          // 此时新配置尚未持久化，不能使用默认的“已启用配置”校验。
+          const outcome = await executeServerSync({ serverUrl: baseUrl, token }, { beforeCommit: () => undefined });
           if (!outcome.ok) return { ok: false, error: outcome.error };
+          if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
           const saved: ServerStorageConfig = {
             enabled: true,
             serverUrl: baseUrl,
@@ -315,17 +397,25 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
           };
           const mergedSig = signatureOfData(outcome.merged);
           syncedSigRef.current = mergedSig;
+          syncedConfigKeyRef.current = configKeyOf(saved);
           configRef.current = saved;
           await repo.saveServerStorageConfig(saved);
+          if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
           const fresh = await refresh();
+          if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
           const freshSig = computeDataSignature(fresh.items, fresh.movements, fresh.operations, fresh.devices);
           latestSignatureRef.current = freshSig;
           retryCountRef.current = 0;
-          if (freshSig !== mergedSig) schedulePush(150);
+          if (outcome.pending || freshSig !== mergedSig) schedulePush(150);
           return { ok: true };
         } finally {
-          syncingRef.current = false;
-          if (mountedRef.current) setSyncing(false);
+          if (epochCurrent()) {
+            syncingRef.current = false;
+            if (mountedRef.current) {
+              setSyncing(false);
+              setSyncTick((n) => n + 1);
+            }
+          }
         }
       } catch (err) {
         return { ok: false, error: describeServerStorageError(err) };
@@ -335,12 +425,16 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
   );
 
   const disconnect = useCallback(async (): Promise<void> => {
-    if (syncingRef.current) return;
+    // R01：不因进行中的同步/轮询而拒绝退出；直接推进代次使其全部失效。
+    sessionEpochRef.current += 1;
+    syncingRef.current = false;
     clearPushTimer();
     clearRetryTimer();
     retryCountRef.current = 0;
     syncedSigRef.current = null;
+    syncedConfigKeyRef.current = '';
     configRef.current = null;
+    if (mountedRef.current) setSyncing(false);
     await repo.saveServerStorageConfig(null);
     await refresh();
   }, [clearPushTimer, clearRetryTimer, refresh]);
@@ -356,27 +450,40 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
     const active = configRef.current;
     if (!active?.enabled) return { ok: false, error: '尚未连接团队服务器' };
     if (syncingRef.current) return { ok: false, error: '团队服务器同步正在进行，请稍后再试' };
+    const epoch = sessionEpochRef.current;
+    const epochCurrent = () => epoch === sessionEpochRef.current;
     syncingRef.current = true;
     if (mountedRef.current) setSyncing(true);
     clearPushTimer();
     clearRetryTimer();
     try {
-      const outcome = await executeServerReload(active);
+      const outcome = await executeServerReload(active, {
+        beforeCommit: () => assertServerStorageActive(active)
+      });
+      if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
       if (!outcome.ok) {
-        const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: outcome.error });
-        if (saved) await refresh().catch(() => undefined);
+        if (!outcome.aborted) {
+          const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: outcome.error }, epoch);
+          if (saved && epochCurrent()) await refresh().catch(() => undefined);
+        }
         return { ok: false, error: outcome.error };
       }
-      const saved = await saveConfigIfCurrent(active, {
-        lastStatus: 'success',
-        lastSyncAt: outcome.at,
-        lastError: '',
-        lastRevision: outcome.revision
-      });
-      if (!saved) return { ok: false, error: '团队服务器连接已变更，已忽略本次结果' };
+      const saved = await saveConfigIfCurrent(
+        active,
+        {
+          lastStatus: 'success',
+          lastSyncAt: outcome.at,
+          lastError: '',
+          lastRevision: outcome.revision
+        },
+        epoch
+      );
+      if (!saved || !epochCurrent()) return { ok: false, error: ABORTED_RESULT };
       const mergedSig = signatureOfData(outcome.merged);
       syncedSigRef.current = mergedSig;
+      syncedConfigKeyRef.current = configKeyOf(active);
       const fresh = await refresh();
+      if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
       const freshSig = computeDataSignature(fresh.items, fresh.movements, fresh.operations, fresh.devices);
       latestSignatureRef.current = freshSig;
       retryCountRef.current = 0;
@@ -384,16 +491,24 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
       return { ok: true, summary: '已从团队服务器重新载入本机缓存' };
     } catch (err) {
       const message = describeServerStorageError(err);
-      const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: message }).catch(() => null);
-      if (saved) await refresh().catch(() => undefined);
+      if (epochCurrent()) {
+        const saved = await saveConfigIfCurrent(active, { lastStatus: 'error', lastError: message }, epoch).catch(() => null);
+        if (saved && epochCurrent()) await refresh().catch(() => undefined);
+      }
       return { ok: false, error: message };
     } finally {
-      syncingRef.current = false;
-      if (mountedRef.current) setSyncing(false);
+      if (epochCurrent()) {
+        syncingRef.current = false;
+        if (mountedRef.current) {
+          setSyncing(false);
+          setSyncTick((n) => n + 1);
+        }
+      }
     }
   }, [clearPushTimer, clearRetryTimer, refresh, saveConfigIfCurrent, schedulePush]);
 
   // 首次挂载 / 切换服务器配置：启动时的同步已由 AppContext 完成，这里以当前数据作为已保存基线。
+  // connect() 在保存配置前已经记录了实际上传快照的基线（syncedConfigKeyRef 相同），不能被刷新后的数据覆盖。
   useEffect(() => {
     if (!ready) return;
     clearPushTimer();
@@ -401,9 +516,14 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
     retryCountRef.current = 0;
     if (!serverStorage?.enabled) {
       syncedSigRef.current = null;
+      syncedConfigKeyRef.current = '';
       return;
     }
-    syncedSigRef.current = latestSignatureRef.current;
+    const key = configKeyOf(serverStorage);
+    if (syncedSigRef.current === null || syncedConfigKeyRef.current !== key) {
+      syncedSigRef.current = latestSignatureRef.current;
+      syncedConfigKeyRef.current = key;
+    }
     if (serverStorage.lastStatus === 'error') scheduleRetry(1500);
     // 仅依赖配置身份与 ready；同步状态变化不应重置基线
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -421,7 +541,7 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
     // 同步失败时由退避定时器或用户手动重试统一处理，避免本地数据变化触发高频重试。
     if (configRef.current?.lastStatus === 'error') return;
     schedulePush(250);
-  }, [signature, ready, enabled, clearPushTimer, schedulePush]);
+  }, [signature, ready, enabled, syncTick, clearPushTimer, schedulePush]);
 
   // 定时拉取其他设备的更改；窗口重新获得焦点或网络恢复时也检查一次。
   useEffect(() => {

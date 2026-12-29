@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GitFileInfo, GitPutFileResponse, GitRepoInfo } from '@shared/contracts';
-import type { DeviceInfo, Item, Movement, Operation, SyncData } from '@/types';
+import type { DeviceInfo, Item, Movement, SyncData } from '@/types';
 import { createDb, type LanStockDB } from '@/db/db';
 import { createRepository, type InventoryRepository } from '@/db/repository';
 import { AsyncMutex } from '@/lib/lock';
@@ -9,11 +9,15 @@ import {
   decodeSyncEnvelope,
   encodeSyncData,
   parseSyncEnvelope,
-  SyncCryptoError
+  SyncCryptoError,
+  validateEncryptedEnvelope,
+  validateSyncCryptoParams,
+  validateSyncData
 } from '@/lib/sync/crypto';
 import { emptySyncData, mergeSyncData, replayStockCost } from '@/lib/sync/merge';
-import { runSync, SYNC_FILE_PATH, type GitSyncClient } from '@/lib/sync/engine';
+import { runSync, type GitSyncClient } from '@/lib/sync/engine';
 import { gitCommitIdentityForDevice } from '@/lib/git-commit-identity';
+import { computeDataSignature } from '@/lib/sync/signature';
 
 const repoInfo: GitRepoInfo = {
   provider: 'github',
@@ -180,6 +184,260 @@ describe('同步信封加解密', () => {
       decodeSyncEnvelope({ schemaVersion: 99 } as unknown as Parameters<typeof decodeSyncEnvelope>[0], 'x')
     ).rejects.toThrow();
   });
+
+  it('H-4 加密信封参数合法边界：正常加密结果可通过同一套校验', async () => {
+    const enc = await encodeSyncData(sample(), {
+      encrypted: true,
+      passphrase: 'correct horse battery staple',
+      deviceId: 'dev-a'
+    });
+    expect(enc.encrypted).toBe(true);
+    if (!enc.encrypted) return;
+    expect(enc.kdf).toMatchObject({ name: 'PBKDF2', hash: 'SHA-256', iterations: 310_000 });
+    expect(enc.cipher).toMatchObject({ name: 'AES-GCM', tagLength: 128 });
+    expect(() => validateEncryptedEnvelope(enc)).not.toThrow();
+    expect(() => validateSyncCryptoParams(enc.kdf, enc.cipher)).not.toThrow();
+    expect(() => parseSyncEnvelope(JSON.stringify(enc))).not.toThrow();
+  });
+
+  it('H-4 解密前拒绝非法迭代次数、算法、标签长度、盐值与 IV，且不触发 deriveKey/decrypt', async () => {
+    const enc = await encodeSyncData(sample(), {
+      encrypted: true,
+      passphrase: 'correct horse battery staple',
+      deviceId: 'dev-a'
+    });
+    if (!enc.encrypted) throw new Error('预期加密信封');
+    const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+    const make = (patch: { kdf?: Record<string, unknown>; cipher?: Record<string, unknown> }): typeof enc =>
+      ({
+        ...enc,
+        kdf: { ...enc.kdf, ...(patch.kdf ?? {}) },
+        cipher: { ...enc.cipher, ...(patch.cipher ?? {}) }
+      }) as typeof enc;
+
+    const badEnvelopes: Array<[string, typeof enc]> = [
+      ['iterations 超过上限', make({ kdf: { iterations: 1_000_001 } })],
+      ['iterations 为极大值', make({ kdf: { iterations: 1_000_000_000 } })],
+      ['iterations 低于下限', make({ kdf: { iterations: 99_999 } })],
+      ['iterations 非整数', make({ kdf: { iterations: 310_000.5 } })],
+      ['iterations 为字符串', make({ kdf: { iterations: '310000' } })],
+      ['kdf.name 错误', make({ kdf: { name: 'scrypt' } })],
+      ['kdf.hash 错误', make({ kdf: { hash: 'SHA-1' } })],
+      ['cipher.name 错误', make({ cipher: { name: 'AES-CBC' } })],
+      ['tagLength 错误', make({ cipher: { tagLength: 96 } })],
+      ['tagLength 缺省', make({ cipher: { tagLength: undefined } })],
+      ['salt 长度不足 16 字节', make({ kdf: { salt: b64(new Uint8Array(15)) } })],
+      ['iv 长度不足 12 字节', make({ cipher: { iv: b64(new Uint8Array(11)) } })],
+      ['iv 长度超过 12 字节', make({ cipher: { iv: b64(new Uint8Array(13)) } })]
+    ];
+
+    const deriveSpy = vi.spyOn(crypto.subtle, 'deriveKey');
+    const decryptSpy = vi.spyOn(crypto.subtle, 'decrypt');
+    try {
+      for (const [label, envelope] of badEnvelopes) {
+        expect(() => validateEncryptedEnvelope(envelope), label).toThrow(SyncCryptoError);
+        expect(() => validateSyncCryptoParams(envelope.kdf, envelope.cipher), label).toThrow(SyncCryptoError);
+        expect(() => parseSyncEnvelope(JSON.stringify(envelope)), label).toThrow(SyncCryptoError);
+        await expect(
+          decodeSyncEnvelope(envelope as unknown as Parameters<typeof decodeSyncEnvelope>[0], 'correct horse battery staple'),
+          label
+        ).rejects.toMatchObject({ code: 'INVALID_ENVELOPE' });
+      }
+      expect(deriveSpy).not.toHaveBeenCalled();
+      expect(decryptSpy).not.toHaveBeenCalled();
+    } finally {
+      deriveSpy.mockRestore();
+      decryptSpy.mockRestore();
+    }
+  });
+
+  it('H-4 边界内的合法参数可以进入解密阶段（迭代次数 100k/1M、salt >= 16 字节）', async () => {
+    const enc = await encodeSyncData(sample(), {
+      encrypted: true,
+      passphrase: 'correct horse battery staple',
+      deviceId: 'dev-a'
+    });
+    if (!enc.encrypted) throw new Error('预期加密信封');
+    const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+    const withParams = (kdf: Record<string, unknown> = {}, cipher: Record<string, unknown> = {}) =>
+      ({ ...enc, kdf: { ...enc.kdf, ...kdf }, cipher: { ...enc.cipher, ...cipher } }) as typeof enc;
+
+    for (const iterations of [100_000, 1_000_000]) {
+      const tampered = withParams({ iterations });
+      expect(() => validateEncryptedEnvelope(tampered)).not.toThrow();
+      // 参数通过校验后才会真正派生密钥；迭代次数被改动导致派生密钥不同。
+      await expect(
+        decodeSyncEnvelope(tampered as unknown as Parameters<typeof decodeSyncEnvelope>[0], 'correct horse battery staple')
+      ).rejects.toMatchObject({ code: 'WRONG_PASSPHRASE' });
+    }
+
+    const longerSalt = withParams({ salt: b64(new Uint8Array(24)) });
+    expect(() => validateEncryptedEnvelope(longerSalt)).not.toThrow();
+    await expect(
+      decodeSyncEnvelope(longerSalt as unknown as Parameters<typeof decodeSyncEnvelope>[0], 'correct horse battery staple')
+    ).rejects.toMatchObject({ code: 'WRONG_PASSPHRASE' });
+  });
+});
+
+describe('同步数据 / 备份数据结构校验（M-4 / R02 前提）', () => {
+  const validData = (): SyncData => ({
+    schemaVersion: 1,
+    generatedAt: '2026-01-01T00:00:00.000Z',
+    items: [itemBase({ id: 'i1', stock: 10, unitCost: 5 })],
+    movements: [movementBase({ id: 'm1', itemId: 'i1', delta: 10, operationId: 'o1', unitCost: 5 })],
+    operations: [
+      {
+        id: 'o1',
+        kind: 'inbound',
+        method: 'manual',
+        title: '手动入库',
+        ref: '',
+        project: '',
+        actor: '我',
+        note: '',
+        createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    ],
+    devices: [{ id: 'dev-a', name: 'A', createdAt: '2026-01-01T00:00:00.000Z', lastSeenAt: '2026-01-01T00:00:00.000Z' }]
+  });
+
+  it('合法同步数据（含未出现的可选字段）可以通过校验', () => {
+    const data = validData();
+    expect(() => validateSyncData(data)).not.toThrow();
+    // 旧版本数据可能没有后来新增的可选字段；空链接、带引号/空白的 http(s) 链接也应兼容
+    const legacy = validData();
+    delete (legacy.items[0] as Partial<Item>).deletedAt;
+    delete (legacy.items[0] as Partial<Item>).iconMode;
+    legacy.items[0].datasheetUrl = '  <https://example.com/ds.pdf>  ';
+    legacy.items[0].productUrl = '';
+    legacy.items[0].imageUrl = 'HTTPS://example.com/img.jpg';
+    expect(() => validateSyncData(legacy)).not.toThrow();
+  });
+
+  it('R02 前提：缺少或非法 updatedAt/createdAt/lww 的物料被拒绝', () => {
+    const missingUpdatedAt = validData();
+    delete (missingUpdatedAt.items[0] as Partial<Item>).updatedAt;
+    expect(() => validateSyncData(missingUpdatedAt)).toThrow(SyncCryptoError);
+    expect(() => validateSyncData(missingUpdatedAt)).toThrow(/updatedAt/);
+
+    const missingCreatedAt = validData();
+    delete (missingCreatedAt.items[0] as Partial<Item>).createdAt;
+    expect(() => validateSyncData(missingCreatedAt)).toThrow(/createdAt/);
+
+    const badTime = validData();
+    badTime.items[0].updatedAt = 'not-a-date';
+    expect(() => validateSyncData(badTime)).toThrow(/updatedAt/);
+
+    const numericTime = validData();
+    (numericTime.items[0] as unknown as { updatedAt: number }).updatedAt = 123;
+    expect(() => validateSyncData(numericTime)).toThrow(/updatedAt/);
+
+    const missingLww = validData();
+    delete (missingLww.items[0] as Partial<Item>).lww;
+    expect(() => validateSyncData(missingLww)).toThrow(/lww/);
+
+    const nonStringLww = validData();
+    (nonStringLww.items[0] as unknown as { lww: number }).lww = 42;
+    expect(() => validateSyncData(nonStringLww)).toThrow(/lww/);
+  });
+
+  it('R02 前提：流水/单据/设备缺少时间字段或必填 ID 被拒绝', () => {
+    const badMovement = validData();
+    delete (badMovement.movements[0] as unknown as Record<string, unknown>).createdAt;
+    expect(() => validateSyncData(badMovement)).toThrow(/createdAt/);
+
+    const badOperation = validData();
+    delete (badOperation.operations[0] as unknown as Record<string, unknown>).createdAt;
+    expect(() => validateSyncData(badOperation)).toThrow(/createdAt/);
+
+    const badDevice = validData();
+    delete (badDevice.devices[0] as unknown as Record<string, unknown>).lastSeenAt;
+    expect(() => validateSyncData(badDevice)).toThrow(/lastSeenAt/);
+
+    const emptyId = validData();
+    emptyId.items[0].id = '';
+    expect(() => validateSyncData(emptyId)).toThrow(/items\[0\]\.id/);
+
+    const missingItemMeta = validData();
+    delete (missingItemMeta.movements[0] as unknown as Record<string, unknown>).itemMeta;
+    expect(() => validateSyncData(missingItemMeta)).toThrow(/itemMeta/);
+
+    const badType = validData();
+    (badType.movements[0] as unknown as { type: string }).type = 'transfer';
+    expect(() => validateSyncData(badType)).toThrow(/type/);
+  });
+
+  it('数值字段必须有限合理（拒绝 NaN/Infinity/负数/非数字与异常大数）', () => {
+    for (const stock of [Number.NaN, Number.POSITIVE_INFINITY, -1, '10', 1e15]) {
+      const data = validData();
+      (data.items[0] as unknown as { stock: unknown }).stock = stock;
+      expect(() => validateSyncData(data), String(stock)).toThrow(SyncCryptoError);
+    }
+    for (const cost of [Number.NaN, -0.01, 1e15]) {
+      const data = validData();
+      (data.items[0] as unknown as { unitCost: unknown }).unitCost = cost;
+      expect(() => validateSyncData(data), String(cost)).toThrow(/unitCost/);
+    }
+    const badDelta = validData();
+    (badDelta.movements[0] as unknown as { delta: unknown }).delta = Number.NaN;
+    expect(() => validateSyncData(badDelta)).toThrow(/delta/);
+    const badMovementCost = validData();
+    (badMovementCost.movements[0] as unknown as { unitCost: unknown }).unitCost = -1;
+    expect(() => validateSyncData(badMovementCost)).toThrow(/unitCost/);
+  });
+
+  it('拒绝 javascript:/data: 等不安全链接，空链接与 http(s) 合法', () => {
+    const unsafe = [
+      'javascript:alert(1)',
+      'JavaScript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'file:///etc/passwd',
+      '/api/local-image',
+      'ftp://example.com/file.pdf'
+    ];
+    for (const key of ['datasheetUrl', 'productUrl', 'imageUrl'] as const) {
+      for (const value of unsafe) {
+        const data = validData();
+        data.items[0][key] = value;
+        expect(() => validateSyncData(data), `${key}=${value}`).toThrow(/只允许 http:\/\/ 或 https:\/\/ 链接/);
+      }
+      for (const value of ['', '   ', 'https://example.com/a', 'http://example.com/b']) {
+        const data = validData();
+        data.items[0][key] = value;
+        expect(() => validateSyncData(data), `${key}=${value}`).not.toThrow();
+      }
+      const nonString = validData();
+      (nonString.items[0] as unknown as Record<string, unknown>)[key] = 123;
+      expect(() => validateSyncData(nonString), `${key}=number`).toThrow(/必须为字符串链接/);
+    }
+  });
+
+  it('manifest 层校验：版本/数组/非对象与明文信封中的非法数据被拒绝', () => {
+    expect(() => validateSyncData(null)).toThrow(SyncCryptoError);
+    expect(() => validateSyncData([])).toThrow(SyncCryptoError);
+    const wrongVersion = validData() as unknown as Record<string, unknown>;
+    wrongVersion.schemaVersion = 2;
+    expect(() => validateSyncData(wrongVersion)).toThrow(/版本不兼容/);
+    const missingArrays = validData() as unknown as Record<string, unknown>;
+    delete missingArrays.movements;
+    expect(() => validateSyncData(missingArrays)).toThrow(/缺少必要的库存、流水或单据列表/);
+
+    const badEnvelope = {
+      format: 'lanstock-sync',
+      version: 1,
+      encrypted: false,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      deviceId: 'dev-a',
+      data: (() => {
+        const data = validData();
+        delete (data.items[0] as Partial<Item>).updatedAt;
+        return data;
+      })()
+    };
+    expect(() => parseSyncEnvelope(JSON.stringify(badEnvelope))).toThrow(SyncCryptoError);
+    expect(() => parseSyncEnvelope(JSON.stringify(badEnvelope))).toThrow(/updatedAt/);
+  });
 });
 
 describe('合并算法', () => {
@@ -192,7 +450,18 @@ describe('合并算法', () => {
     };
     const remote: SyncData = {
       ...emptySyncData('2026-01-03T00:00:00.000Z'),
-      items: [itemBase({ id: 'i1', notes: '远端较旧', lww: '0000000000001:000000:dev-b' }), itemBase({ id: 'i2', lww: '0000000000001:000000:dev-b' })],
+      items: [
+        itemBase({ id: 'i1', notes: '远端较旧', lww: '0000000000001:000000:dev-b' }),
+        // i2 必须是不同自然键（物料 × 库位 × 批次）；否则按自然键归并策略会被合并进 i1。
+        itemBase({
+          id: 'i2',
+          lcscCode: 'C9999',
+          mpn: 'NE555',
+          location: 'B-02',
+          batch: '',
+          lww: '0000000000001:000000:dev-b'
+        })
+      ],
       movements: [
         movementBase({ id: 'm1', itemId: 'i1', delta: 10, operationId: 'o1', unitCost: 10 }),
         movementBase({ id: 'm2', itemId: 'i1', delta: -4, unitCost: 10, type: 'out', operationId: 'o2', createdAt: '2026-01-01T01:00:00.000Z' })
@@ -260,6 +529,7 @@ describe('同步引擎（模拟 Git 远端）', () => {
     const first = await syncRepo(a, git, { encryption: true, passphrase: 'sync-pass-123', now: () => new Date('2026-03-01T08:01:00.000Z') });
     expect(first.remoteExisted).toBe(false);
     expect(first.pushed).toBe(true);
+    expect(first.pending).toBe(false);
     expect(git.exists).toBe(true);
     // 远端内容已加密，不含明文型号
     expect(git.content).not.toContain('STM32F103C8T6');
@@ -369,5 +639,89 @@ describe('同步引擎（模拟 Git 远端）', () => {
     const r = await syncRepo(a, git, { encryption: false, passphrase: '' });
     expect(r.pushed).toBe(true);
     expect((await a.loadAll()).items[0].stock).toBe(50);
+  });
+
+  it('R08 上传等待期间本机入库：上传完成后自动再次合并上传，最终远端包含新数据', async () => {
+    const git = new FakeGit();
+    const repo = await makeRepo();
+    await repo.inbound([{ lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 1, unitCost: 10, location: 'A-01' }], {
+      method: 'manual',
+      actor: 'A'
+    });
+
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let putStarted!: () => void;
+    const putStartedPromise = new Promise<void>((resolve) => {
+      putStarted = resolve;
+    });
+    let firstPut = true;
+    git.beforePut = async () => {
+      if (!firstPut) return;
+      firstPut = false;
+      putStarted();
+      await putGate;
+    };
+
+    const syncPromise = syncRepo(repo, git, { encryption: false, passphrase: '' });
+    await putStartedPromise;
+    // 上传等待期间入库 4 件（本机累计 5 件）
+    await repo.inbound([{ lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 4, unitCost: 10, location: 'A-01' }], {
+      method: 'manual',
+      actor: 'A'
+    });
+    releasePut();
+    const result = await syncPromise;
+
+    expect(result.pushed).toBe(true);
+    expect(result.pending).toBe(false);
+    expect(git.putCalls).toBe(2);
+    expect(git.getCalls).toBe(2);
+    const env = parseSyncEnvelope(git.content);
+    expect(env.encrypted).toBe(false);
+    if (!env.encrypted) {
+      expect(env.data.items[0].stock).toBe(5);
+      expect(env.data.movements.reduce((sum, m) => sum + m.delta, 0)).toBe(5);
+    }
+    const local = await repo.loadSyncData();
+    expect(local.items[0].stock).toBe(5);
+    expect(result.uploadedSignature).toBe(computeDataSignature(local.items, local.movements, local.operations));
+  });
+
+  it('R08 连续写入导致重试耗尽：返回 pending，且 uploadedSignature 仍是已上传的旧快照', async () => {
+    const git = new FakeGit();
+    const repo = await makeRepo();
+    await repo.inbound([{ lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 1, unitCost: 10, location: 'A-01' }], {
+      method: 'manual',
+      actor: 'A'
+    });
+    let writesDuringPut = 0;
+    git.beforePut = async () => {
+      writesDuringPut += 1;
+      // 每次上传前本机都再入库 1 件，使本机始终领先于正在上传的快照
+      await repo.inbound([{ lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 1, unitCost: 10, location: 'A-01' }], {
+        method: 'manual',
+        actor: 'A'
+      });
+    };
+
+    const result = await syncRepo(repo, git, { encryption: false, passphrase: '' });
+    expect(result.pushed).toBe(true);
+    expect(result.pending).toBe(true);
+    expect(writesDuringPut).toBe(3);
+    expect(git.putCalls).toBe(3);
+
+    const local = await repo.loadSyncData();
+    const localSig = computeDataSignature(local.items, local.movements, local.operations);
+    const uploaded = parseSyncEnvelope(git.content);
+    if (uploaded.encrypted) throw new Error('预期明文信封');
+    const uploadedSig = computeDataSignature(uploaded.data.items, uploaded.data.movements, uploaded.data.operations);
+    expect(local.items[0].stock).toBe(4);
+    expect(uploaded.data.items[0].stock).toBe(3);
+    // 界面基线必须是已上传快照的签名，而不是刷新后的最新本地签名
+    expect(result.uploadedSignature).toBe(uploadedSig);
+    expect(result.uploadedSignature).not.toBe(localSig);
   });
 });

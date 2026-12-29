@@ -1,7 +1,8 @@
 import type { ServerStorageGetResponse, ServerStoragePutResponse } from '@shared/contracts';
 import type { DeviceInfo, SyncData } from '@/types';
-import { emptyMergeStats, mergeSyncData, stableStringify, type MergeStats } from '@/lib/sync/merge';
-import { touchDevice } from '@/lib/sync/engine';
+import { validateSyncData } from '@/lib/sync/crypto';
+import { syncDataContentSignature, touchDevice } from '@/lib/sync/engine';
+import { emptyMergeStats, mergeSyncData, type MergeStats } from '@/lib/sync/merge';
 
 export const SERVER_SYNC_RETRY_LIMIT = 3;
 
@@ -17,6 +18,11 @@ export type ServerSyncDeps = {
   applyMerged: (data: SyncData) => Promise<void>;
   device: DeviceInfo;
   now?: () => Date;
+  /**
+   * 提交前确认当前会话仍然有效（仍启用团队服务器且连接标识一致）。
+   * 旧任务在退出/切换团队模式后必须被拒绝，不得继续上传或替换本地数据。
+   */
+  assertSessionActive?: () => Promise<void> | void;
 };
 
 export type ServerSyncResult = {
@@ -26,6 +32,8 @@ export type ServerSyncResult = {
   remoteExisted: boolean;
   revision: string | null;
   at: string;
+  /** 提交成功后本机又有新写入（上传快照未包含），调用方应继续保持 dirty 并安排再次同步。 */
+  pending: boolean;
 };
 
 export type ServerPullResult = {
@@ -35,23 +43,34 @@ export type ServerPullResult = {
   revision: string | null;
   updatedAt: string | null;
   at: string;
+  /**
+   * 合并后的本机数据是否包含服务器快照尚未保存的本地改动。
+   * 为 true 时不得把合并结果记为“已保存/已上传”基线，必须安排推送。
+   */
+  pending: boolean;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+export class ServerSyncAbortedError extends Error {
+  code = 'SYNC_ABORTED';
+  constructor(message = '团队服务器连接已变更或已退出，本次同步已取消') {
+    super(message);
+    this.name = 'ServerSyncAbortedError';
+  }
 }
 
-/** 客户端对服务器返回数据的形状检查（服务器端另有完整校验）。 */
+export function isServerSyncAborted(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { code?: unknown }).code === 'SYNC_ABORTED';
+}
+
+/** 客户端对服务器返回数据的结构与字段检查（与 Git 同步共用同一套校验，防止损坏数据落库）。 */
 export function isSyncDataShape(value: unknown): value is SyncData {
-  return (
-    isRecord(value) &&
-    value.schemaVersion === 1 &&
-    typeof value.generatedAt === 'string' &&
-    Array.isArray(value.items) &&
-    Array.isArray(value.movements) &&
-    Array.isArray(value.operations) &&
-    Array.isArray(value.devices)
-  );
+  try {
+    validateSyncData(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function remoteSyncData(response: ServerStorageGetResponse): SyncData | null {
@@ -60,15 +79,6 @@ function remoteSyncData(response: ServerStorageGetResponse): SyncData | null {
     throw new Error('团队服务器返回的库存数据格式无法识别，已停止同步');
   }
   return response.data;
-}
-
-function contentSignature(data: SyncData): string {
-  return stableStringify({
-    items: data.items,
-    movements: data.movements,
-    operations: data.operations,
-    devices: data.devices
-  });
 }
 
 function addStats(a: MergeStats, b: MergeStats): MergeStats {
@@ -90,6 +100,33 @@ export function isServerSyncConflict(err: unknown): boolean {
   return candidate.code === 'CONFLICT' || candidate.status === 409;
 }
 
+export type ServerPullStateDecision = {
+  /** 界面层应记录的“已保存到服务器”的本地数据签名。 */
+  baseline: string | null;
+  /** 是否仍有未上传的本地改动需要继续推送。 */
+  needsPush: boolean;
+};
+
+/**
+ * R09：只读拉取后决定界面层的 saved/dirty 状态。
+ * 合并快照包含尚未上传的本地改动（pending）或最新本地签名与合并结果不一致时，
+ * 都不能把合并结果记为已保存基线，并应安排推送。
+ */
+export function resolveServerPullState(params: {
+  pending: boolean;
+  currentBaseline: string | null;
+  latestLocalSignature: string | null;
+  mergedSignature: string;
+}): ServerPullStateDecision {
+  if (params.pending) {
+    return { baseline: params.currentBaseline, needsPush: true };
+  }
+  return {
+    baseline: params.mergedSignature,
+    needsPush: params.latestLocalSignature !== null && params.latestLocalSignature !== params.mergedSignature
+  };
+}
+
 /**
  * 团队服务器模式的一次完整同步：
  * 1. 读取服务器快照；
@@ -103,12 +140,17 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
   const nowFn = deps.now ?? (() => new Date());
   let totalStats = emptyMergeStats();
   let lastError: unknown = null;
+  const assertActive = async (): Promise<void> => {
+    await deps.assertSessionActive?.();
+  };
 
   for (let attempt = 0; attempt < SERVER_SYNC_RETRY_LIMIT; attempt++) {
     const remote = await deps.transport.getSnapshot();
+    await assertActive();
     const remoteData = remoteSyncData(remote);
 
     const step = await deps.withLock(async () => {
+      await assertActive();
       const nowIso = nowFn().toISOString();
       const local = touchDevice(await deps.loadLocal(), deps.device, nowIso);
       const result = remoteData ? mergeSyncData(local, remoteData) : { merged: local, stats: emptyMergeStats() };
@@ -119,14 +161,20 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
     totalStats = addStats(totalStats, step.stats);
 
     try {
+      // 提交前最后一次核对：退出团队模式/切换连接后的旧任务不得继续上传。
+      await assertActive();
       const put = await deps.transport.putSnapshot(remote.revision, step.merged);
+      // 提交等待期间本机可能又有新增数据；与已上传快照对比，保留 pending 供界面层继续推送。
+      const latestLocal = await deps.withLock(() => deps.loadLocal());
+      const pending = syncDataContentSignature(latestLocal) !== syncDataContentSignature(step.merged);
       return {
         merged: step.merged,
         stats: totalStats,
         pushed: true,
         remoteExisted: remote.exists,
         revision: put.revision,
-        at: step.nowIso
+        at: step.nowIso,
+        pending
       };
     } catch (err) {
       lastError = err;
@@ -145,25 +193,41 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
 export async function runServerPull(deps: ServerSyncDeps): Promise<ServerPullResult> {
   const nowFn = deps.now ?? (() => new Date());
   const remote = await deps.transport.getSnapshot();
+  await deps.assertSessionActive?.();
   const remoteData = remoteSyncData(remote);
   if (!remote.exists || !remoteData) {
-    return { merged: null, changed: false, remoteExisted: false, revision: remote.revision, updatedAt: remote.updatedAt, at: nowFn().toISOString() };
+    return {
+      merged: null,
+      changed: false,
+      remoteExisted: false,
+      revision: remote.revision,
+      updatedAt: remote.updatedAt,
+      at: nowFn().toISOString(),
+      pending: false
+    };
   }
   const at = nowFn().toISOString();
   const step = await deps.withLock(async () => {
+    await deps.assertSessionActive?.();
     const local = await deps.loadLocal();
     const result = mergeSyncData(local, remoteData);
     const merged: SyncData = { ...result.merged, generatedAt: at };
-    const changed = contentSignature(local) !== contentSignature(merged);
-    if (changed) await deps.applyMerged(merged);
+    const changed = syncDataContentSignature(local) !== syncDataContentSignature(merged);
+    if (changed) {
+      await deps.assertSessionActive?.();
+      await deps.applyMerged(merged);
+    }
     return { merged, changed };
   });
+  // R09：合并结果若含有服务器快照没有的本地改动，则它只是本地缓存，绝非“已保存”。
+  const pending = syncDataContentSignature(step.merged) !== syncDataContentSignature(remoteData);
   return {
     merged: step.merged,
     changed: step.changed,
     remoteExisted: true,
     revision: remote.revision,
     updatedAt: remote.updatedAt,
-    at
+    at,
+    pending
   };
 }

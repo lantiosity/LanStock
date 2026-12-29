@@ -62,19 +62,33 @@ export function normalizeServerBaseUrl(input: string): string {
 
 /** 结合当前运行形态校验团队服务器地址（HTTPS 混合内容 / Android 明文网络限制）。 */
 export function assertRuntimeAllowsServerUrl(baseUrl: string): void {
-  if (baseUrl.startsWith('https://')) return;
   const target = import.meta.env.VITE_TARGET ?? 'web';
+  let parsedOrigin = baseUrl;
+  let isHttps = baseUrl.startsWith('https://');
+  try {
+    const parsed = new URL(baseUrl);
+    parsedOrigin = parsed.origin;
+    isHttps = parsed.protocol === 'https:';
+  } catch {
+    // 非完整 URL 时保留字符串判断；规范化入口 normalizeServerBaseUrl 已保证生产路径可解析。
+  }
+  // M-3：Web 端必须先执行同源检查，跨源 HTTPS 地址不能借 https:// 提前放行。
+  if (target === 'web') {
+    if (!isHttps && typeof window !== 'undefined' && window.location?.protocol === 'https:') {
+      throw new ServerStorageClientError('当前页面通过 HTTPS 访问，团队服务器地址也必须使用 HTTPS', 'BAD_REQUEST');
+    }
+    if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== parsedOrigin) {
+      throw new ServerStorageClientError(
+        'Web 版需要直接通过团队服务器地址打开 LanStock；请访问团队服务器地址后再启用团队存储，桌面版与 Android 版可填写远程服务器地址',
+        'BAD_REQUEST'
+      );
+    }
+    return;
+  }
+  // 原生/桌面端允许跨源 HTTPS，Android 正式版仅允许 HTTPS。
+  if (isHttps) return;
   if (target === 'android') {
     throw new ServerStorageClientError('Android 正式版仅支持 HTTPS 团队服务器地址', 'BAD_REQUEST');
-  }
-  if (target === 'web' && typeof window !== 'undefined' && window.location?.protocol === 'https:') {
-    throw new ServerStorageClientError('当前页面通过 HTTPS 访问，团队服务器地址也必须使用 HTTPS', 'BAD_REQUEST');
-  }
-  if (target === 'web' && typeof window !== 'undefined' && window.location?.origin && window.location.origin !== baseUrl) {
-    throw new ServerStorageClientError(
-      'Web 版需要直接通过团队服务器地址打开 LanStock；请访问团队服务器地址后再启用团队存储，桌面版与 Android 版可填写远程服务器地址',
-      'BAD_REQUEST'
-    );
   }
 }
 

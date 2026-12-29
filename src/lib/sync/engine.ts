@@ -8,7 +8,8 @@ import type {
 import type { DeviceInfo, SyncData } from '@/types';
 import { gitCommitIdentityForDevice } from '@/lib/git-commit-identity';
 import { decodeSyncEnvelope, encodeSyncData, parseSyncEnvelope, utf8ToBase64 } from './crypto';
-import { emptyMergeStats, mergeSyncData, type MergeStats } from './merge';
+import { emptyMergeStats, mergeSyncData, stableStringify, type MergeStats } from './merge';
+import { computeDataSignature } from './signature';
 
 export const SYNC_FILE_PATH = 'lanstock-sync.json';
 export const SYNC_RETRY_LIMIT = 3;
@@ -57,6 +58,13 @@ export type SyncRunResult = {
   version: string | null;
   revision: string | null;
   at: string;
+  /**
+   * 上传成功后再次核对本地数据：若上传等待期间本机又有写入且重试次数已用尽，
+   * 返回时这些改动尚未包含在已推送的快照中（界面不得把它记为已同步）。
+   */
+  pending: boolean;
+  /** 最后一次成功上传的合并快照对应的界面数据签名（不含 generatedAt 与设备心跳时钟）。 */
+  uploadedSignature: string;
 };
 
 export class SyncConflictError extends Error {
@@ -84,6 +92,25 @@ function addStats(a: MergeStats, b: MergeStats): MergeStats {
     devicesUpdated: a.devicesUpdated + b.devicesUpdated,
     corrections: a.corrections + b.corrections
   };
+}
+
+function compareById<T extends { id: string }>(a: T, b: T): number {
+  return a.id.localeCompare(b.id);
+}
+
+/** 业务内容签名：忽略 generatedAt 与数组顺序，用于判断两份同步数据是否一致。 */
+export function syncDataContentSignature(data: SyncData): string {
+  return stableStringify({
+    items: [...data.items].sort(compareById),
+    movements: [...data.movements].sort(compareById),
+    operations: [...data.operations].sort(compareById),
+    devices: [...data.devices].sort(compareById)
+  });
+}
+
+/** 仅比较库存、流水、单据与设备记录的业务内容。 */
+export function sameSyncDataContent(a: SyncData, b: SyncData): boolean {
+  return syncDataContentSignature(a) === syncDataContentSignature(b);
 }
 
 /** 将本机设备心跳写入同步数据（同一设备只保留一条）。 */
@@ -176,6 +203,13 @@ export async function runSync(options: SyncRunOptions, deps: SyncRunDeps): Promi
       lastVersion = put.version;
       lastRevision = put.revision;
       lastError = null;
+      // R08：上传等待期间本机可能又发生入库/出库。以“已上传的快照”为基线重新读取本地，
+      // 若发现新改动则继续下一轮合并上传；重试次数用尽时保留 pending 让界面继续显示未同步。
+      const latestLocal = await deps.withLock(() => deps.loadLocal());
+      const pending = !sameSyncDataContent(latestLocal, step.merged);
+      if (pending && attempt < SYNC_RETRY_LIMIT - 1) {
+        continue;
+      }
       return {
         merged: step.merged,
         stats: totalStats,
@@ -183,7 +217,9 @@ export async function runSync(options: SyncRunOptions, deps: SyncRunDeps): Promi
         remoteExisted,
         version: lastVersion,
         revision: lastRevision,
-        at: step.nowIso
+        at: step.nowIso,
+        pending,
+        uploadedSignature: computeDataSignature(step.merged.items, step.merged.movements, step.merged.operations)
       };
     } catch (err) {
       totalStats = addStats(totalStats, step.stats);
@@ -204,6 +240,8 @@ export async function runSync(options: SyncRunOptions, deps: SyncRunDeps): Promi
     remoteExisted,
     version: lastVersion,
     revision: lastRevision,
-    at: nowFn().toISOString()
+    at: nowFn().toISOString(),
+    pending: false,
+    uploadedSignature: computeDataSignature(lastMerged.items, lastMerged.movements, lastMerged.operations)
   };
 }
