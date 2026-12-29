@@ -3,9 +3,9 @@
  * 将 GitHub Release 的说明与小体积资产同步到 Gitee 发行版。
  *
  * 用法：
- *   node scripts/sync-gitee-release.mjs --tag v0.2.0-alpha.3
- *   node scripts/sync-gitee-release.mjs --tag v0.2.0-alpha.3 --dry-run
- *   pnpm run release:sync-gitee -- --tag v0.2.0-alpha.3
+ *   node scripts/sync-gitee-release.mjs --tag v0.2.0-alpha.4
+ *   node scripts/sync-gitee-release.mjs --tag v0.2.0-alpha.4 --dry-run
+ *   pnpm run release:sync-gitee -- --tag v0.2.0-alpha.4
  *
  * 令牌：优先读取 GITEE_TOKEN；未设置时尝试从本机 git credential（gitee.com）读取，
  * 不会输出或写入令牌。Gitee 单个附件上限 100 MB：按资产实际大小筛选，超过限制的资产会被跳过，
