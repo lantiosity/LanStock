@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { getDb, type LanStockDB } from '@/db/db';
 import {
   IMAGE_MAX_BYTES,
@@ -8,13 +8,119 @@ import {
   type CachedImageRecord
 } from './image-assets';
 
-const records = new Map<string, CachedImageRecord>();
+/**
+ * 内存中常驻的主图轻量元数据：不包含 Base64 图片数据。
+ * dataUrl 按需从 IndexedDB 读取，只保留在有界 LRU 中，避免启动时把全部主图常驻 JS 堆。
+ */
+export type CachedImageMeta = Omit<CachedImageRecord, 'dataUrl'>;
+
+export type ImageCacheLruOptions = {
+  /** 内存中最多保留多少张主图的 dataUrl。 */
+  maxEntries: number;
+  /** 内存中 dataUrl 总字节上限（按缓存记录声明的 bytes 计算）。 */
+  maxBytes: number;
+};
+
+export type ImageCacheMemoryStats = ImageCacheLruOptions & {
+  metadataEntries: number;
+  dataEntries: number;
+  dataBytes: number;
+};
+
+export const DEFAULT_IMAGE_CACHE_LRU_OPTIONS: ImageCacheLruOptions = {
+  maxEntries: 128,
+  maxBytes: 64 * 1024 * 1024
+};
+
+type DataEntry = { dataUrl: string; bytes: number };
+
+const metas = new Map<string, CachedImageMeta>();
+/** dataUrl 的 LRU：Map 的插入顺序即最近使用顺序（最旧在前）。 */
+const dataEntries = new Map<string, DataEntry>();
 const listeners = new Set<() => void>();
+const inflightLoads = new Map<string, Promise<CachedImageRecord | undefined>>();
+let lruOptions: ImageCacheLruOptions = { ...DEFAULT_IMAGE_CACHE_LRU_OPTIONS };
+let dataBytes = 0;
 let hydratePromise: Promise<void> | null = null;
 let hydrated = false;
 
 function notify(): void {
-  for (const listener of listeners) listener();
+  for (const listener of [...listeners]) listener();
+}
+
+function entryBytes(key: string, dataUrl: string): number {
+  const meta = metas.get(key);
+  return meta && Number.isFinite(meta.bytes) && meta.bytes > 0 ? meta.bytes : dataUrl.length;
+}
+
+function lruTouch(key: string): DataEntry | undefined {
+  const entry = dataEntries.get(key);
+  if (!entry) return undefined;
+  dataEntries.delete(key);
+  dataEntries.set(key, entry);
+  return entry;
+}
+
+/** 写入/更新 LRU 并淘汰最久未使用的条目；返回内存中的 dataUrl 是否发生变化。 */
+function lruSet(key: string, dataUrl: string, bytes?: number): boolean {
+  let changed = false;
+  const previous = dataEntries.get(key);
+  if (previous) {
+    dataEntries.delete(key);
+    dataBytes -= previous.bytes;
+    if (previous.dataUrl !== dataUrl) changed = true;
+  } else {
+    changed = true;
+  }
+  const size =
+    typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0
+      ? bytes
+      : entryBytes(key, dataUrl);
+  dataEntries.set(key, { dataUrl, bytes: size });
+  dataBytes += size;
+  if (evictOverflow()) changed = true;
+  return changed;
+}
+
+function lruDelete(key: string): boolean {
+  const previous = dataEntries.get(key);
+  if (!previous) return false;
+  dataEntries.delete(key);
+  dataBytes -= previous.bytes;
+  return true;
+}
+
+function evictOverflow(): boolean {
+  let changed = false;
+  while (
+    dataEntries.size > 0 &&
+    (dataEntries.size > lruOptions.maxEntries || dataBytes > lruOptions.maxBytes)
+  ) {
+    const oldest = dataEntries.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    lruDelete(oldest);
+    changed = true;
+  }
+  return changed;
+}
+
+/** 调整内存 dataUrl LRU 上限（主要用于测试或按设备内存裁剪）；默认 128 张 / 64 MB。 */
+export function configureImageCacheLru(options: Partial<ImageCacheLruOptions>): ImageCacheLruOptions {
+  const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? lruOptions.maxEntries));
+  const maxBytes = Math.max(1, Math.floor(options.maxBytes ?? lruOptions.maxBytes));
+  lruOptions = { maxEntries, maxBytes };
+  if (evictOverflow()) notify();
+  return { ...lruOptions };
+}
+
+export function getImageCacheMemoryStats(): ImageCacheMemoryStats {
+  return {
+    metadataEntries: metas.size,
+    dataEntries: dataEntries.size,
+    dataBytes,
+    maxEntries: lruOptions.maxEntries,
+    maxBytes: lruOptions.maxBytes
+  };
 }
 
 export function subscribeImageCache(listener: () => void): () => void {
@@ -24,21 +130,54 @@ export function subscribeImageCache(listener: () => void): () => void {
   };
 }
 
+function keyOf(url?: string | null): string {
+  return url ? normalizeLcscImageUrl(url) : '';
+}
+
+/**
+ * 同步读取已载入内存 LRU 的主图 dataUrl；未加载到内存时返回 null。
+ * 需要展示本地缓存请优先使用 `useCachedImageData` / `loadCachedImageData`。
+ */
 export function getCachedImageDataSync(url?: string | null): string | null {
-  const key = url ? normalizeLcscImageUrl(url) : '';
-  return key ? records.get(key)?.dataUrl ?? null : null;
+  const key = keyOf(url);
+  return key ? lruTouch(key)?.dataUrl ?? null : null;
 }
 
+/** 同步读取主图轻量元数据（始终常驻内存，包含 syncedStore 等同步标记）。 */
+export function getCachedImageMetaSync(url?: string | null): CachedImageMeta | undefined {
+  const key = keyOf(url);
+  return key ? metas.get(key) : undefined;
+}
+
+export function hasCachedImageRecordSync(url?: string | null): boolean {
+  const key = keyOf(url);
+  return key ? metas.has(key) : false;
+}
+
+/**
+ * 同步读取完整缓存记录。
+ * 由于 dataUrl 不再全量常驻内存，仅当该主图的 dataUrl 当前在 LRU 中时返回完整记录；
+ * 其余情况请使用异步的 `loadCachedImageRecord`。判断缓存是否存在请用 `hasCachedImageRecordSync`。
+ */
 export function getCachedImageRecordSync(url?: string | null): CachedImageRecord | undefined {
-  const key = url ? normalizeLcscImageUrl(url) : '';
-  return key ? records.get(key) : undefined;
+  const key = keyOf(url);
+  if (!key) return undefined;
+  const meta = metas.get(key);
+  const data = lruTouch(key);
+  if (!meta || !data) return undefined;
+  return { ...meta, dataUrl: data.dataUrl };
 }
 
-export function listCachedImageRecords(): CachedImageRecord[] {
-  return Array.from(records.values());
+/** 列出内存中的主图元数据（不含 dataUrl）。 */
+export function listCachedImageRecords(): CachedImageMeta[] {
+  return Array.from(metas.values());
 }
 
-function validCachedRecord(value: unknown): value is CachedImageRecord {
+function validDataUrl(value: unknown): value is string {
+  return typeof value === 'string' && /^data:image\/[a-z0-9.+-]+;base64,/i.test(value);
+}
+
+function validCachedMeta(value: unknown): value is CachedImageMeta {
   if (!value || typeof value !== 'object') return false;
   const record = value as Partial<CachedImageRecord>;
   const url = normalizeLcscImageUrl(record.url);
@@ -48,8 +187,6 @@ function validCachedRecord(value: unknown): value is CachedImageRecord {
     typeof record.id === 'string' &&
     isValidImageAssetId(record.id) &&
     record.id === imageAssetId(url) &&
-    typeof record.dataUrl === 'string' &&
-    /^data:image\/[a-z0-9.+-]+;base64,/i.test(record.dataUrl) &&
     typeof record.contentType === 'string' &&
     /^image\//i.test(record.contentType) &&
     typeof record.bytes === 'number' &&
@@ -59,7 +196,19 @@ function validCachedRecord(value: unknown): value is CachedImageRecord {
   );
 }
 
-/** 把 IndexedDB 中已缓存的主图载入内存，供 ItemGlyph 同步读取。 */
+function validCachedRecord(value: unknown): value is CachedImageRecord {
+  return validCachedMeta(value) && validDataUrl((value as Partial<CachedImageRecord>).dataUrl);
+}
+
+function toMeta(record: CachedImageRecord): CachedImageMeta {
+  const { dataUrl: _dataUrl, ...meta } = record;
+  return meta;
+}
+
+/**
+ * 把 IndexedDB 中已缓存的主图元数据载入内存。
+ * 不读取/保留全部 dataUrl；图片数据在 ItemGlyph 显示或上传需要时按需惰性加载进有界 LRU。
+ */
 export function hydrateImageCache(db: LanStockDB = getDb()): Promise<void> {
   if (hydratePromise) return hydratePromise;
   hydratePromise = (async () => {
@@ -67,11 +216,21 @@ export function hydrateImageCache(db: LanStockDB = getDb()): Promise<void> {
     let changed = false;
     for (const row of rows) {
       if (!validCachedRecord(row)) continue;
-      const existing = records.get(row.url);
-      if (!existing || row.cachedAt >= existing.cachedAt) {
-        records.set(row.url, row);
-        changed = true;
+      const existing = metas.get(row.url);
+      const meta = toMeta(row);
+      if (existing && row.cachedAt < existing.cachedAt) continue;
+      const metaChanged =
+        !existing ||
+        existing.cachedAt !== meta.cachedAt ||
+        existing.syncedStore !== meta.syncedStore ||
+        existing.syncedAt !== meta.syncedAt ||
+        existing.bytes !== meta.bytes;
+      metas.set(row.url, meta);
+      if (existing && existing.cachedAt !== meta.cachedAt) {
+        // 数据库中的记录比内存中已加载的数据更新，丢弃旧的 dataUrl 以便重新惰性加载。
+        if (lruDelete(row.url)) changed = true;
       }
+      if (metaChanged) changed = true;
     }
     hydrated = true;
     if (changed) notify();
@@ -100,8 +259,58 @@ export async function cacheImageRecord(
     id: imageAssetId(url)
   };
   await db.images.put(normalized);
-  records.set(url, normalized);
+  metas.set(url, toMeta(normalized));
+  lruSet(url, normalized.dataUrl, normalized.bytes);
   notify();
+}
+
+/**
+ * 按需从 IndexedDB 读取完整缓存记录（含 dataUrl），并放入有界 LRU。
+ * 主图上传/同步逻辑应使用本函数，不能因为内存中未常驻 dataUrl 就误判缺少本地缓存。
+ */
+export async function loadCachedImageRecord(
+  url: string,
+  db: LanStockDB = getDb()
+): Promise<CachedImageRecord | undefined> {
+  const key = normalizeLcscImageUrl(url);
+  if (!key) return undefined;
+  const pending = inflightLoads.get(key);
+  if (pending) return pending;
+  const task = (async () => {
+    const row = await db.images.get(key);
+    if (!validCachedRecord(row)) return undefined;
+    const meta = toMeta(row);
+    const existing = metas.get(key);
+    const metaChanged =
+      !existing ||
+      existing.cachedAt !== row.cachedAt ||
+      existing.syncedStore !== meta.syncedStore ||
+      existing.syncedAt !== meta.syncedAt ||
+      existing.bytes !== meta.bytes;
+    if (metaChanged) metas.set(key, meta);
+    const dataChanged = lruSet(key, row.dataUrl, row.bytes);
+    if (metaChanged || dataChanged) notify();
+    return row;
+  })();
+  inflightLoads.set(key, task);
+  try {
+    return await task;
+  } finally {
+    if (inflightLoads.get(key) === task) inflightLoads.delete(key);
+  }
+}
+
+/** 按需读取主图 dataUrl；内存 LRU 命中直接返回，否则从 IndexedDB 加载。 */
+export async function loadCachedImageData(
+  url: string,
+  db: LanStockDB = getDb()
+): Promise<string | null> {
+  const key = normalizeLcscImageUrl(url);
+  if (!key) return null;
+  const cached = lruTouch(key);
+  if (cached) return cached.dataUrl;
+  const record = await loadCachedImageRecord(key, db);
+  return record?.dataUrl ?? null;
 }
 
 /** 记录该主图已同步到某个远端资产仓库，不改变图片数据。 */
@@ -113,11 +322,12 @@ export async function markImageRecordSynced(
 ): Promise<CachedImageRecord | null> {
   const key = normalizeLcscImageUrl(url);
   if (!key) return null;
-  const existing = records.get(key);
-  if (!existing) return null;
-  const next: CachedImageRecord = { ...existing, syncedStore: storeKey, syncedAt };
+  const row = await db.images.get(key);
+  if (!validCachedRecord(row)) return null;
+  const next: CachedImageRecord = { ...row, syncedStore: storeKey, syncedAt };
   await db.images.put(next);
-  records.set(key, next);
+  metas.set(key, toMeta(next));
+  notify();
   return next;
 }
 
@@ -125,7 +335,9 @@ export async function removeCachedImage(url: string, db: LanStockDB = getDb()): 
   const key = normalizeLcscImageUrl(url);
   if (!key) return;
   await db.images.delete(key);
-  if (records.delete(key)) notify();
+  const removedMeta = metas.delete(key);
+  const removedData = lruDelete(key);
+  if (removedMeta || removedData) notify();
 }
 
 export function collectLcscImageUrls(items: Array<{ imageUrl?: string }>): string[] {
@@ -170,7 +382,7 @@ export async function downloadLcscImage(
     });
   } catch (error) {
     const timedOut = error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError');
-    throw new Error(timedOut ? '下载立创主图超时' : '无法下载立创主图');
+    throw new Error(timedOut ? '下载立创主图超时' : '无法下载立创主图', { cause: error });
   }
   if (!response.ok) throw new Error(`下载立创主图失败（HTTP ${response.status}）`);
   const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
@@ -182,20 +394,43 @@ export async function downloadLcscImage(
   return { dataUrl, contentType, bytes: blob.size };
 }
 
-/** 让 ItemGlyph 响应式读取本机缓存的主图；未命中时返回 null。 */
+function snapshotOf(key: string): string | null {
+  const data = lruTouch(key);
+  if (data) return data.dataUrl;
+  const meta = metas.get(key);
+  return meta ? `meta:${meta.cachedAt}` : null;
+}
+
+/**
+ * ItemGlyph 等显示组件使用的主图 Hook：
+ * - 命中内存 LRU 时同步返回 dataUrl；
+ * - 仅常驻元数据时异步从 IndexedDB 惰性加载，加载完成后通过订阅通知重新渲染；
+ * - 未缓存 / 加载失败时返回 null，由调用方回退远端地址或内置占位图标。
+ */
 export function useCachedImageData(url?: string | null): string | null {
-  const key = url ? normalizeLcscImageUrl(url) : '';
-  return useSyncExternalStore(
+  const key = keyOf(url);
+  const snapshot = useSyncExternalStore(
     subscribeImageCache,
-    () => (key ? records.get(key)?.dataUrl ?? null : null),
+    () => (key ? snapshotOf(key) : null),
     () => null
   );
+  const dataUrl = snapshot && snapshot.startsWith('data:') ? snapshot : null;
+  useEffect(() => {
+    if (!key || dataUrl) return;
+    if (!metas.has(key)) return;
+    void loadCachedImageData(key).catch(() => undefined);
+  }, [key, dataUrl, snapshot]);
+  return dataUrl;
 }
 
 /** 仅测试使用：清空内存态，允许重新 hydrate。 */
 export function resetImageCacheMemoryForTests(): void {
-  records.clear();
+  metas.clear();
+  dataEntries.clear();
   listeners.clear();
+  inflightLoads.clear();
+  dataBytes = 0;
+  lruOptions = { ...DEFAULT_IMAGE_CACHE_LRU_OPTIONS };
   hydratePromise = null;
   hydrated = false;
 }

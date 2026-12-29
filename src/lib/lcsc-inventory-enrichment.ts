@@ -6,9 +6,10 @@ import type {
   MetadataBatchUpdate
 } from '@/db/repository';
 import { isLegacyCoarseCategory } from './category';
-import { priceForQuantity } from './lcsc';
+import { lcscItemIdFromUrl, lookupLcscPrice, priceForQuantity } from './lcsc';
 import {
   applyLcscMetadata,
+  lookupLcscEnrichmentProduct,
   lookupLcscMetadata,
   lookupLcscPrices,
   type LcscDetailLookup,
@@ -38,6 +39,11 @@ export type InventoryLcscEnrichmentResult = {
   priceMissing: number;
   priceSkippedExisting: number;
   stopped: boolean;
+  /**
+   * 本次调用中真正已尝试处理（资料查询与价格查询等所有适用阶段都已被执行）的条目 ID。
+   * 被 shouldStop 中断而未轮到的条目不会出现在这里，调用方应保留它们以便稍后重试。
+   */
+  attemptedItemIds: string[];
 };
 
 export type InventoryLcscEnrichmentOptions = {
@@ -164,6 +170,29 @@ export async function enrichInventoryLcscInfo(
   let waitUntil = 0;
   const priceNow = options.priceNow ?? (() => Date.now());
   let stopped = Boolean(options.shouldStop?.());
+  /**
+   * 记录真正发起的查询（而不是简单按“调用未 stopped”推断），
+   * 这样在并发查询中途被 shouldStop 打断时，也能准确区分已处理与未轮到的条目。
+   */
+  const attemptedMetadataKeys = new Set<string>();
+  const attemptedPriceCodes = new Set<string>();
+  const baseDetailLookup: LcscDetailLookup = options.detailLookup ?? lookupLcscEnrichmentProduct;
+  const trackedDetailLookup: LcscDetailLookup = async (target) => {
+    const code = normCode(target.lcscCode);
+    const key = code
+      ? `code:${code}`
+      : lcscItemIdFromUrl(target.productUrl || '')
+        ? `item:${lcscItemIdFromUrl(target.productUrl || '')}`
+        : '';
+    if (key) attemptedMetadataKeys.add(key);
+    return baseDetailLookup(target);
+  };
+  const basePriceLookup: LcscLookup = options.priceLookup ?? lookupLcscPrice;
+  const trackedPriceLookup: LcscLookup = async (code) => {
+    const normalized = normCode(code);
+    if (normalized) attemptedPriceCodes.add(normalized);
+    return basePriceLookup(code);
+  };
 
   const emit = (phase: 'metadata' | 'price', waitSeconds?: number) => {
     options.onProgress?.({
@@ -189,7 +218,7 @@ export async function enrichInventoryLcscInfo(
       const fetched = await lookupLcscMetadata(
         metadataCandidates.map((item) => ({ lcscCode: item.lcscCode, productUrl: item.productUrl })),
         {
-          detailLookup: options.detailLookup,
+          detailLookup: trackedDetailLookup,
           concurrency: options.concurrency ?? 6,
           shouldStop,
           onProgress: (done, total) => {
@@ -229,7 +258,7 @@ export async function enrichInventoryLcscInfo(
     priceDone = 0;
     emit('price');
     const priceResult = await lookupLcscPrices(codes, {
-      lookup: options.priceLookup,
+      lookup: trackedPriceLookup,
       concurrency: options.priceConcurrency ?? 4,
       shouldStop,
       cooldownMs: options.priceCooldownMs,
@@ -278,6 +307,18 @@ export async function enrichInventoryLcscInfo(
     if (priceResult.stopped || shouldStop()) stopped = true;
   }
 
+  const attemptedItemIds: string[] = [];
+  for (const item of codeItems) {
+    const code = normCode(item.lcscCode);
+    const needsMetadata = missingLcscFields(item).length > 0;
+    const needsPrice = Boolean(options.importPrice) && item.unitCost === 0;
+    if (!needsMetadata && !needsPrice) continue;
+    let attempted = true;
+    if (needsMetadata) attempted = attempted && attemptedMetadataKeys.has(`code:${code}`);
+    if (needsPrice) attempted = attempted && attemptedPriceCodes.has(code);
+    if (attempted) attemptedItemIds.push(item.id);
+  }
+
   return {
     metadataCandidates: metadataCandidates.length,
     metadataUpdated,
@@ -286,6 +327,7 @@ export async function enrichInventoryLcscInfo(
     priceUpdated,
     priceMissing,
     priceSkippedExisting,
-    stopped
+    stopped,
+    attemptedItemIds
   };
 }

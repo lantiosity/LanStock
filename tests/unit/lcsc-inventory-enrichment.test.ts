@@ -272,7 +272,7 @@ describe('库存立创信息补全：资料与零价格阶梯价', () => {
       priceNow: () => 0
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       metadataCandidates: 3,
       metadataUpdated: 3,
       metadataMissing: 0,
@@ -282,6 +282,9 @@ describe('库存立创信息补全：资料与零价格阶梯价', () => {
       priceSkippedExisting: 1,
       stopped: false
     });
+    expect([...result.attemptedItemIds].sort()).toEqual(
+      [zeroNe555.id, zeroStm.id, keepPrice.id].sort()
+    );
     expect(detailLookup.mock.calls.map(([target]) => target.lcscCode).sort()).toEqual(['C1001', 'C7593', 'C8734']);
     expect(priceLookup.mock.calls.map(([code]) => code).sort()).toEqual(['C7593', 'C8734']);
 
@@ -402,6 +405,8 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
     expect(applyCostBasisUpdates).toHaveBeenCalledTimes(1);
     const updates = applyCostBasisUpdates.mock.calls[0][0] as unknown as Array<{ itemId: string; unitCost: number }>;
     expect(updates).toEqual([{ itemId: 'item-c7593', unitCost: 0.38 }]);
+    // 两个条目的价格查询都已实际发起（第二个触发 418 后停止），因此都标记为已尝试。
+    expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593', 'item-c8734']);
   });
 
   it('开始前已取消则不查询资料与价格', async () => {
@@ -436,6 +441,7 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
     expect(priceLookup).not.toHaveBeenCalled();
     expect(updateItemMetadataBatch).not.toHaveBeenCalled();
     expect(applyCostBasisUpdates).not.toHaveBeenCalled();
+    expect(result.attemptedItemIds).toEqual([]);
   });
 
   it('并发查询时一个编号触发限流，其他编号完成的进度不会覆盖等待提示', async () => {
@@ -499,5 +505,151 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
     expect(applyCostBasisUpdates).toHaveBeenCalledTimes(1);
     const updates = applyCostBasisUpdates.mock.calls[0][0] as unknown as Array<{ itemId: string; unitCost: number }>;
     expect(updates).toEqual([{ itemId: 'item-c7593', unitCost: 0.38 }]);
+    expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593', 'item-c8734']);
+  });
+});
+
+describe('库存立创信息补全：中断后仅标记实际处理过的条目', () => {
+  it('资料查询被中断时只标记已发起查询的条目，未轮到的条目保留待重试', async () => {
+    const items: Item[] = [
+      makeItem({ id: 'm1', lcscCode: 'C2001', imageUrl: '', unitCost: 1 }),
+      makeItem({ id: 'm2', lcscCode: 'C2002', imageUrl: '', unitCost: 1 }),
+      makeItem({ id: 'm3', lcscCode: 'C2003', imageUrl: '', unitCost: 1 })
+    ];
+    let stop = false;
+    const detailLookup = vi.fn(async (target: { lcscCode?: string }) => {
+      if (target.lcscCode === 'C2001') stop = true;
+      return makeProduct({
+        lcscCode: target.lcscCode,
+        imageUrl: `https://alimg.szlcsc.com/${target.lcscCode ?? 'x'}.jpg`
+      });
+    });
+    const priceLookup = vi.fn();
+    const updateItemMetadataBatch = vi.fn(async (updates: Array<{ itemId: string }>) => ({
+      updated: updates.length,
+      unchanged: 0,
+      items: []
+    }));
+    const applyCostBasisUpdates = vi.fn();
+    const repository = {
+      updateItemMetadataBatch,
+      applyCostBasisUpdates
+    } as unknown as Pick<InventoryRepository, 'updateItemMetadataBatch' | 'applyCostBasisUpdates'>;
+
+    const result = await enrichInventoryLcscInfo({
+      repository,
+      items,
+      importPrice: true,
+      concurrency: 1,
+      detailLookup,
+      priceLookup,
+      shouldStop: () => stop
+    });
+
+    expect(result).toMatchObject({
+      metadataCandidates: 3,
+      metadataUpdated: 1,
+      metadataMissing: 2,
+      priceCandidates: 0,
+      priceSkippedExisting: 3,
+      stopped: true
+    });
+    expect(result.attemptedItemIds).toEqual(['m1']);
+    expect(detailLookup).toHaveBeenCalledTimes(1);
+    expect(detailLookup.mock.calls[0][0]).toMatchObject({ lcscCode: 'C2001' });
+    expect(updateItemMetadataBatch).toHaveBeenCalledTimes(1);
+    expect(priceLookup).not.toHaveBeenCalled();
+  });
+
+  it('价格查询在中途被中断时只标记已查询的条目，未查询的条目可继续重试', async () => {
+    const items: Item[] = [
+      makeItem({ id: 'p1', lcscCode: 'C3001', stock: 10, unitCost: 0 }),
+      makeItem({ id: 'p2', lcscCode: 'C3002', stock: 10, unitCost: 0 }),
+      makeItem({ id: 'p3', lcscCode: 'C3003', stock: 10, unitCost: 0 })
+    ];
+    let stop = false;
+    const priceLookup = vi.fn(async (code: string) => {
+      if (code === 'C3001') stop = true;
+      return makeProduct({ lcscCode: code });
+    });
+    const applyCostBasisUpdates = vi.fn(async (updates: Array<{ itemId: string; unitCost: number }>) => ({
+      updated: updates.length,
+      skipped: 0,
+      operation: null,
+      movements: []
+    }));
+    const portfolio = {
+      updateItemMetadataBatch: vi.fn(),
+      applyCostBasisUpdates
+    } as unknown as Pick<InventoryRepository, 'updateItemMetadataBatch' | 'applyCostBasisUpdates'>;
+
+    const result = await enrichInventoryLcscInfo({
+      repository: portfolio,
+      items,
+      importPrice: true,
+      priceLookup,
+      priceConcurrency: 1,
+      shouldStop: () => stop
+    });
+
+    expect(result).toMatchObject({
+      metadataCandidates: 0,
+      priceCandidates: 3,
+      priceUpdated: 1,
+      priceMissing: 2,
+      stopped: true
+    });
+    expect(result.attemptedItemIds).toEqual(['p1']);
+    expect(priceLookup).toHaveBeenCalledTimes(1);
+    const updates = applyCostBasisUpdates.mock.calls[0][0] as unknown as Array<{ itemId: string }>;
+    expect(updates).toEqual([{ itemId: 'p1', unitCost: 0.38 }]);
+  });
+
+  it('资料阶段后因中断未执行价格阶段时，不把该条目视为已处理', async () => {
+    const items: Item[] = [
+      makeItem({ id: 'both1', lcscCode: 'C4001', imageUrl: '', stock: 10, unitCost: 0 }),
+      makeItem({ id: 'both2', lcscCode: 'C4002', imageUrl: '', stock: 10, unitCost: 0 })
+    ];
+    let stop = false;
+    const detailLookup = vi.fn(async (target: { lcscCode?: string }) => {
+      if (target.lcscCode === 'C4001') stop = true;
+      return makeProduct({
+        lcscCode: target.lcscCode,
+        imageUrl: `https://alimg.szlcsc.com/${target.lcscCode ?? 'x'}.jpg`
+      });
+    });
+    const priceLookup = vi.fn();
+    const updateItemMetadataBatch = vi.fn(async (updates: Array<{ itemId: string }>) => ({
+      updated: updates.length,
+      unchanged: 0,
+      items: []
+    }));
+    const applyCostBasisUpdates = vi.fn();
+    const repository = {
+      updateItemMetadataBatch,
+      applyCostBasisUpdates
+    } as unknown as Pick<InventoryRepository, 'updateItemMetadataBatch' | 'applyCostBasisUpdates'>;
+
+    const result = await enrichInventoryLcscInfo({
+      repository,
+      items,
+      importPrice: true,
+      concurrency: 1,
+      detailLookup,
+      priceLookup,
+      shouldStop: () => stop
+    });
+
+    expect(result).toMatchObject({
+      metadataCandidates: 2,
+      metadataUpdated: 1,
+      priceCandidates: 2,
+      priceUpdated: 0,
+      stopped: true
+    });
+    // 两个条目都还缺少价格阶段的处理，因此都不应被标记为已处理。
+    expect(result.attemptedItemIds).toEqual([]);
+    expect(priceLookup).not.toHaveBeenCalled();
+    expect(applyCostBasisUpdates).not.toHaveBeenCalled();
   });
 });
