@@ -11,7 +11,9 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 
-export const DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS = 45 * 60 * 1000;
+// GitHub 托管 runner 到 Gitee 的持续上传吞吐可能低至约 20 KB/s，100 MiB 附件需预留约 90 分钟；
+// 总超时设为 2 小时，避免大文件在即将完成时被误判超时，同时仍低于 Actions 作业 6 小时上限。
+export const DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS = 120 * 60 * 1000;
 export const DEFAULT_UPLOAD_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 
