@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { describeUploadError, uploadMultipartFile } from '../../scripts/lib/gitee-upload.mjs';
+import { describeUploadError, runWithConcurrency, uploadMultipartFile } from '../../scripts/lib/gitee-upload.mjs';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -131,5 +131,24 @@ describe('Gitee 附件上传（流式 multipart）', () => {
     expect(text).toContain('UND_ERR_HEADERS_TIMEOUT');
     expect(describeUploadError(new Error('上传附件失败（HTTP 401）'))).toBe('上传附件失败（HTTP 401）');
     expect(describeUploadError(null)).toBe('未知网络错误');
+  });
+
+  it('runWithConcurrency 按并发上限处理全部条目', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const seen: number[] = [];
+    await runWithConcurrency([0, 1, 2, 3, 4, 5, 6], 3, async (item) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      seen.push(item);
+      active -= 1;
+    });
+    expect(maxActive).toBe(3);
+    expect(seen.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    const empty: number[] = [];
+    await runWithConcurrency(empty, 3, async () => {
+      throw new Error('should not run');
+    });
   });
 });

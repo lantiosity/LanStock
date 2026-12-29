@@ -24,3 +24,8 @@ export interface MultipartUploadResult {
 
 export function describeUploadError(error: unknown): string;
 export function uploadMultipartFile(options: MultipartUploadOptions): Promise<MultipartUploadResult>;
+export function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void>;

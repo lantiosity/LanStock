@@ -42,6 +42,23 @@ export function describeUploadError(error) {
   return [...new Set(parts)].join('：') || '未知网络错误';
 }
 
+/** 以固定并发度执行异步任务；全部完成或被 Promise.all 中断。 */
+export async function runWithConcurrency(items, limit, worker) {
+  if (!Array.isArray(items)) throw new TypeError('items 必须为数组');
+  const workerCount = Math.min(items.length, Math.max(1, Math.floor(Number(limit) || 1)));
+  if (workerCount === 0) return;
+  let nextIndex = 0;
+  const runners = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const current = nextIndex;
+      nextIndex += 1;
+      if (current >= items.length) return;
+      await worker(items[current], current);
+    }
+  });
+  await Promise.all(runners);
+}
+
 function sanitizeFileName(fileName) {
   return String(fileName).replace(/[\r\n"\\]/g, '_');
 }

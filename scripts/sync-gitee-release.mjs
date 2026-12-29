@@ -23,6 +23,7 @@ import {
   DEFAULT_UPLOAD_IDLE_TIMEOUT_MS,
   DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS,
   describeUploadError,
+  runWithConcurrency,
   uploadMultipartFile
 } from './lib/gitee-upload.mjs';
 
@@ -37,6 +38,7 @@ const METADATA_ASSETS = new Set(['SHA256SUMS.txt', 'manifest.json']);
 const MAX_UPLOAD_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 5_000;
 const SETTLE_CHECK_DELAY_MS = 2_000;
+const DEFAULT_UPLOAD_CONCURRENCY = 4;
 
 function printHelp() {
   console.log(
@@ -51,6 +53,7 @@ function printHelp() {
       '  --dry-run              仅显示同步计划，不创建 / 修改 Gitee 发行版或上传附件',
       '',
       '令牌：优先 GITEE_TOKEN；否则尝试读取本机 gitee.com 的 Git 凭据。',
+      `环境变量 GITEE_UPLOAD_CONCURRENCY：同时上传的附件数，默认 ${DEFAULT_UPLOAD_CONCURRENCY}（范围 1–6）。`,
       '限制：Gitee 单附件 100 MB，按实际大小筛选；超限资产（通常为 Windows 完整包）自动跳过并在发行版说明中提示，',
       '      Linux 完整包、OTA 增量包与 Android APK 在不超过上限时可上传 Gitee。'
     ].join('\n')
@@ -95,6 +98,12 @@ function parseArgs(argv) {
 
 function formatMB(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function resolveUploadConcurrency() {
+  const raw = Number(process.env.GITEE_UPLOAD_CONCURRENCY);
+  if (!Number.isInteger(raw) || raw < 1 || raw > 6) return DEFAULT_UPLOAD_CONCURRENCY;
+  return raw;
 }
 
 function resolveGiteeToken() {
@@ -492,7 +501,7 @@ async function main() {
   console.log(`Gitee 发行版已准备：https://gitee.com/${args.giteeRepo}/releases/tag/${encodeURIComponent(args.tag)}`);
 
   let attachments = await listGiteeAttachments(args, token, release.id);
-  let uploadedCount = 0;
+  const pendingUploads = [];
   for (const asset of uploadable) {
     const existing = attachments.find((attachment) => attachment && attachment.name === asset.name);
     if (existing) {
@@ -508,9 +517,32 @@ async function main() {
       console.warn(`  ? 缺少本地文件且无 GitHub 下载地址，跳过 ${asset.name}`);
       continue;
     }
-    await uploadAttachmentWithRecovery(args, token, release, asset, localPath);
-    uploadedCount += 1;
-    console.log(`  + 已上传 ${asset.name}（${formatMB(asset.size)}）`);
+    pendingUploads.push({ asset, localPath });
+  }
+
+  let uploadedCount = 0;
+  const failures = [];
+  const concurrency = resolveUploadConcurrency();
+  if (pendingUploads.length > 0) {
+    console.log(`待上传 ${pendingUploads.length} 个附件，并发数 ${Math.min(concurrency, pendingUploads.length)}。`);
+  }
+  await runWithConcurrency(pendingUploads, concurrency, async ({ asset, localPath }) => {
+    try {
+      await uploadAttachmentWithRecovery(args, token, release, asset, localPath);
+      uploadedCount += 1;
+      console.log(`  + 已上传 ${asset.name}（${formatMB(asset.size)}）`);
+    } catch (error) {
+      failures.push({ asset, error });
+      console.error(`  ! 上传失败 ${asset.name}：${describeUploadError(error)}`);
+    }
+  });
+  if (failures.length > 0) {
+    failures.sort((a, b) => a.asset.name.localeCompare(b.asset.name));
+    throw new Error(
+      `仍有 ${failures.length} 个附件上传失败：${failures
+        .map(({ asset, error }) => `${asset.name}（${describeUploadError(error)}）`)
+        .join('；')}`
+    );
   }
 
   attachments = await listGiteeAttachments(args, token, release.id);
