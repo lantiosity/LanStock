@@ -65,7 +65,7 @@ export const CONTENT_SECURITY_POLICY = [
 /** 路由实际依赖的立创服务能力（可注入真实服务或测试桩）。 */
 export type LcscRouteService = Pick<
   LcscService,
-  'searchLcsc' | 'getLcscProduct' | 'getLcscDetail' | 'getLcscItem'
+  'searchLcsc' | 'getLcscProduct' | 'getLcscDetail' | 'getLcscItem' | 'getLcscPrice'
 >;
 
 export interface CreateAppOptions {
@@ -403,6 +403,21 @@ export function createApp(options: CreateAppOptions = {}): Express {
       const rawCode = req.params.code;
       const code = Array.isArray(rawCode) ? (rawCode[0] ?? '') : rawCode;
       const item = await lcsc.getLcscDetail(code);
+      if (!item) {
+        sendError(res, 404, 'NOT_FOUND', '未找到该立创编号');
+        return;
+      }
+      const body: LcscProductResponse = { item };
+      res.json(body);
+    })
+  );
+
+  app.get(
+    '/api/lcsc/price/:code',
+    wrap(async (req, res) => {
+      const rawCode = req.params.code;
+      const code = Array.isArray(rawCode) ? (rawCode[0] ?? '') : rawCode;
+      const item = await lcsc.getLcscPrice(code);
       if (!item) {
         sendError(res, 404, 'NOT_FOUND', '未找到该立创编号');
         return;

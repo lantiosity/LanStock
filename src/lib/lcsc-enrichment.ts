@@ -6,6 +6,7 @@ import {
   lookupLcsc,
   lookupLcscDetail,
   lookupLcscItem,
+  lookupLcscPrice,
   priceForQuantity
 } from './lcsc';
 import { cleanLine, cleanText, normCode, roundCost } from './normalize';
@@ -66,7 +67,7 @@ export type LcscPriceLookupOptions = {
   lookup?: LcscLookup;
   concurrency?: number;
   onProgress?: (done: number, total: number) => void;
-  /** 立创搜索接口触发限流后的等待时长；默认 55 秒。 */
+  /** 立创价格接口（回退搜索接口时）触发限流后的等待时长；默认 55 秒。 */
   cooldownMs?: number;
   /** 连续限流轮次超过该值后放弃剩余价格查询；默认 8。 */
   maxBlockedRounds?: number;
@@ -105,7 +106,7 @@ export type InventoryEnrichmentOptions = {
   lookup?: LcscLookup;
   /** 主图 / 完整参数查询（生产默认走立创移动端商品详情接口）。 */
   detailLookup?: LcscDetailLookup;
-  /** 价格阶梯查询（生产默认走立创搜索接口）。 */
+  /** 价格阶梯查询（生产默认走 query/product 快速价格接口，异常时服务端回退搜索接口）。 */
   priceLookup?: LcscLookup;
   concurrency?: number;
   onProgress?: (done: number, total: number) => void;
@@ -462,8 +463,8 @@ export async function lookupLcscPrices(
   const failed: string[] = [];
   if (total === 0) return { products, notFound, failed, total, stopped: false };
 
-  const lookup = options.lookup ?? lookupLcsc;
-  const concurrency = Math.min(8, Math.max(1, Math.floor(options.concurrency ?? 2)));
+  const lookup = options.lookup ?? lookupLcscPrice;
+  const concurrency = Math.min(8, Math.max(1, Math.floor(options.concurrency ?? 4)));
   const cooldownMs = Math.max(0, options.cooldownMs ?? 55_000);
   const maxBlockedRounds = Math.max(1, Math.floor(options.maxBlockedRounds ?? 8));
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -581,7 +582,7 @@ export async function enrichInventoryRows(
   let priceMissingRows = 0;
 
   if (importPrice) {
-    const priceLookup = options.priceLookup ?? legacyLookup ?? lookupLcsc;
+    const priceLookup = options.priceLookup ?? legacyLookup ?? lookupLcscPrice;
     const codesNeedingPrice: string[] = [];
     const seen = new Set<string>();
     for (let i = 0; i < rows.length; i += 1) {
@@ -601,7 +602,7 @@ export async function enrichInventoryRows(
       options.onPriceProgress?.(0, codesNeedingPrice.length);
       const priceResult = await lookupLcscPrices(codesNeedingPrice, {
         lookup: priceLookup,
-        concurrency: options.priceConcurrency ?? 2,
+        concurrency: options.priceConcurrency ?? 4,
         onProgress: options.onPriceProgress,
         cooldownMs: options.priceCooldownMs,
         maxBlockedRounds: options.priceMaxBlockedRounds,

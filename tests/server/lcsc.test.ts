@@ -4,11 +4,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   LcscError,
+  LCEDA_SEARCH_URL,
+  LCSC_QUERY_PRODUCT_URL,
   clearLcscCache,
   createLcscService,
   extractNextData,
+  getLcscPrice,
   getLcscProduct,
+  mapQueryProduct,
   mapLcscRecord,
+  parseQueryProductResponse,
   parseLcscSearchData,
   searchLcsc,
   type LcscFetchLike,
@@ -1152,5 +1157,223 @@ describe('getLcscProduct：编号校验与精确匹配', () => {
     expect(error.code).toBe('LCSC_UPSTREAM');
     expect(error.message).toContain('HTTP 502');
     expect(calls).toHaveLength(2);
+  });
+});
+
+describe('立创 query/product 快速价格接口', () => {
+  function makeProductVO(overrides: AnyRecord = {}): AnyRecord {
+    return {
+      productId: '8070',
+      productCode: 'C7593',
+      productModel: 'NE555DR',
+      productName: '精密定时器',
+      productType: '555定时器/计时器',
+      productGradePlateName: 'TI(德州仪器)',
+      encapsulationModel: 'SOIC-8',
+      productUnit: '个',
+      productMinEncapsulationNumber: 2500,
+      productMinEncapsulationUnit: '圆盘',
+      convesionRatio: 5,
+      theRatio: 5,
+      minBuyNumber: 1,
+      stockNumber: 183144,
+      hasStockNow: 'yes',
+      remark: '精密定时器 NE555',
+      bigImageUrl: 'https://alimg.szlcsc.com/upload/public/product/source/ne555.jpg',
+      pdfFileDetailVO: null,
+      fileTypeVOList: [
+        {
+          fileType: 'pdf_property',
+          detailVOList: [{ fileUrl: '/upload/public/pdf/source/ne555.pdf', fileName: 'ne555.pdf' }]
+        }
+      ],
+      productPriceList: [
+        { startPurchasedNumber: 10, endPurchasedNumber: 29, productPrice: 0.5403 },
+        { startPurchasedNumber: 1, endPurchasedNumber: 9, productPrice: 0.6755 },
+        { startPurchasedNumber: 30, endPurchasedNumber: -1, productPrice: 0.4708 }
+      ],
+      ...overrides
+    };
+  }
+
+  function queryResponse(productVO: AnyRecord | null = makeProductVO()): AnyRecord {
+    return {
+      code: 200,
+      msg: null,
+      result: { searchResult: { productRecordList: productVO ? [{ productVO }] : [] } }
+    };
+  }
+
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  }
+
+  it('按包装倍数换算阶梯价起止数量为“个”，价格本身不变并映射资料', () => {
+    const product = mapQueryProduct(makeProductVO());
+    expect(product).not.toBeNull();
+    expect(product).toMatchObject({
+      lcscCode: 'C7593',
+      mpn: 'NE555DR',
+      brand: 'TI(德州仪器)',
+      pkg: 'SOIC-8',
+      category: '555定时器/计时器',
+      stock: 183144,
+      price: 0.6755,
+      minBuy: 5,
+      moq: 5,
+      unit: '个',
+      stockStatus: 'yes',
+      productUrl: 'https://item.szlcsc.com/8070.html',
+      imageUrl: 'https://alimg.szlcsc.com/upload/public/product/middle/ne555.jpg',
+      datasheetUrl: 'https://atta.szlcsc.com/upload/public/pdf/source/ne555.pdf',
+      minPackageQty: 2500,
+      minPackageUnit: '圆盘',
+      supplier: '立创商城'
+    });
+    expect(product!.priceTiers).toEqual([
+      { start: 5, end: 45, price: 0.6755 },
+      { start: 50, end: 145, price: 0.5403 },
+      { start: 150, end: -1, price: 0.4708 }
+    ]);
+
+    // convesionRatio 缺失时回退 theRatio；spNumber/epNumber/thePrice 同义字段兼容。
+    const alt = mapQueryProduct(
+      makeProductVO({
+        convesionRatio: null,
+        theRatio: 100,
+        minBuyNumber: 2,
+        productPriceList: [{ spNumber: 1, epNumber: 9, thePrice: 0.01 }]
+      })
+    )!;
+    expect(alt.minBuy).toBe(200);
+    expect(alt.priceTiers).toEqual([{ start: 100, end: 900, price: 0.01 }]);
+    expect(alt.price).toBe(0.01);
+  });
+
+  it('仅接受编号完全匹配的记录，忽略无效档位；空结果或非 200 响应按规则处理', () => {
+    expect(mapQueryProduct(makeProductVO({ productCode: 'C999999' }), 'C7593')).toBeNull();
+    const filtered = mapQueryProduct(
+      makeProductVO({
+        productPriceList: [
+          { startPurchasedNumber: 1, endPurchasedNumber: 9, productPrice: 0.5 },
+          { startPurchasedNumber: null, productPrice: 0.4 },
+          { startPurchasedNumber: 10, endPurchasedNumber: 20, productPrice: -1 },
+          { startPurchasedNumber: 10, endPurchasedNumber: 20, productPrice: 'bad' }
+        ]
+      })
+    )!;
+    expect(filtered.priceTiers).toEqual([{ start: 5, end: 45, price: 0.5 }]);
+
+    const wrapped = parseQueryProductResponse(queryResponse(), 'C7593');
+    expect(wrapped?.priceTiers).toHaveLength(3);
+    expect(parseQueryProductResponse(queryResponse(), 'C8734')).toBeNull();
+    expect(parseQueryProductResponse({ code: 200, result: { searchResult: { productRecordList: [] } } }, 'C8734')).toBeNull();
+    expect(parseQueryProductResponse({ code: 200, result: {} }, 'C8734')).toBeNull();
+    expect(catchSyncLcscError(() => parseQueryProductResponse(null))).toMatchObject({ status: 502, code: 'LCSC_UPSTREAM' });
+    expect(catchSyncLcscError(() => parseQueryProductResponse({ code: 500, msg: 'busy' }))).toMatchObject({
+      status: 502,
+      code: 'LCSC_UPSTREAM'
+    });
+    // 直接传入 productVO 也可解析
+    expect(parseQueryProductResponse(makeProductVO(), 'C7593')?.lcscCode).toBe('C7593');
+  });
+
+  it('查询使用 query/product POST 请求、缓存与并发单飞，非法编号不发起请求', async () => {
+    let now = 1_000_000;
+    const { impl, calls } = makeFetch(async () => jsonResponse(queryResponse()));
+    const service = createLcscService({ fetchImpl: impl, now: () => now, cacheTtlMs: 60_000 });
+
+    const [first, second] = await Promise.all([service.getLcscPrice('c7593'), service.getLcscPrice('C7593')]);
+    expect(first?.priceTiers).toHaveLength(3);
+    expect(second?.lcscCode).toBe('C7593');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(LCSC_QUERY_PRODUCT_URL);
+    expect(calls[0].init).toMatchObject({ method: 'POST' });
+    const headers = headersOf(calls[0].init);
+    expect(headers.origin).toBe('https://so.szlcsc.com');
+    expect(headers.referer).toBe('https://so.szlcsc.com/global.html?k=C7593');
+    expect(headers['content-type']).toBe('application/json');
+    const body = JSON.parse(String(calls[0].init?.body)) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      currentPage: 1,
+      keyword: 'C7593',
+      spotFilter: 1,
+      discountFilter: 1,
+      hasDataFile: false
+    });
+
+    // 缓存命中
+    await service.getLcscPrice('C7593');
+    expect(calls).toHaveLength(1);
+    // 过期后重新请求
+    now += 60_001;
+    await service.getLcscPrice('C7593');
+    expect(calls).toHaveLength(2);
+
+    const error = await catchAsyncLcscError(() => service.getLcscPrice('NOT-A-CODE'));
+    expect(error.status).toBe(400);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('快速接口异常或返回非 200 时回退旧搜索接口，并保留限流错误供客户端冷却', async () => {
+    const lcedaBody = {
+      code: 200,
+      ok: true,
+      result: {
+        total: 1,
+        productList: [
+          {
+            code: 'C8734',
+            model: 'STM32F103C8T6',
+            brandName: 'ST(意法半导体)',
+            catalogName: '单片机(MCU/MPU/SOC)',
+            standard: 'LQFP-48(7x7)',
+            stockNumber: '87',
+            splitRatio: 1,
+            priceList: [{ startNumber: 10, endNumber: -1, price: 7.8 }]
+          }
+        ]
+      }
+    };
+    const { impl, calls } = makeFetch(async (url) => {
+      if (url === LCSC_QUERY_PRODUCT_URL) return jsonResponse({ error: 'bad gateway' }, 502);
+      if (url === LCEDA_SEARCH_URL) return jsonResponse(lcedaBody);
+      return jsonResponse({}, 404);
+    });
+    const service = createLcscService({ fetchImpl: impl });
+    const fallback = await service.getLcscPrice('C8734');
+    expect(fallback).toMatchObject({ lcscCode: 'C8734', mpn: 'STM32F103C8T6' });
+    expect(fallback?.priceTiers).toEqual([{ start: 10, end: -1, price: 7.8 }]);
+    expect(calls.map((call) => call.url)).toEqual([LCSC_QUERY_PRODUCT_URL, LCEDA_SEARCH_URL]);
+
+    // 快速接口与旧搜索均限流时抛出旧搜索的 418 错误
+    const rateLimit = makeFetch(async (url) => {
+      if (url === LCSC_QUERY_PRODUCT_URL) return jsonResponse({ error: 'waf' }, 418);
+      return htmlResponse('<html><title>访问被拦截！</title>CloudWAF</html>', 418);
+    });
+    const limited = createLcscService({ fetchImpl: rateLimit.impl });
+    const error = await catchAsyncLcscError(() => limited.getLcscPrice('C8734'));
+    expect(error.status).toBe(502);
+    expect(error.message).toContain('HTTP 418');
+
+    // 快速接口限流且旧搜索返回普通错误时，保留快速接口的 418 信息
+    const primary418 = makeFetch(async (url) => {
+      if (url === LCSC_QUERY_PRODUCT_URL) return jsonResponse({ error: 'waf' }, 418);
+      return htmlResponse('server error', 500);
+    });
+    const primaryLimited = createLcscService({ fetchImpl: primary418.impl });
+    const primaryError = await catchAsyncLcscError(() => primaryLimited.getLcscPrice('C8734'));
+    expect(primaryError.message).toContain('HTTP 418');
+  });
+
+  it('模块级 getLcscPrice 使用共享缓存，未命中精确编号返回 null', async () => {
+    clearLcscCache();
+    const { impl, calls } = makeFetch(async () => jsonResponse(queryResponse(makeProductVO({ productCode: 'C1001' }))));
+    const missing = await getLcscPrice('C9999', { fetchImpl: impl });
+    expect(missing).toBeNull();
+    await getLcscPrice('C1001', { fetchImpl: impl });
+    await getLcscPrice('C1001', { fetchImpl: impl });
+    expect(calls).toHaveLength(2);
+    clearLcscCache();
   });
 });

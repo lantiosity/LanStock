@@ -60,6 +60,22 @@ export async function lookupLcsc(
   return res.item ?? null;
 }
 
+/**
+ * 快速查询立创人民币阶梯价：走 query/product 专用价格接口（按“个”换算数量档位）。
+ * 未找到返回 null；接口异常时由服务端回退旧搜索接口，客户端继续处理限流冷却。
+ */
+export async function lookupLcscPrice(
+  code: string,
+  options: { timeoutMs?: number } = {}
+): Promise<LcscProduct | null> {
+  const clean = code.trim().toUpperCase();
+  if (!/^C\d{3,}$/.test(clean)) return null;
+  return lookupLcscMetadataPath(
+    `/api/lcsc/price/${encodeURIComponent(clean)}`,
+    options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 15_000
+  );
+}
+
 /** 从立创商品链接中提取 item.szlcsc.com 的数字商品 ID。 */
 export function lcscItemIdFromUrl(value: string): string {
   try {

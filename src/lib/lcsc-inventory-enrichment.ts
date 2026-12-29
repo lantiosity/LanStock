@@ -230,7 +230,7 @@ export async function enrichInventoryLcscInfo(
     emit('price');
     const priceResult = await lookupLcscPrices(codes, {
       lookup: options.priceLookup,
-      concurrency: options.priceConcurrency ?? 2,
+      concurrency: options.priceConcurrency ?? 4,
       shouldStop,
       cooldownMs: options.priceCooldownMs,
       maxBlockedRounds: options.priceMaxBlockedRounds,

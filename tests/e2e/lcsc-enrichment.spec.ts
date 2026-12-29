@@ -56,7 +56,7 @@ async function mockLcscProduct(
 ) {
   await mockImages(page);
   await page.route(
-    /\/api\/lcsc\/(product|detail|item)\//,
+    /\/api\/lcsc\/(product|detail|item|price)\//,
     async (route) => {
       if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
       const pathname = new URL(route.request().url()).pathname;
@@ -170,7 +170,7 @@ test.describe('立创主图、参数补全与图标偏好', () => {
   });
 
   test('库存导入勾选“从立创商城导入价格”时仅为零单价行按数量匹配阶梯价，已有非 0 价格保留原价', async ({ page }) => {
-    // 模拟真实生产路径：详情接口不含人民币阶梯价，价格需另查搜索接口。
+    // 模拟真实生产路径：详情接口不含人民币阶梯价，价格由快速价格接口在库存保存后后台补全。
     await mockLcscProduct(page, makeProduct(), 300, { ...makeProduct(), price: 0, priceTiers: [] });
     const csvPath = test.info().outputPath('inventory-price.csv');
     await fs.writeFile(
@@ -197,7 +197,9 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await page.getByRole('button', { name: /确认合并累加库存（5 行）/ }).click();
     const modal = page.locator('.modal-content');
     await expect(modal).toContainText('已勾选“从立创商城导入价格”');
-    await expect(modal).toContainText('仅对库存单价为 0 的行按导入数量匹配立创阶梯价写入库存单价');
+    await expect(modal).toContainText(
+      '库存会先保存；随后仅对库存单价为 0 的条目在后台按当前库存数量匹配立创阶梯价'
+    );
     await expect(modal).toContainText('已有非 0 单价');
     await modal.locator('.modal-foot .btn-primary').click();
     await expect(page.locator('.import-enrich-progress')).toContainText('正在从立创商城补全主图与参数');
@@ -206,7 +208,14 @@ test.describe('立创主图、参数补全与图标偏好', () => {
 
     const success = page.locator('.inline-alert.tone-success');
     await expect(success).toContainText('立创资料：补全 3 行（1/2 个编号）');
-    await expect(success).toContainText('按立创阶梯价写入 2 行单价，2 行保留原价');
+    await expect(success).toContainText(
+      '立创价格：库存已保存，正在后台为 3 个零单价条目补全阶梯价，可继续操作或切换页面。'
+    );
+    const priceToast = page.locator('.toast', { hasText: '立创价格后台补全完成' });
+    await expect(priceToast.locator('.toast-desc')).toContainText('已为 2 个零价格条目写入立创阶梯价', {
+      timeout: 15_000
+    });
+    await expect(priceToast.locator('.toast-desc')).toContainText('另有 1 个条目未获取到价格，已保留原价');
 
     await page.goto('/inventory');
     const search = page.locator('.inventory-filters .filter-search input');
@@ -232,52 +241,76 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await expect(page.locator('.inventory-row .item-glyph img')).toHaveCount(0);
   });
 
-  test('立创价格接口限流时显示等待提示，可跳过剩余价格并保留原价完成导入', async ({ page }) => {
-    await mockLcscProduct(page, makeProduct(), 0, { ...makeProduct(), price: 0, priceTiers: [] });
-    await page.route('**/api/lcsc/product/C7593', (route) =>
-      route.fulfill({
-        status: 502,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          error: {
-            code: 'LCSC_UPSTREAM',
-            message: '立创商城返回异常响应（HTTP 418），请稍后重试'
-          }
-        })
-      })
-    );
-    const csvPath = test.info().outputPath('inventory-price-skip.csv');
+  test('库存导入先保存，不等待价格；切换页面或刷新后仍保留库存，随后后台补全价格', async ({ page }) => {
+    test.setTimeout(90_000);
+    const product = makeProduct();
+    await mockImages(page);
+    await page.route('**/api/lcsc/detail/C7593', (route) => fulfillJson(route, { item: product }));
+    let priceRequests = 0;
+    let releasePrice!: () => void;
+    const priceGate = new Promise<void>((resolve) => {
+      releasePrice = resolve;
+    });
+    await page.route('**/api/lcsc/price/C7593', async (route) => {
+      priceRequests += 1;
+      await priceGate;
+      try {
+        await fulfillJson(route, { item: product });
+      } catch {
+        // 刷新页面时旧请求会被浏览器中止，忽略已失效路由的响应失败。
+      }
+    });
+    const csvPath = test.info().outputPath('inventory-price-background.csv');
     await fs.writeFile(
       csvPath,
-      ['立创编号,型号,库存数量,库存单价(¥),库位', 'C7593,NE555DR,10,0,SKIP-01'].join('\n'),
+      [
+        '立创编号,型号,库存数量,库存单价(¥),库位',
+        'C7593,NE555DR,10,0,SAFE-01',
+        'C7593,NE555DR,10,0,SAFE-02'
+      ].join('\n'),
       'utf8'
     );
 
     await page.goto('/data');
     await page.locator('.import-card .file-drop input[type=file]').setInputFiles(csvPath);
-    await expect(page.locator('.import-preview-table tbody tr')).toHaveCount(1);
+    await expect(page.locator('.import-preview-table tbody tr')).toHaveCount(2);
     await page.locator('#import-lcsc-price').check();
-    await page.getByRole('button', { name: /确认合并累加库存（1 行）/ }).click();
+    await page.getByRole('button', { name: /确认合并累加库存（2 行）/ }).click();
     const modal = page.locator('.modal-content');
+    await expect(modal).toContainText('库存会先保存；随后仅对库存单价为 0 的条目在后台按当前库存数量匹配立创阶梯价');
     await modal.locator('.modal-foot .btn-primary').click();
 
-    const progress = page.locator('.import-enrich-progress');
-    await expect(progress).toContainText('立创价格接口限流，等待约', { timeout: 15_000 });
-    const skipButton = page.getByRole('button', { name: '跳过剩余价格' });
-    await expect(skipButton).toBeVisible();
-    await skipButton.click();
-    await expect(modal).toBeHidden({ timeout: 15_000 });
-
+    // 价格接口一直未返回，但导入应在补全资料后立即保存并关闭确认框，不等待价格。
+    await expect(modal).toBeHidden({ timeout: 10_000 });
     const success = page.locator('.inline-alert.tone-success');
-    await expect(success).toContainText('立创资料：补全 1 行（1/1 个编号）');
-    await expect(success).toContainText('按立创阶梯价写入 0 行单价，1 行保留原价');
+    await expect(success).toContainText('立创资料：补全 2 行（1/1 个编号）');
+    await expect(success).toContainText(
+      '立创价格：库存已保存，正在后台为 2 个零单价条目补全阶梯价，可继续操作或切换页面。'
+    );
+    await expect.poll(() => priceRequests, { timeout: 5_000 }).toBeGreaterThanOrEqual(1);
 
+    // 价格尚未返回时切换页面，库存已经存在且保持原单价 0。
     await page.goto('/inventory');
-    await page.locator('.inventory-filters .filter-search input').fill('C7593');
-    const row = page.locator('.inventory-row');
-    await expect(row).toHaveCount(1);
-    await expect(row).toContainText('¥0.00');
-    await expect(row.locator('.item-glyph img')).toHaveAttribute('src', DETAIL_IMAGE_URL);
+    const search = page.locator('.inventory-filters .filter-search input');
+    await search.fill('C7593');
+    await expect(page.locator('.inventory-row')).toHaveCount(2);
+    await expect(page.locator('.inventory-row', { hasText: 'SAFE-01' })).toContainText('¥0.00');
+    await expect(page.locator('.inventory-row', { hasText: 'SAFE-02' })).toContainText('¥0.00');
+
+    // 直接刷新页面（等价于彻底离开导入流程）：库存仍在，随后由启动后的后台任务补全价格。
+    await page.reload();
+    await expect(search).toBeVisible();
+    await search.fill('C7593');
+    await expect(page.locator('.inventory-row')).toHaveCount(2);
+    await expect(page.locator('.inventory-row', { hasText: 'SAFE-01' })).toContainText('¥0.00');
+    await expect(page.locator('.inventory-row', { hasText: 'SAFE-02' })).toContainText('¥0.00');
+    releasePrice();
+    await expect(page.locator('.inventory-row', { hasText: 'SAFE-01' })).toContainText('¥0.38', { timeout: 20_000 });
+    await expect(page.locator('.inventory-row', { hasText: 'SAFE-02' })).toContainText('¥0.38');
+    await expect(page.locator('.inventory-row', { hasText: 'SAFE-01' }).locator('.item-glyph img')).toHaveAttribute(
+      'src',
+      DETAIL_IMAGE_URL
+    );
   });
 
   test('手动入库提交时自动补全立创主图、参数、类目与缺失资料，且保留手填单价', async ({ page }) => {
@@ -437,7 +470,7 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     let phase: 'import' | 'background' = 'import';
     let detailCalls = 0;
     const priceCalls: string[] = [];
-    await page.route(/\/api\/lcsc\/(product|detail|item)\//, async (route) => {
+    await page.route(/\/api\/lcsc\/(product|detail|item|price)\//, async (route) => {
       const pathname = new URL(route.request().url()).pathname;
       const code = decodeURIComponent(pathname.split('/').pop() || '').toUpperCase();
       if (pathname.startsWith('/api/lcsc/detail/')) {
@@ -460,6 +493,9 @@ test.describe('立创主图、参数补全与图标偏好', () => {
             body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城暂时不可用' } })
           });
         }
+        return fulfillJson(route, { item: byCode[code] ?? null });
+      }
+      if (pathname.startsWith('/api/lcsc/price/')) {
         priceCalls.push(code);
         return fulfillJson(route, { item: byCode[code] ?? null });
       }
@@ -558,10 +594,11 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await mockImages(page);
     let phase: 'setup' | 'active' = 'setup';
     let setupDetailCalls = 0;
+    const setupProductCalls: string[] = [];
     const setupPriceCalls: string[] = [];
     const activeDetailCalls: string[] = [];
     const activePriceCalls: string[] = [];
-    await page.route(/\/api\/lcsc\/(product|detail|item)\//, async (route) => {
+    await page.route(/\/api\/lcsc\/(product|detail|item|price)\//, async (route) => {
       const pathname = new URL(route.request().url()).pathname;
       const code = decodeURIComponent(pathname.split('/').pop() || '').toUpperCase();
       const failure = () =>
@@ -584,6 +621,17 @@ test.describe('立创主图、参数补全与图标偏好', () => {
         return fulfillJson(route, { item: byCode[code] ?? null });
       }
       if (pathname.startsWith('/api/lcsc/product/')) {
+        if (phase === 'setup') {
+          setupProductCalls.push(code);
+          return route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城暂时不可用' } })
+          });
+        }
+        return fulfillJson(route, { item: byCode[code] ?? null });
+      }
+      if (pathname.startsWith('/api/lcsc/price/')) {
         if (phase === 'setup') {
           setupPriceCalls.push(code);
           return route.fulfill({
@@ -621,19 +669,13 @@ test.describe('立创主图、参数补全与图标偏好', () => {
       '立创资料：补全 0 行（0/3 个编号），3 个编号未查到或查询失败'
     );
 
-    // 等待后台空闲任务尝试一次并失败（本次会话不再重试这些条目），再切到主动补全。
+    // 等待后台空闲任务补资料与价格各尝试一次并失败（本次会话不再重试这些条目），再切到主动补全。
+    await expect
+      .poll(() => setupProductCalls.slice().sort(), { timeout: 20_000 })
+      .toEqual(['C1001', 'C1001', 'C7593', 'C7593', 'C8734', 'C8734']);
     await expect
       .poll(() => setupPriceCalls.slice().sort(), { timeout: 20_000 })
-      .toEqual([
-        'C1001',
-        'C1001',
-        'C7593',
-        'C7593',
-        'C7593',
-        'C8734',
-        'C8734',
-        'C8734'
-      ]);
+      .toEqual(['C7593', 'C8734']);
     expect(setupDetailCalls).toBe(6);
     await page.waitForTimeout(400);
     phase = 'active';

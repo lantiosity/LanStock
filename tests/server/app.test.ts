@@ -187,8 +187,15 @@ function makeFakeLcsc() {
     }
     return normalized === '9243' ? { ...SAMPLE_PRODUCT, price: 0, priceTiers: [] } : null;
   });
-  const service: LcscRouteService = { searchLcsc, getLcscProduct, getLcscDetail, getLcscItem };
-  return { service, searchLcsc, getLcscProduct, getLcscDetail, getLcscItem };
+  const getLcscPrice = vi.fn(async (code: string): Promise<LcscProduct | null> => {
+    const normalized = code.trim();
+    if (!/^C\d{3,}$/i.test(normalized)) {
+      throw new LcscError(400, 'BAD_REQUEST', '立创编号格式不正确，应为 C 开头加至少 3 位数字（如 C8734）');
+    }
+    return normalized.toUpperCase() === 'C8734' ? SAMPLE_PRODUCT : null;
+  });
+  const service: LcscRouteService = { searchLcsc, getLcscProduct, getLcscDetail, getLcscItem, getLcscPrice };
+  return { service, searchLcsc, getLcscProduct, getLcscDetail, getLcscItem, getLcscPrice };
 }
 
 const ACCOUNT: GitAccount = {
@@ -480,6 +487,39 @@ describe('GET /api/lcsc/product/:code', () => {
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({
       error: { code: 'LCSC_UPSTREAM', message: '请求立创商城超时，请稍后重试' }
+    });
+  });
+});
+
+describe('GET /api/lcsc/price/:code', () => {
+  it('命中时返回 200 {item}，并把路径参数传给 getLcscPrice', async () => {
+    const fake = makeFakeLcsc();
+    const { request } = await startApp({ lcsc: fake.service, git: makeFakeGit().service, staticDir: MISSING_STATIC_DIR });
+
+    const res = await request('/api/lcsc/price/C8734');
+
+    expect(res.status).toBe(200);
+    expect(fake.getLcscPrice).toHaveBeenCalledWith('C8734');
+    expect(await res.json()).toEqual({ item: SAMPLE_PRODUCT });
+  });
+
+  it('未找到返回 404，格式非法返回 400，上游错误映射 502', async () => {
+    const fake = makeFakeLcsc();
+    const { request } = await startApp({ lcsc: fake.service, git: makeFakeGit().service, staticDir: MISSING_STATIC_DIR });
+
+    const missing = await request('/api/lcsc/price/C999999');
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: { code: 'NOT_FOUND', message: '未找到该立创编号' } });
+
+    const invalid = await request('/api/lcsc/price/NOPE');
+    expect(invalid.status).toBe(400);
+    expect((await invalid.json()).error.code).toBe('BAD_REQUEST');
+
+    fake.getLcscPrice.mockRejectedValueOnce(new LcscError(502, 'LCSC_UPSTREAM', '立创商城返回异常响应（HTTP 418）'));
+    const failed = await request('/api/lcsc/price/C8734');
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({
+      error: { code: 'LCSC_UPSTREAM', message: '立创商城返回异常响应（HTTP 418）' }
     });
   });
 });

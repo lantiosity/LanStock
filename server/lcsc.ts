@@ -2,9 +2,12 @@
  * 立创商城公开数据代理。
  *
  * 默认数据源（recommended）：
- *   POST https://lceda.cn/api/eda/product/search
- *   表单参数 keyword / currPage / pageSize，返回人民币阶梯价、库存、封装、规格书链接等。
- *   该公开接口分页真实有效，且不会像搜索页那样被登录跳转拦截。
+ *   搜索 / 完整资料：POST https://lceda.cn/api/eda/product/search
+ *   表单参数 keyword / currPage / pageSize，返回库存、封装、规格书链接等；该接口突发约 20 次后限流。
+ *   阶梯价快速通道：POST https://so.szlcsc.com/query/product
+ *   返回 productVO（含人民币 productPriceList），批量并发查询快且目前未见同等限流；
+ *   数量档位按包装单位计价口径，需要乘以 convesionRatio 换算为“个”。
+ *   快速接口异常时价格查询会回退旧搜索接口。
  *
  * 兼容数据源（upstream: 'html'）：
  *   GET https://so.szlcsc.com/global.html?k={query}&page={page}
@@ -15,12 +18,16 @@ import type { LcscPriceTier, LcscProduct, LcscSearchResponse } from '../shared/c
 
 export const LCSC_SEARCH_URL = 'https://so.szlcsc.com/global.html';
 export const LCEDA_SEARCH_URL = 'https://lceda.cn/api/eda/product/search';
+export const LCSC_QUERY_PRODUCT_URL = 'https://so.szlcsc.com/query/product';
 /** 规格书等附件的基址：上游返回的相对路径（/upload/public/pdf/...）以此拼接 */
 export const LCSC_ATTACHMENT_BASE_URL = 'https://atta.szlcsc.com';
 export const LCSC_SUPPLIER = '立创商城';
 
 export const LCSC_CACHE_TTL_MS = 5 * 60 * 1000;
 export const LCSC_CACHE_MAX_ENTRIES = 100;
+/** 快速价格接口（query/product）缓存时长与容量，避免重复导入与后台补价重复回源。 */
+export const LCSC_PRICE_CACHE_TTL_MS = 5 * 60 * 1000;
+export const LCSC_PRICE_CACHE_MAX_ENTRIES = 1000;
 export const LCSC_FETCH_TIMEOUT_MS = 15_000;
 /** 商品详情（主图、参数等）变化较少，单独使用更长缓存。 */
 export const LCSC_DETAIL_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -79,6 +86,8 @@ export interface LcscService {
   getLcscDetail(code: string): Promise<LcscProduct | null>;
   /** 通过立创移动端商品接口按商品 ID 获取主图与完整规格参数。 */
   getLcscItem(id: string): Promise<LcscProduct | null>;
+  /** 快速价格查询（query/product 优先，异常时回退搜索接口），返回按“个”换算的阶梯价。 */
+  getLcscPrice(code: string): Promise<LcscProduct | null>;
   clearCache(): void;
 }
 
@@ -803,6 +812,53 @@ async function fetchMobileJson(
   });
 }
 
+/** 调用立创搜索页的 query/product 接口，返回原始 JSON（productVO 内含人民币阶梯价）。 */
+async function fetchQueryProductJson(
+  code: string,
+  fetchImpl: LcscFetchLike,
+  timeoutMs: number
+): Promise<unknown> {
+  return withTimeout(timeoutMs, fetchImpl, async (signal) => {
+    let response: Response;
+    try {
+      response = await fetchImpl(LCSC_QUERY_PRODUCT_URL, {
+        method: 'POST',
+        headers: {
+          'User-Agent': DESKTOP_USER_AGENT,
+          Accept: 'application/json, text/plain, */*',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+          'Content-Type': 'application/json',
+          Origin: 'https://so.szlcsc.com',
+          Referer: `https://so.szlcsc.com/global.html?k=${encodeURIComponent(code)}`
+        },
+        body: JSON.stringify({
+          currentPage: 1,
+          pageSize: 10,
+          keyword: code,
+          sortNumber: 0,
+          spotFilter: 1,
+          discountFilter: 1,
+          hasDataFile: false
+        }),
+        redirect: 'follow',
+        signal
+      });
+    } catch {
+      if (signal.aborted) throw timeoutError();
+      throw new LcscError(502, 'LCSC_UPSTREAM', '无法连接立创商城，请检查网络后重试');
+    }
+    if (!response.ok) {
+      throw new LcscError(502, 'LCSC_UPSTREAM', `立创商城返回异常响应（HTTP ${response.status}），请稍后重试`);
+    }
+    try {
+      return await response.json();
+    } catch {
+      if (signal.aborted) throw timeoutError();
+      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城返回了无法识别的数据，请稍后重试');
+    }
+  });
+}
+
 function mobileParams(result: Record<string, unknown>): Record<string, string> {
   const raw = result.param ?? result.paramList;
   if (Array.isArray(raw)) {
@@ -891,6 +947,100 @@ function mobileProductFromPayload(payload: Record<string, unknown>, fallbackId =
   return mapMobileLcscProduct(payload, fallbackId);
 }
 
+/* ------------------------------ 立创 query/product 快速价格 ------------------------------ */
+
+/**
+ * 把 query/product 返回的 productVO 映射为 LcscProduct。
+ * productPriceList 的起止数量以包装单位表示，需要乘以 convesionRatio 换算成“个”；
+ * productPrice 本身已经是元/个，无需换算。
+ */
+export function mapQueryProduct(raw: unknown, expectedCode = ''): LcscProduct | null {
+  const vo = asRecord(raw);
+  if (!vo) return null;
+  const lcscCode = text(vo.productCode).trim().toUpperCase();
+  if (!lcscCode) return null;
+  if (expectedCode && lcscCode !== expectedCode.trim().toUpperCase()) return null;
+
+  const ratioCandidate = num(vo.convesionRatio, 0) > 0 ? num(vo.convesionRatio, 1) : num(vo.theRatio, 1);
+  const ratio = ratioCandidate > 0 ? ratioCandidate : 1;
+  const rawTiers = Array.isArray(vo.productPriceList) ? vo.productPriceList : [];
+  const priceTiers: LcscPriceTier[] = [];
+  for (const rawTier of rawTiers) {
+    const tier = asRecord(rawTier);
+    if (!tier) continue;
+    const startUnits = Number(tier.startPurchasedNumber ?? tier.spNumber);
+    const endUnits = Number(tier.endPurchasedNumber ?? tier.epNumber ?? -1);
+    const price = Number(tier.productPrice ?? tier.thePrice);
+    if (!Number.isFinite(startUnits) || startUnits < 0 || !Number.isFinite(price) || price < 0) continue;
+    priceTiers.push({
+      start: startUnits * ratio,
+      end: Number.isFinite(endUnits) && endUnits > 0 ? endUnits * ratio : -1,
+      price
+    });
+  }
+  priceTiers.sort((a, b) => a.start - b.start);
+
+  const stock = Math.max(0, Math.trunc(num(vo.stockNumber, num(vo.validStockNumber, 0))));
+  const minPackages = Math.max(1, Math.trunc(num(vo.minBuyNumber, 1)));
+  const minBuy = Math.max(1, Math.ceil(minPackages * ratio));
+  const moq = Math.max(minBuy, priceTiers[0] ? Math.ceil(priceTiers[0].start) : 1);
+  const productId = text(vo.productId).trim();
+  const rawImage =
+    text(vo.bigImageUrl).trim() || takeFirstImage(text(vo.luceneBreviaryImageUrls)) || takeFirstImage(text(vo.breviaryImageUrl));
+  const imageUrl = rawImage.replace('/upload/public/product/source/', '/upload/public/product/middle/');
+  const stockStatusRaw = text(vo.hasStockNow).trim() || text(vo.productStockStatus).trim();
+
+  return {
+    lcscCode,
+    mpn: text(vo.productModel).trim(),
+    brand: stripHtml(text(vo.productGradePlateName)),
+    pkg: text(vo.encapsulationModel).trim(),
+    category: text(vo.productType).trim(),
+    description: stripHtml(text(vo.remark) || text(vo.productName)),
+    stock,
+    price: priceTiers[0]?.price ?? 0,
+    priceTiers,
+    minBuy,
+    moq,
+    unit: text(vo.productUnit).trim() || '个',
+    stockStatus: stockStatusRaw || (stock > 0 ? 'yes' : 'no'),
+    productUrl: productId ? `${ITEM_URL_BASE}/${productId}.html` : '',
+    imageUrl,
+    datasheetUrl: findDatasheetUrl(vo),
+    params: {},
+    isMro: Boolean(vo.isMro ?? vo.eciOrMro ?? vo.mro),
+    supplier: LCSC_SUPPLIER,
+    minPackageQty: Math.max(0, Math.trunc(num(vo.productMinEncapsulationNumber, 0))),
+    minPackageUnit: text(vo.productMinEncapsulationUnit).trim()
+  };
+}
+
+/** 解析 query/product 搜索响应：仅返回 productCode 完全匹配的记录，未找到返回 null。 */
+export function parseQueryProductResponse(data: unknown, expectedCode = ''): LcscProduct | null {
+  const root = asRecord(data);
+  if (!root) {
+    throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城价格接口返回了无法识别的数据，请稍后重试');
+  }
+  const code = root.code;
+  if (code !== undefined && code !== null && Number(code) !== 200) {
+    throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城价格接口暂时不可用，请稍后重试');
+  }
+  const result = asRecord(root.result);
+  if (!result) {
+    if ('productCode' in root && 'productPriceList' in root) return mapQueryProduct(root, expectedCode);
+    return null;
+  }
+  const searchResult = asRecord(result.searchResult);
+  if (!searchResult || !Array.isArray(searchResult.productRecordList)) return null;
+  for (const record of searchResult.productRecordList) {
+    const vo = asRecord(asRecord(record)?.productVO);
+    if (!vo) continue;
+    const product = mapQueryProduct(vo, expectedCode);
+    if (product) return product;
+  }
+  return null;
+}
+
 /**
  * 同源代理立创商城主图，供客户端在空闲时下载并缓存。
  * 只允许 https://alimg.szlcsc.com 主机，限制响应体大小与类型，避免成为通用代理。
@@ -973,6 +1123,8 @@ type CacheStore = {
   idEntries: Map<string, { value: string; expiresAt: number }>;
   detailEntries: Map<string, { value: LcscProduct; expiresAt: number }>;
   detailInflight: Map<string, Promise<LcscProduct | null>>;
+  priceEntries: Map<string, { value: LcscProduct | null; expiresAt: number }>;
+  priceInflight: Map<string, Promise<LcscProduct | null>>;
 };
 
 function createStore(): CacheStore {
@@ -982,7 +1134,9 @@ function createStore(): CacheStore {
     paramEntries: new Map(),
     idEntries: new Map(),
     detailEntries: new Map(),
-    detailInflight: new Map()
+    detailInflight: new Map(),
+    priceEntries: new Map(),
+    priceInflight: new Map()
   };
 }
 
@@ -1209,6 +1363,67 @@ async function fetchMobileProductByCode(
   return fetchMobileProductById(id, store, options);
 }
 
+async function fetchPriceByCode(
+  codeInput: unknown,
+  store: CacheStore,
+  options: LcscServiceOptions
+): Promise<LcscProduct | null> {
+  const code = assertLcscCode(codeInput).toUpperCase();
+  const nowFn = options.now ?? Date.now;
+  const cached = store.priceEntries.get(code);
+  if (cached) {
+    if (nowFn() < cached.expiresAt) {
+      store.priceEntries.delete(code);
+      store.priceEntries.set(code, cached);
+      return cached.value;
+    }
+    store.priceEntries.delete(code);
+  }
+  const pending = store.priceInflight.get(code);
+  if (pending) return pending;
+
+  const task = (async (): Promise<LcscProduct | null> => {
+    let product: LcscProduct | null;
+    try {
+      const payload = await fetchQueryProductJson(
+        code,
+        options.fetchImpl ?? defaultFetchImpl,
+        options.timeoutMs ?? LCSC_FETCH_TIMEOUT_MS
+      );
+      product = parseQueryProductResponse(payload, code);
+    } catch (primaryError) {
+      // query/product 异常时回退旧搜索接口；旧接口限流时由客户端冷却机制处理。
+      try {
+        const fallback = await searchWithStore(store, code, 1, options);
+        product = fallback.items.find((item) => item.lcscCode.toUpperCase() === code) ?? null;
+      } catch (fallbackError) {
+        const primaryRateLimited =
+          primaryError instanceof Error && /HTTP\s*(418|429)\b/i.test(primaryError.message);
+        const fallbackRateLimited =
+          fallbackError instanceof Error && /HTTP\s*(418|429)\b/i.test(fallbackError.message);
+        if (primaryRateLimited && !fallbackRateLimited) throw primaryError;
+        throw fallbackError;
+      }
+    }
+    const ttlMs = Math.max(0, options.cacheTtlMs ?? LCSC_PRICE_CACHE_TTL_MS);
+    const maxEntries = Math.max(1, Math.floor(options.cacheMaxEntries ?? LCSC_PRICE_CACHE_MAX_ENTRIES));
+    store.priceEntries.delete(code);
+    store.priceEntries.set(code, { value: product, expiresAt: nowFn() + ttlMs });
+    while (store.priceEntries.size > maxEntries) {
+      const oldest = store.priceEntries.keys().next();
+      if (oldest.done) break;
+      store.priceEntries.delete(oldest.value);
+    }
+    return product;
+  })();
+  store.priceInflight.set(code, task);
+  try {
+    return await task;
+  } finally {
+    if (store.priceInflight.get(code) === task) store.priceInflight.delete(code);
+  }
+}
+
 /** 创建一个带独立缓存的立创服务实例（应用与测试均可注入 fetch）。 */
 export function createLcscService(options: LcscServiceOptions = {}): LcscService {
   const store = createStore();
@@ -1222,6 +1437,7 @@ export function createLcscService(options: LcscServiceOptions = {}): LcscService
     },
     getLcscDetail: (code) => fetchMobileProductByCode(code, store, options),
     getLcscItem: (id) => fetchMobileProductById(id, store, options),
+    getLcscPrice: (code) => fetchPriceByCode(code, store, options),
     clearCache: () => {
       store.entries.clear();
       store.inflight.clear();
@@ -1229,6 +1445,8 @@ export function createLcscService(options: LcscServiceOptions = {}): LcscService
       store.idEntries.clear();
       store.detailEntries.clear();
       store.detailInflight.clear();
+      store.priceEntries.clear();
+      store.priceInflight.clear();
     }
   };
 }
@@ -1271,6 +1489,11 @@ export function getLcscItem(id: string, options: LcscServiceOptions = {}): Promi
   return fetchMobileProductById(id, sharedStore, options);
 }
 
+/** 通过 query/product 快速查询人民币阶梯价（按“个”换算），异常时回退旧搜索接口。 */
+export function getLcscPrice(code: string, options: LcscServiceOptions = {}): Promise<LcscProduct | null> {
+  return fetchPriceByCode(code, sharedStore, options);
+}
+
 /** 清空模块级默认实例的缓存与进行中的请求记录（主要供测试使用）。 */
 export function clearLcscCache(): void {
   sharedStore.entries.clear();
@@ -1279,4 +1502,6 @@ export function clearLcscCache(): void {
   sharedStore.idEntries.clear();
   sharedStore.detailEntries.clear();
   sharedStore.detailInflight.clear();
+  sharedStore.priceEntries.clear();
+  sharedStore.priceInflight.clear();
 }

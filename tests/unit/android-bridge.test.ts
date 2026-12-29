@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { HttpOptions, HttpResponse } from '@capacitor/core';
+import type { LcscProduct } from '@shared/contracts';
 import { createAndroidBridge } from '@/lib/native/android-bridge';
 import { createCapacitorFetch } from '@/lib/native/native-http';
 
@@ -209,6 +210,60 @@ describe('Android 原生 API 桥接：立创查询', () => {
     const missing = await emptyBridge.handle('https://localhost/api/lcsc/product/C999999');
     expect(missing?.status).toBe(404);
     await expect(missing!.json()).resolves.toEqual({ error: { code: 'NOT_FOUND', message: '未找到该立创编号' } });
+  });
+
+  it('快速价格桥接：调用 query/product 并按包装倍数换算档位，未找到返回 404', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://so.szlcsc.com/query/product') {
+        return nativeResponse(200, {
+          code: 200,
+          result: {
+            searchResult: {
+              productRecordList: [
+                {
+                  productVO: {
+                    productId: '8070',
+                    productCode: 'C7593',
+                    productModel: 'NE555DR',
+                    productGradePlateName: 'TI(德州仪器)',
+                    productType: '555定时器/计时器',
+                    encapsulationModel: 'SOIC-8',
+                    productUnit: '个',
+                    convesionRatio: 5,
+                    minBuyNumber: 1,
+                    stockNumber: 183144,
+                    hasStockNow: 'yes',
+                    productPriceList: [
+                      { startPurchasedNumber: 1, endPurchasedNumber: 9, productPrice: 0.6755 },
+                      { startPurchasedNumber: 10, endPurchasedNumber: -1, productPrice: 0.5403 }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        });
+      }
+      return nativeResponse(200, { code: 200, result: { searchResult: { productRecordList: [] } } });
+    });
+    const bridge = createAndroidBridge({ http });
+    const response = await bridge.handle('https://localhost/api/lcsc/price/c7593');
+    expect(response?.status).toBe(200);
+    const item = ((await response!.json()) as { item: LcscProduct }).item;
+    expect(item).toMatchObject({ lcscCode: 'C7593', mpn: 'NE555DR', price: 0.6755, minBuy: 5 });
+    expect(item.priceTiers).toEqual([
+      { start: 5, end: 45, price: 0.6755 },
+      { start: 50, end: -1, price: 0.5403 }
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ url: 'https://so.szlcsc.com/query/product', method: 'POST' });
+    expect(JSON.parse(String(calls[0].data))).toMatchObject({ keyword: 'C7593', spotFilter: 1 });
+
+    const missing = await bridge.handle('https://localhost/api/lcsc/price/C999999');
+    expect(missing?.status).toBe(404);
+    await expect(missing!.json()).resolves.toEqual({ error: { code: 'NOT_FOUND', message: '未找到该立创编号' } });
+    const invalid = await bridge.handle('https://localhost/api/lcsc/price/NOPE');
+    expect(invalid?.status).toBe(400);
   });
 
   it('移动端商品详情桥接：按编号或商品 ID 返回主图与完整参数', async () => {
