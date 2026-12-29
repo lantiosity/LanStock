@@ -196,6 +196,69 @@ describe('Android 原生 API 桥接：立创查询', () => {
     await expect(missing!.json()).resolves.toEqual({ error: { code: 'NOT_FOUND', message: '未找到该立创编号' } });
   });
 
+  it('移动端商品详情桥接：按编号或商品 ID 返回主图与完整参数', async () => {
+    const detail = {
+      id: 9243,
+      code: 'C8734',
+      model: 'STM32F103C8T6',
+      name: 'STM32F103C8T6',
+      brandName: 'ST(意法半导体)',
+      catalogName: '单片机(MCU/MPU/SOC)',
+      encapsulationModel: 'LQFP-48',
+      image: 'https://alimg.szlcsc.com/upload/public/product/source/stm32.jpg',
+      stockNumber: 87,
+      stockUnit: '个',
+      minBuyNumber: 1,
+      productStockStatus: 'yes',
+      minPackageQty: 1,
+      productMinEncapsulationNumber: 250,
+      packageUnit: '托盘',
+      pdfUrl: 'upload/public/pdf/source/stm32.pdf',
+      param: { 工作电压: '2V~3.6V', CPU内核: 'ARM Cortex-M3' },
+      priceList: []
+    };
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://item.szlcsc.com/phone/product/id/by/code?productCode=C8734') {
+        return nativeResponse(200, { code: 200, ok: true, result: '9243' });
+      }
+      if (options.url === 'https://item.szlcsc.com/phone/p/9243') {
+        return nativeResponse(200, { code: 200, ok: true, result: detail });
+      }
+      if (options.url.includes('productCode=C999999')) {
+        return nativeResponse(200, { code: 402, msg: '商品编号获取id为空！', result: null, ok: false });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+
+    const byCode = await bridge.handle('https://localhost/api/lcsc/detail/c8734');
+    expect(byCode?.status).toBe(200);
+    const item = ((await byCode!.json()) as { item: Record<string, unknown> }).item;
+    expect(item).toMatchObject({
+      lcscCode: 'C8734',
+      imageUrl: 'https://alimg.szlcsc.com/upload/public/product/middle/stm32.jpg',
+      datasheetUrl: 'https://atta.szlcsc.com/upload/public/pdf/source/stm32.pdf',
+      category: '单片机(MCU/MPU/SOC)',
+      price: 0,
+      priceTiers: []
+    });
+    expect(item.params).toEqual({ 工作电压: '2V~3.6V', CPU内核: 'ARM Cortex-M3' });
+
+    const byId = await bridge.handle('https://localhost/api/lcsc/item/9243');
+    expect(byId?.status).toBe(200);
+    expect(calls.map((call) => call.url)).toEqual([
+      'https://item.szlcsc.com/phone/product/id/by/code?productCode=C8734',
+      'https://item.szlcsc.com/phone/p/9243'
+    ]);
+
+    const missing = await bridge.handle('https://localhost/api/lcsc/detail/C999999');
+    expect(missing?.status).toBe(404);
+    expect(calls[calls.length - 1].url).toContain('productCode=C999999');
+    const invalid = await bridge.handle('https://localhost/api/lcsc/item/abc');
+    expect(invalid?.status).toBe(400);
+    expect(((await invalid!.json()) as { error: { code: string } }).error.code).toBe('BAD_REQUEST');
+  });
+
   it('校验 q / page / 编号，并映射上游错误码，与桌面路由保持一致', async () => {
     const { http } = makeHttp(() => nativeResponse(500, 'upstream exploded', { 'content-type': 'text/plain' }));
     const bridge = createAndroidBridge({ http });

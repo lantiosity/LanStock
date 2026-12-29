@@ -1605,6 +1605,38 @@ g:hover .chart-bar {
   padding: 2px 0 14px;
 }
 
+.item-drawer-icon {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.icon-mode-toggle {
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--brand-ink);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.icon-mode-toggle:hover:not(:disabled) {
+  background: var(--brand-mist);
+}
+
+.icon-mode-toggle:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .item-drawer-title {
   display: flex;
   flex: 1;

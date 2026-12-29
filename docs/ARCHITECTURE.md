@@ -61,7 +61,8 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 | 字段 | 说明 |
 | --- | --- |
 | `id` | UUID；离线新增时生成，跨设备唯一 |
-| `lcscCode`, `mpn`, `brand`, `pkg`, `category`, `description`, `params`, `datasheetUrl`, `productUrl`, `imageUrl`, `supplier` | 物料档案 |
+| `lcscCode`, `mpn`, `brand`, `pkg`, `category`, `description`, `params`, `datasheetUrl`, `productUrl`, `imageUrl`, `supplier` | 物料档案；`imageUrl` 保存立创主图，`params` 保存立创规格参数 |
+| `iconMode` | 可选图标偏好：缺省 / `auto` 优先显示立创主图，`builtin` 强制显示内置类目图标；旧数据缺省视为 `auto` |
 | `location`, `batch` | 库位与批次；与物料共同构成入库匹配键 |
 | `stock`, `unitCost` | 缓存：库存数量与移动加权均价；同步后由流水重算 |
 | `minStock`, `moq` | 安全库存、最小起订量 |
@@ -99,7 +100,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 
 - 入库匹配：`findExistingItem` = 有效条目中，同库位、同批次，优先立创编号相同；其次型号相同且双方编号不冲突；否则新建条目。
 - 移动加权平均：`applyStockCost(stock, avg, delta, cost)`；冲减时按原成本扣减并修正剩余均价；清零后保留最后均价。实现位于 `src/lib/cost.ts`。
-- 入库元数据：只补空字段，不覆盖用户已填写的信息；只有元数据真正变化时才推进 `lww` 与 `updatedAt`。库存 / 成本变化不推进 `lww`（由流水重算）。
+- 入库元数据：立创主图以本次随入库传入的有效 URL 为准（未传入时保留原值）；规格参数与已有参数合并，已有键值优先；品牌 / 封装 / 描述 / 链接只补空字段；分类按 `mergeCategory` 合并。只有元数据真正变化时才推进 `lww` 与 `updatedAt`。库存 / 成本变化不推进 `lww`（由流水重算）。
 - 出库规划：`planOutbound(items, requirements)`（`src/lib/inventory.ts`）
   1. 对需求行确定候选：首选手动 `preferredItemId`；否则立创编号；编号无有货条目时回退型号（需求行没有编号时直接用型号）。
   2. 候选按 `createdAt`（再按 id）FIFO 排序；同一批需求顺序占用库存，不会重复分配。
@@ -111,6 +112,9 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 ### 2.3 入库来源
 
 - 立创类目标签：`server/lcsc.ts` 将立创搜索接口的 `catalogName` 写入 `LcscProduct.category`（旧 HTML 上游使用 `productType`）；`src/lib/lcsc.ts` 的 `lcscCategoryOf` 直接返回该原始类目并限制为 60 字，仅当上游缺失类目时才回退 `inferCategory`。手动入库（带出资料）与扫码入库（`runLookup`）都把结果写入 `category`，搜索卡片、详情、库存筛选、移动卡片与标签打印统一显示该标签。
+- 立创资料补全：`src/lib/lcsc-enrichment.ts` 统一提取主图、参数、类目、品牌、封装、描述与链接。主图 / 完整参数优先走立创移动端商品详情接口（`getLcscDetail` / `getLcscItem`：`/api/lcsc/detail/:code` 先通过 `/phone/product/id/by/code` 解析 ID，再取 `/phone/p/:id` 的完整 `param`、主图、类目、品牌、封装、数据手册等；`/api/lcsc/item/:id` 直接按商品 ID 查询）。接口返回的 `source` 主图会转换为体积更小的 `middle` 主图用于列表图标（与搜索接口的主图一致）。该接口支持批量快速访问且不受搜索接口突发限流影响，结果单独缓存 30 分钟（最多 500 条，并发同 ID 合并请求）；搜索接口仅作为详情接口不可用时的兜底。`lookupLcscMetadata` 对编号 / 商品链接去重、限制并发（默认 6）、逐条隔离失败并在连续失败达到阈值时跳过剩余查询；`applyLcscMetadata` 负责合并：立创主图覆盖旧图，参数保留已有键值并补入新键，品牌 / 封装 / 描述 / 链接只补空，分类按 `mergeCategory` 合并。手动入库提交、立创搜索入库、订单导入确认与库存导入均自动执行，扫码入库在 `runLookup` 中执行；单个编号查询失败不会阻断入库。
+- 库存导入补全：`enrichInventoryRows` 在写入前为含立创编号或商品链接的行拉取资料并补充 `ParsedInventoryRow.params / imageUrl`；仓储的 `inbound`、`stocktakeRows` 与 `upsertItemsMetadata` 分别保存到新建或已有条目（已有条目参数保留旧值、补充新键；主图更新为立创主图）。可选 `importPrice` 时，移动端详情不含人民币阶梯价，改由 `lookupLcscPrices` 调用立创搜索接口按编号取 `priceTiers`，按每行库存数量调用 `priceForQuantity` 匹配阶梯价写入 `unitCost`，未查到有效价格则保留表格原价。搜索接口约每轮 20 个编号后返回 HTTP 418 限流并需等待约 1 分钟，因此 `lookupLcscPrices` 使用共享冷却（默认 55 秒）自动等待并重试，显示等待提示；支持 `shouldStop` 由导入界面「跳过剩余价格」中止，并在连续限流超过阈值时放弃剩余查询。合并模式下新条目采用该价格、已有条目将其作为本次入库成本重算移动加权均价，盘点 / 元数据模式下仅新建或零库存条目采用，已有在库条目保留原移动加权均价。
+- 图标渲染与偏好：`ItemGlyph` 接收 `imageUrl` 与 `iconMode`，优先渲染立创主图 `img`（`object-fit: contain`），加载失败自动回退内置类目图标；`ItemDrawer` 在存在主图时提供「用类目图标 / 用立创主图」切换，通过 `updateItem({ iconMode })` 持久化并随同步 / 备份保留。
 - 分类家族与图标：`src/lib/category.ts` 定义 `categoryFamily`（电阻 / 电容 / 电感 / 二极管 / 三极管 / 集成电路 / 连接器 / 传感器 / 电源 / 晶振 / 开发板 / 结构件 / 其他）以及 `normalizeCategory`、`mergeCategory`；`ItemGlyph` 与仪表盘 `categoryColor` 按家族匹配真实立创类目（如「单片机(MCU/MPU/SOC)」「555定时器/计时器」→ IC，「NTC热敏电阻」→ 电阻，「隔离电源模块」→ 电源，「WiFi模块」→ 开发板）。仓储写入时把分类限制为 60 字；`mergeCategory` 允许立创细分类目替换旧粗分类，同时阻止粗分类覆盖已有细分类目。
 - 订单解析（`src/lib/parsers/orders.ts`）：在表头前 40 行内按别名计分定位表头；支持中文 / 英文列名、元数据行中的订单号与日期、金额 ÷ 数量反推单价、忽略小计 / 合计行；无表头时逐行文本兜底。
 - 二维码解析（`src/lib/parsers/qr.ts`）：`lanstock://item/<id>`、`LANSTOCK:ITEM:<id>`、立创 URL、纯 C 编号、标准 JSON、`{key:value,...}`（兼容值内含逗号）、`pc=…;qty=…` 键值文本。
@@ -122,7 +126,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - 表格读取：`papaparse` 解析 CSV / TSV（UTF-8 / UTF-16 BOM / GB18030 自动解码）；`exceljs` 动态加载读取与生成 `.xlsx`。`readXlsxSheets` 保留每个非空工作表名与清洗后的矩阵，供多表格式识别；通用导入仍使用首个非空工作表。
 - 多表库存备份：`inventory-backup.ts` 在 `components`（物料）、`inventory_items`（库存明细）与 `storage_locations`（库位）等关联工作表之间按物料 ID、库位 ID 建立映射并展平为标准 16 列库存导入表；`meta` 等工作表忽略。支持工作表/列名中英文变体、表头前标题行、一个物料对应多条库存记录、缺少库存明细（数量按 0）或库位表（使用导入默认库位）、可选单价/安全库存/MOQ/供应商/批次/数据手册/备注字段。`specJson` 转为“规格参数：键: 值；…”写入备注，`sourceUrl` 写入商品链接。缺少单价的来源会提示按 0 成本处理及对合并加权均价的影响；不存在的物料引用跳过并提示，重复物料 ID 保留首条，缺失库位 ID 落到默认库位。
 - 已展平衍生格式：CSV / TSV 与单工作表 Excel 若含 `partNumber`、`packageName`、`specJson`、`sourceUrl`、`componentId`、`locationId`、`displayName` 等备份特征列，同样走备份解析并自动映射 16 列；普通中文库存表仍走通用解析。
-- 库存导入：支持 raw table（自动 / 手动列映射）、JSON 与库存备份格式（`sourceKind` 为 `table` / `json` / `backup`）；三种模式（`merge` / `stocktake` / `metadata`）。合并模式数量 >0 走统一 `inbound`，=0 只更新物料档案；盘点模式写调整流水；元数据模式不改库存。
+- 库存导入：支持 raw table（自动 / 手动列映射）、JSON 与库存备份格式（`sourceKind` 为 `table` / `json` / `backup`）；三种模式（`merge` / `stocktake` / `metadata`）。导入前由 `enrichInventoryRows` 自动补全含立创编号 / 商品链接行的主图、参数与类目（移动端详情接口）；勾选「从立创商城导入价格」时，再经搜索接口限流感知的 `lookupLcscPrices` 按导入数量匹配人民币阶梯价覆盖行单价（未查到 / 跳过 / 限流超限保留原价）。确认条分阶段显示资料补全与价格获取进度、限流等待秒数及「跳过剩余价格」按钮；确认前会按编号数量提示价格补全预计耗时。完成后按成功 / 失败编号、补全行数、价格写入 / 保留行数出统计；合并模式数量 >0 走统一 `inbound`，=0 只更新物料档案；盘点模式写调整流水；元数据模式不改库存。
 - 导出：所有导出复用列定义 `ExportColumn<T>`；CSV 带 BOM；Excel 带表头样式、冻结首行、自动筛选、列宽与数字格式；JSON 为可再导入结构。
 - 完整备份：`{format:'lanstock-backup', version:1, data:{items, movements, operations}}`，不包含本地配置与凭据；恢复先校验结构，再调用合并引擎重算库存 / 成本并替换当前数据。
 
@@ -326,6 +330,8 @@ for attempt in 1..3:
 | PUT | `/api/storage/data` | `Authorization: Bearer <token>`；`{ baseRevision: string \| null, data: SyncData }` | `{ revision, updatedAt }`；修订号不匹配 409 `CONFLICT`；格式错误 400；含演示数据 400 `DEMO_NOT_ALLOWED` |
 | GET | `/api/lcsc/search` | `q`（1–80 字符）、`page`（1–50，默认 1） | `LcscSearchResponse`（`items/page/pageSize/total/totalPages/fetchedAt/source`） |
 | GET | `/api/lcsc/product/:code` | C 编号 | `{ item: LcscProduct }`；无匹配 404；非法编号 400 |
+| GET | `/api/lcsc/detail/:code` | C 编号 | `{ item: LcscProduct }`：移动端主图 / 完整参数（价格留空），无匹配 404；非法编号 400 |
+| GET | `/api/lcsc/item/:id` | 立创数字商品 ID | `{ item: LcscProduct }`：移动端主图 / 完整参数（价格留空），无匹配 404；非法 ID 400 |
 | POST | `/api/git/verify` | `{ provider, token }` | `{ account }` |
 | POST | `/api/git/repo/create` | `{ provider, token, name, description? }` | `{ repo }` |
 | POST | `/api/git/repo/get` | `{ provider, token, owner, repo, repoId? }` | `{ repo }` |
@@ -342,6 +348,8 @@ for attempt in 1..3:
   `keyword`、`currPage`、`pageSize=30`；请求头附带桌面 UA、中文 `Accept-Language`、`Origin/Referer: https://lceda.cn`，超时 15 秒。
 - 映射字段：`code → lcscCode`、`model → mpn`、`brandName → brand`、`standard → pkg`、`catalogName → category`、`name → description`、`stockNumber → stock`、`priceList → priceTiers`、`splitRatio` 与首档起订量 → `moq/minBuy`、`stockUnit → unit`、`packageNumber/packageUnit → minPackage*`、`pdfFileUrl → datasheetUrl`（相对地址补 `https://atta.szlcsc.com`）、`image` 取 `<$>` 分隔的首图、`id → productUrl`。
 - 单 SKU 查询（`/api/lcsc/product/:code`）在精确匹配后额外 GET 商品详情页（仅 `https://item.szlcsc.com/<id>.html`），解析 `props.pageProps.webData.paramList` 补全参数表（最多 80 项）；详情失败静默忽略，参数缓存上限 200 条。
+- 移动端详情接口（批量主图 / 参数补全）：`GET https://item.szlcsc.com/phone/product/id/by/code?productCode=…` 解析商品 ID，再 `GET https://item.szlcsc.com/phone/p/<id>` 取 `code/model/brandName/catalogName/encapsulationModel/image/param/pdfUrl` 等；`image` 按 `<$>` 取首图并把 `/source/` 转为 `/middle/` 主图，`param` 映射为规格参数，`price=0 / priceTiers=[]`，不用于价格。上游业务码非 200（如 402 编号不存在）返回 null；HTTP / 网络 / JSON 异常映射 502。详情缓存 30 分钟、最多 500 条，同 ID 并发请求共享 Promise；按编号的 ID 映射缓存 30 分钟。
+- 立创搜索接口限流：连续或突发约 20 个请求后返回 HTTP 418（CloudWAF），约 50 秒后恢复。客户端价格补全层 `lookupLcscPrices` 据此使用共享冷却、自动重试、等待回调与可中止机制；不用于主图 / 参数批量补全。
 - 上游价格梯度的非正 `endNumber`（如 -5、-100）归一化为 -1（无上限）。
 - 缓存：解析后的搜索响应缓存 5 分钟，最多 100 条（Map 插入序模拟 LRU）；同 `(page, query)` 正在进行中的请求共享一个 Promise；失败不缓存。缓存 key 中查询词保持原始大小写（trim 后）。
 - 兼容上游：`upstream:'html'` 时 GET `https://so.szlcsc.com/global.html?k=…&page=…`，解析 `__NEXT_DATA__`，字段映射在 `parseLcscSearchData` / `mapLcscRecord`。因该页面会 302 到登录中心，默认不启用。

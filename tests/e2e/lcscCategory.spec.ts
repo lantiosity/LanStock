@@ -43,6 +43,9 @@ test.describe('立创商城类目标签', () => {
         source: '立创商城'
       })
     );
+    await page.route('**/api/lcsc/product/C7593', (route) => fulfillJson(route, { item: product }));
+    await page.route('**/api/lcsc/detail/C7593', (route) => fulfillJson(route, { item: product }));
+    await page.route('**/api/lcsc/item/8070', (route) => fulfillJson(route, { item: product }));
 
     await page.goto('/inbound/lcsc?q=NE555');
     const card = page.locator('.lcsc-card');
@@ -71,6 +74,8 @@ test.describe('立创商城类目标签', () => {
 
   test('手动入库带出立创商城类目并保留在物料详情与库存卡片中', async ({ page }) => {
     await page.route('**/api/lcsc/product/C7593', (route) => fulfillJson(route, { item: product }));
+    await page.route('**/api/lcsc/detail/C7593', (route) => fulfillJson(route, { item: product }));
+    await page.route('**/api/lcsc/item/8070', (route) => fulfillJson(route, { item: product }));
 
     await page.goto('/inbound/manual');
     await page.locator('.lcsc-assist input').fill('C7593');

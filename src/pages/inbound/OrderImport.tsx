@@ -21,13 +21,15 @@ import { Button, buttonClass } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Field, Input, Textarea } from '@/components/ui/Field';
 import { FileDrop } from '@/components/ui/FileDrop';
+import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { parseOrderFile, parseOrderText, type ParsedOrder } from '@/lib/parsers/orders';
-import { lookupLcsc } from '@/lib/lcsc';
+import { applyLcscMetadata, lookupLcscMetadata } from '@/lib/lcsc-enrichment';
 import { downloadTemplateCsv } from '@/lib/exporters';
 import { formatMoney, formatNumber, formatUnitPrice } from '@/lib/format';
 import { getReversedOperationIds } from '@/lib/inventory';
 import { mpnKey, normCode, parseMoney, parseQty } from '@/lib/normalize';
 import { shortHash } from '@/lib/utils';
+import type { LcscProduct } from '@shared/contracts';
 
 type DraftLine = {
   key: string;
@@ -37,6 +39,11 @@ type DraftLine = {
   brand: string;
   pkg: string;
   description: string;
+  category: string;
+  params: Record<string, string>;
+  imageUrl: string;
+  datasheetUrl: string;
+  productUrl: string;
   qtyInput: string;
   priceInput: string;
   duplicate: boolean;
@@ -72,6 +79,37 @@ function lineIssue(line: DraftLine): string {
   if (price === null) return '单价无效';
   if (!normCode(line.lcscCode) && !line.mpn.trim()) return '缺少型号或编号';
   return '';
+}
+
+function enrichDraftLine(line: DraftLine, product: LcscProduct): DraftLine {
+  const meta = applyLcscMetadata(
+    {
+      lcscCode: line.lcscCode,
+      mpn: line.mpn,
+      brand: line.brand,
+      pkg: line.pkg,
+      category: line.category,
+      description: line.description,
+      params: line.params,
+      datasheetUrl: line.datasheetUrl,
+      productUrl: line.productUrl,
+      imageUrl: line.imageUrl
+    },
+    product
+  );
+  return {
+    ...line,
+    mpn: meta.mpn || '',
+    brand: meta.brand || '',
+    pkg: meta.pkg || '',
+    category: meta.category || '',
+    description: meta.description || '',
+    params: meta.params || {},
+    datasheetUrl: meta.datasheetUrl || '',
+    productUrl: meta.productUrl || '',
+    imageUrl: meta.imageUrl || '',
+    enriched: true
+  };
 }
 
 export default function OrderImport() {
@@ -119,6 +157,11 @@ export default function OrderImport() {
         brand: line.brand,
         pkg: line.pkg,
         description: line.description,
+        category: '',
+        params: {},
+        imageUrl: '',
+        datasheetUrl: '',
+        productUrl: '',
         qtyInput: String(line.qty),
         priceInput: String(line.unitPrice),
         duplicate,
@@ -208,45 +251,50 @@ export default function OrderImport() {
   const totalQty = selectedRows.reduce((sum, d) => sum + (parseQty(d.qtyInput) ?? 0), 0);
   const totalAmount = selectedRows.reduce((sum, d) => sum + (parseQty(d.qtyInput) ?? 0) * (parseMoney(d.priceInput) ?? 0), 0);
   const missingInfoRows = draft.filter(
-    (d) => d.include && !d.duplicate && d.lcscCode && (!d.mpn || !d.brand || !d.pkg || !d.description)
+    (d) =>
+      d.include &&
+      !d.duplicate &&
+      Boolean(normCode(d.lcscCode)) &&
+      (!d.enriched ||
+        !d.mpn ||
+        !d.brand ||
+        !d.pkg ||
+        !d.description ||
+        !d.category)
   );
 
   const handleEnrich = async () => {
     const targets = missingInfoRows;
     if (targets.length === 0) {
-      toast.info('当前订单信息完整', '所选行都已有型号、品牌、封装与描述。');
+      toast.info('当前订单信息完整', '所选含立创编号的行已有主图、参数与基础资料。');
       return;
     }
-    setEnriching({ done: 0, total: targets.length });
-    const updates = new Map<string, Partial<DraftLine>>();
-    let done = 0;
+    const uniqueCount = new Set(targets.map((line) => normCode(line.lcscCode))).size;
+    setEnriching({ done: 0, total: uniqueCount });
     try {
-      for (let i = 0; i < targets.length; i += 3) {
-        const chunk = targets.slice(i, i + 3);
-        await Promise.all(
-          chunk.map(async (line) => {
-            try {
-              const product = await lookupLcsc(line.lcscCode);
-              if (product) {
-                const patch: Partial<DraftLine> = { enriched: true };
-                if (!line.mpn) patch.mpn = product.mpn;
-                if (!line.brand) patch.brand = product.brand;
-                if (!line.pkg) patch.pkg = product.pkg;
-                if (!line.description) patch.description = product.description;
-                if ((parseMoney(line.priceInput) ?? 0) === 0 && product.price > 0) patch.priceInput = String(product.price);
-                updates.set(line.key, patch);
-              }
-            } catch {
-              // 单行补全失败不影响其它行
-            }
-          })
-        );
-        done += chunk.length;
-        setEnriching({ done, total: targets.length });
+      const batch = await lookupLcscMetadata(
+        targets.map((line) => ({ lcscCode: line.lcscCode, productUrl: line.productUrl })),
+        { onProgress: (done, total) => setEnriching({ done, total }) }
+      );
+      const updates = new Map<string, DraftLine>();
+      for (let i = 0; i < targets.length; i += 1) {
+        const line = targets[i];
+        const product = batch.products[i];
+        if (!product) continue;
+        const next = enrichDraftLine(line, product);
+        if ((parseMoney(line.priceInput) ?? 0) === 0 && product.price > 0) next.priceInput = String(product.price);
+        updates.set(line.key, next);
       }
-      setDraft((rows) => rows.map((r) => (updates.has(r.key) ? { ...r, ...updates.get(r.key) } : r)));
-      if (updates.size > 0) toast.success('已从立创商城补全信息', `成功补全 ${updates.size} 行；未能补全的行可继续手动导入或稍后在库存中编辑。`);
-      else toast.warning('没有补全任何行', '可能是网络不可用、编号不存在或服务暂时不可达，不影响直接导入。');
+      if (updates.size > 0) {
+        setDraft((rows) => rows.map((r) => updates.get(r.key) ?? r));
+        const missing = targets.length - updates.size;
+        toast.success(
+          '已从立创商城补全资料',
+          `成功补全 ${updates.size} 行的主图、参数与基础资料${missing > 0 ? `；${missing} 行未查到或查询失败，不影响继续入库` : ''}。`
+        );
+      } else {
+        toast.warning('没有补全任何行', '可能是网络不可用、编号不存在或服务暂时不可达，不影响直接导入。');
+      }
     } finally {
       setEnriching(null);
     }
@@ -269,12 +317,40 @@ export default function OrderImport() {
     }
     setSubmitting(true);
     try {
-      const inputs = selectedRows.map((line) => ({
+      // 正常订单入库同样自动补全：对缺主图或参数的立创编号行查询商品详情。
+      const pendingLines = selectedRows.filter(
+        (line) => Boolean(normCode(line.lcscCode)) && (!line.imageUrl || Object.keys(line.params).length === 0)
+      );
+      let enrichedByKey = new Map<string, DraftLine>();
+      if (pendingLines.length > 0) {
+        const uniqueCount = new Set(pendingLines.map((line) => normCode(line.lcscCode))).size;
+        setEnriching({ done: 0, total: uniqueCount });
+        const fetched = await lookupLcscMetadata(
+          pendingLines.map((line) => ({ lcscCode: line.lcscCode, productUrl: line.productUrl })),
+          { onProgress: (done, total) => setEnriching({ done, total }) }
+        );
+        enrichedByKey = new Map(
+          pendingLines.flatMap((line, index) => {
+            const product = fetched.products[index];
+            return product ? [[line.key, enrichDraftLine(line, product)] as const] : [];
+          })
+        );
+        if (enrichedByKey.size > 0) {
+          setDraft((rows) => rows.map((row) => enrichedByKey.get(row.key) ?? row));
+        }
+      }
+      const finalLines = selectedRows.map((line) => enrichedByKey.get(line.key) ?? line);
+      const inputs = finalLines.map((line) => ({
         lcscCode: normCode(line.lcscCode),
         mpn: line.mpn.trim() || normCode(line.lcscCode),
         brand: line.brand,
         pkg: line.pkg,
+        category: line.category,
         description: line.description,
+        params: line.params || {},
+        datasheetUrl: line.datasheetUrl || '',
+        productUrl: line.productUrl || '',
+        imageUrl: line.imageUrl || '',
         supplier: line.lcscCode ? '立创商城' : '',
         location,
         batch: batch.trim(),
@@ -305,6 +381,7 @@ export default function OrderImport() {
       toast.error('入库失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
       setSubmitting(false);
+      setEnriching(null);
     }
   };
 
@@ -315,7 +392,7 @@ export default function OrderImport() {
         backLabel="返回入库工作台"
         eyebrow="ORDER IMPORT"
         title="导入订单入库"
-        description="上传立创商城 / 嘉立创订单明细，或粘贴订单文本。系统会自动识别表头与订单号，并对已入库的订单行去重。"
+        description="上传立创商城 / 嘉立创订单明细，或粘贴订单文本。系统会自动识别表头与订单号、对已入库的订单行去重，并在确认入库时自动补全立创主图、规格参数与缺失资料。"
         actions={
           meta ? (
             <Button variant="secondary" icon={<RotateCcw size={15} />} onClick={resetPreview} disabled={submitting}>
@@ -412,7 +489,7 @@ export default function OrderImport() {
               <ul className="check-list">
                 <li><Info size={15} /><span>同一订单中“发货数量”优先于“订购数量”，你可以在预览中逐行修改。</span></li>
                 <li><Info size={15} /><span>有订单号的订单会被记录；重复导入同一订单时会自动标记并跳过。</span></li>
-                <li><Info size={15} /><span>库存较空时，建议先预览并点击“从立创补全”获取品牌、封装等缺项。</span></li>
+                <li><Info size={15} /><span>含立创编号的行在确认入库时会自动补全主图、参数、类目及缺失的基础资料；也可提前点击“从立创补全资料”预览。</span></li>
               </ul>
             </div>
             <div className="card info-card info-green">
@@ -442,7 +519,7 @@ export default function OrderImport() {
             <div className="preview-toolbar-actions">
               {missingInfoRows.length > 0 && (
                 <Button variant="secondary" size="sm" icon={<Sparkles size={15} />} onClick={() => void handleEnrich()} disabled={enriching !== null || submitting}>
-                  {enriching ? `补全中 ${enriching.done}/${enriching.total}` : `从立创补全缺项 (${missingInfoRows.length})`}
+                  {enriching ? `补全中 ${enriching.done}/${enriching.total}` : `从立创补全资料 (${missingInfoRows.length})`}
                 </Button>
               )}
               <Button variant="ghost" size="sm" icon={<RotateCcw size={15} />} onClick={resetPreview} disabled={submitting}>
@@ -540,8 +617,13 @@ export default function OrderImport() {
                           </div>
                         </td>
                         <td className="col-material">
-                          <strong>{line.mpn || normCode(line.lcscCode) || '未知型号'}</strong>
-                          <small>{line.description || '暂无物料描述'}</small>
+                          <div className="order-material">
+                            <ItemGlyph category={line.category} imageUrl={line.imageUrl} size="sm" />
+                            <div className="order-material-text">
+                              <strong>{line.mpn || normCode(line.lcscCode) || '未知型号'}</strong>
+                              <small>{line.description || '暂无物料描述'}</small>
+                            </div>
+                          </div>
                         </td>
                         <td>
                           {line.lcscCode ? <span className="code-tag small">{line.lcscCode}</span> : <span className="muted">—</span>}
@@ -619,7 +701,13 @@ export default function OrderImport() {
                   onClick={() => void handleConfirm()}
                   disabled={selectedRows.length === 0 || invalidCount > 0}
                 >
-                  {selectedRows.length === 0 ? '没有可入库的行' : `确认入库 ${selectedRows.length} 项`}
+                  {submitting
+                    ? enriching
+                      ? `正在补全资料 ${enriching.done}/${enriching.total}`
+                      : '正在入库…'
+                    : selectedRows.length === 0
+                      ? '没有可入库的行'
+                      : `确认入库 ${selectedRows.length} 项`}
                 </Button>
               </div>
             </div>

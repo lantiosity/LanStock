@@ -9,6 +9,9 @@ export type MovementSource = InboundMethod | OutboundMethod | 'count' | 'system'
 
 export type OperationKind = 'inbound' | 'outbound' | 'adjust' | 'reversal';
 
+/** 物料图标偏好：auto 优先立创主图，builtin 使用内置类目图标。 */
+export type IconMode = 'auto' | 'builtin';
+
 export type ItemCategory =
   | '电阻'
   | '电容'
@@ -40,6 +43,8 @@ export type Item = {
   datasheetUrl: string;
   productUrl: string;
   imageUrl: string;
+  /** 缺省视为 auto：有立创主图时展示主图，否则展示内置类目图标。 */
+  iconMode?: IconMode;
   supplier: string;
   location: string;
   batch: string;

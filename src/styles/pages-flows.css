@@ -462,7 +462,14 @@
 .order-table .col-qty { width: 92px; }
 .order-table .col-price { width: 118px; }
 .order-table .col-material { min-width: 210px; max-width: 290px; }
-.order-table .col-material > strong {
+.order-material {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.order-material-text { min-width: 0; }
+.order-table .order-material-text > strong {
   display: block;
   color: var(--ink);
   font-size: 12.5px;
@@ -470,7 +477,7 @@
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.order-table .col-material > small {
+.order-table .order-material-text > small {
   display: -webkit-box;
   margin-top: 2px;
   overflow: hidden;

@@ -173,8 +173,22 @@ function makeFakeLcsc() {
     }
     return normalized.toUpperCase() === 'C8734' ? SAMPLE_PRODUCT : null;
   });
-  const service: LcscRouteService = { searchLcsc, getLcscProduct };
-  return { service, searchLcsc, getLcscProduct };
+  const getLcscDetail = vi.fn(async (code: string): Promise<LcscProduct | null> => {
+    const normalized = code.trim();
+    if (!/^C\d{3,}$/i.test(normalized)) {
+      throw new LcscError(400, 'BAD_REQUEST', '立创编号格式不正确，应为 C 开头加至少 3 位数字（如 C8734）');
+    }
+    return normalized.toUpperCase() === 'C8734' ? { ...SAMPLE_PRODUCT, price: 0, priceTiers: [] } : null;
+  });
+  const getLcscItem = vi.fn(async (id: string): Promise<LcscProduct | null> => {
+    const normalized = id.trim();
+    if (!/^\d{1,20}$/.test(normalized)) {
+      throw new LcscError(400, 'BAD_REQUEST', '立创商品 ID 格式不正确');
+    }
+    return normalized === '9243' ? { ...SAMPLE_PRODUCT, price: 0, priceTiers: [] } : null;
+  });
+  const service: LcscRouteService = { searchLcsc, getLcscProduct, getLcscDetail, getLcscItem };
+  return { service, searchLcsc, getLcscProduct, getLcscDetail, getLcscItem };
 }
 
 const ACCOUNT: GitAccount = {
@@ -467,6 +481,42 @@ describe('GET /api/lcsc/product/:code', () => {
     expect(await res.json()).toEqual({
       error: { code: 'LCSC_UPSTREAM', message: '请求立创商城超时，请稍后重试' }
     });
+  });
+});
+
+describe('GET /api/lcsc/detail/:code 与 /api/lcsc/item/:id', () => {
+  it('移动端主图/参数详情接口返回 200 {item} 并透传路径参数', async () => {
+    const fake = makeFakeLcsc();
+    const { request } = await startApp({ lcsc: fake.service, git: makeFakeGit().service, staticDir: MISSING_STATIC_DIR });
+
+    const detailRes = await request('/api/lcsc/detail/C8734');
+    expect(detailRes.status).toBe(200);
+    expect(fake.getLcscDetail).toHaveBeenCalledWith('C8734');
+    expect(await detailRes.json()).toMatchObject({ item: { lcscCode: 'C8734', price: 0, priceTiers: [] } });
+
+    const itemRes = await request('/api/lcsc/item/9243');
+    expect(itemRes.status).toBe(200);
+    expect(fake.getLcscItem).toHaveBeenCalledWith('9243');
+    expect(await itemRes.json()).toMatchObject({ item: { lcscCode: 'C8734', price: 0, priceTiers: [] } });
+  });
+
+  it('未找到返回 404，格式非法返回 400', async () => {
+    const fake = makeFakeLcsc();
+    const { request } = await startApp({ lcsc: fake.service, git: makeFakeGit().service, staticDir: MISSING_STATIC_DIR });
+
+    const detailMissing = await request('/api/lcsc/detail/C999999');
+    expect(detailMissing.status).toBe(404);
+    expect(await detailMissing.json()).toEqual({ error: { code: 'NOT_FOUND', message: '未找到该立创编号' } });
+    const detailInvalid = await request('/api/lcsc/detail/NOPE');
+    expect(detailInvalid.status).toBe(400);
+    expect((await detailInvalid.json()).error.code).toBe('BAD_REQUEST');
+
+    const itemMissing = await request('/api/lcsc/item/999');
+    expect(itemMissing.status).toBe(404);
+    expect(await itemMissing.json()).toEqual({ error: { code: 'NOT_FOUND', message: '未找到该立创商品' } });
+    const itemInvalid = await request('/api/lcsc/item/abc');
+    expect(itemInvalid.status).toBe(400);
+    expect((await itemInvalid.json()).error.code).toBe('BAD_REQUEST');
   });
 });
 

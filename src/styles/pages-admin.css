@@ -243,6 +243,95 @@
   line-height: 1.55;
 }
 
+.import-lcsc-enrich {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.import-lcsc-auto {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.import-lcsc-auto svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--brand-3);
+}
+
+.import-lcsc-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-warm);
+  cursor: pointer;
+  transition: border-color 0.16s, background-color 0.16s;
+}
+
+.import-lcsc-option:hover {
+  border-color: var(--line-strong);
+  background: var(--surface);
+}
+
+.import-lcsc-option.is-checked {
+  border-color: var(--brand-3);
+  background: var(--brand-mist);
+}
+
+.import-lcsc-option input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+
+.import-lcsc-option > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.import-lcsc-option strong {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.import-lcsc-option small {
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+
+.import-lcsc-ratehint {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--warning-bg-soft);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.import-enrich-progress {
+  color: var(--brand-ink) !important;
+  font-weight: 600;
+}
+
 .mapping-warning {
   display: flex;
   align-items: flex-start;

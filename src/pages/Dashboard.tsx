@@ -527,7 +527,7 @@ export default function Dashboard() {
                 const pct = item.minStock > 0 ? Math.min(100, Math.round((item.stock / item.minStock) * 100)) : 0;
                 return (
                   <Link key={item.id} to={`/inventory?item=${encodeURIComponent(item.id)}`} className="restock-row">
-                    <ItemGlyph category={item.category} size="sm" />
+                    <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="sm" />
                     <div className="restock-info">
                       <div className="restock-name">
                         <strong>{item.mpn}</strong>

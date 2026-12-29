@@ -95,6 +95,10 @@ export type ParsedInventoryRow = {
   pkg: string;
   category: string;
   description: string;
+  /** 立创主图等由补全流程写入，普通表格导入时为空。 */
+  imageUrl?: string;
+  /** 立创规格参数；普通表格导入为空对象。 */
+  params?: Record<string, string>;
   qty: number;
   unitCost: number;
   location: string;
@@ -345,6 +349,8 @@ export function applyInventoryMapping(
       pkg: get('pkg'),
       category,
       description,
+      imageUrl: '',
+      params: {},
       qty,
       unitCost,
       location,

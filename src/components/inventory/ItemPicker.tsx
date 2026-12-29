@@ -65,7 +65,7 @@ export function InventoryItemPicker({
         >
           {selected ? (
             <>
-              <ItemGlyph category={selected.category} size="xs" />
+              <ItemGlyph category={selected.category} imageUrl={selected.imageUrl} iconMode={selected.iconMode} size="xs" />
               <span className="item-picker-selected">
                 <strong>{selected.mpn}</strong>
                 <small>{selected.location}{selected.batch ? ` / ${selected.batch}` : ''} · 库存 {formatNumber(selected.stock)}</small>
@@ -115,7 +115,7 @@ export function InventoryItemPicker({
                     setOpen(false);
                   }}
                 >
-                  <ItemGlyph category={item.category} size="sm" />
+                  <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="sm" />
                   <span className="picker-row-main">
                     <strong>{item.mpn}</strong>
                     <small>

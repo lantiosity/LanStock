@@ -485,4 +485,149 @@ describe('仓储：盘点、编辑、归档与导入', () => {
     expect(longItem.category).toHaveLength(60);
     expect(longItem.category).toBe(longCategory.slice(0, 60));
   });
+
+  it('入库、库存导入都会保存立创主图与参数，已有条目补充缺省参数并更新主图', async () => {
+    const repo = setup();
+    await repo.init();
+    const first = await repo.inbound(
+      [
+        baseInput({
+          imageUrl: 'https://alimg.szlcsc.com/old.jpg',
+          params: { 手工参数: '保留' },
+          category: '集成电路'
+        })
+      ],
+      { method: 'manual', actor: '测试员' }
+    );
+    const firstItem = first.results[0].item;
+    expect(firstItem.imageUrl).toBe('https://alimg.szlcsc.com/old.jpg');
+    expect(firstItem.params).toEqual({ 手工参数: '保留' });
+
+    const second = await repo.inbound(
+      [
+        baseInput({
+          imageUrl: 'https://alimg.szlcsc.com/new.jpg',
+          params: { 工作电压: '4.5V~16V', 手工参数: '不应覆盖' },
+          category: '单片机(MCU/MPU/SOC)',
+          qty: 1
+        })
+      ],
+      { method: 'order', actor: '测试员' }
+    );
+    expect(second.results[0].item).toMatchObject({
+      imageUrl: 'https://alimg.szlcsc.com/new.jpg',
+      category: '单片机(MCU/MPU/SOC)'
+    });
+    expect(second.results[0].item.params).toEqual({ 手工参数: '保留', 工作电压: '4.5V~16V' });
+
+    const imported = await repo.importRows(
+      [
+        importRow({
+          lcscCode: 'C271848',
+          mpn: 'NEW-MAIN-IMAGE',
+          batch: 'IMP',
+          imageUrl: 'https://alimg.szlcsc.com/imported.jpg',
+          params: { 阻值: '10kΩ', 精度: '±1%' },
+          category: '贴片电阻'
+        })
+      ],
+      'merge',
+      { actor: '测试员' }
+    );
+    expect(imported.created).toBe(1);
+    const newItem = (await repo.db.items.toArray()).find((i) => i.mpn === 'NEW-MAIN-IMAGE')!;
+    expect(newItem).toMatchObject({
+      imageUrl: 'https://alimg.szlcsc.com/imported.jpg',
+      category: '贴片电阻',
+      params: { 阻值: '10kΩ', 精度: '±1%' }
+    });
+  });
+
+  it('盘点与仅更新信息导入同样写入立创主图和参数，并保留已有参数值', async () => {
+    const repo = setup();
+    await repo.init();
+    await repo.inbound([baseInput({ qty: 10, batch: '' })], { method: 'manual', actor: '测试员' });
+
+    await repo.importRows(
+      [
+        importRow({
+          lcscCode: 'C8734',
+          mpn: 'STM32F103C8T6',
+          qty: 20,
+          batch: '',
+          imageUrl: 'https://alimg.szlcsc.com/count.jpg',
+          params: { 工作电压: '4.5V~16V' },
+          category: '单片机(MCU/MPU/SOC)'
+        })
+      ],
+      'stocktake',
+      { actor: '测试员' }
+    );
+    let item = (await repo.db.items.toArray()).find((i) => i.lcscCode === 'C8734')!;
+    expect(item).toMatchObject({
+      stock: 20,
+      imageUrl: 'https://alimg.szlcsc.com/count.jpg',
+      category: '单片机(MCU/MPU/SOC)',
+      params: { 工作电压: '4.5V~16V' }
+    });
+
+    await repo.importRows(
+      [
+        importRow({
+          lcscCode: 'C8734',
+          mpn: 'STM32F103C8T6',
+          qty: 9999,
+          batch: '',
+          imageUrl: 'https://alimg.szlcsc.com/meta.jpg',
+          params: { 工作电压: '不应覆盖', CPU最大主频: '72MHz' },
+          category: '单片机(MCU/MPU/SOC)'
+        }),
+        importRow({
+          rowNo: 3,
+          lcscCode: 'C271849',
+          mpn: 'META-NEW-PART',
+          qty: 0,
+          imageUrl: 'https://alimg.szlcsc.com/meta-new.jpg',
+          params: { 容值: '100nF' },
+          batch: 'META'
+        })
+      ],
+      'metadata',
+      { actor: '测试员' }
+    );
+    item = (await repo.db.items.toArray()).find((i) => i.lcscCode === 'C8734')!;
+    expect(item).toMatchObject({
+      stock: 20,
+      imageUrl: 'https://alimg.szlcsc.com/meta.jpg',
+      params: { 工作电压: '4.5V~16V', CPU最大主频: '72MHz' }
+    });
+    const metaNew = (await repo.db.items.toArray()).find((i) => i.mpn === 'META-NEW-PART')!;
+    expect(metaNew).toMatchObject({
+      imageUrl: 'https://alimg.szlcsc.com/meta-new.jpg',
+      params: { 容值: '100nF' },
+      stock: 0
+    });
+  });
+
+  it('可手动切换物料图标偏好且后续入库不会覆盖', async () => {
+    const repo = setup();
+    await repo.init();
+    const res = await repo.inbound(
+      [baseInput({ imageUrl: 'https://alimg.szlcsc.com/main.jpg' })],
+      { method: 'manual', actor: '测试员' }
+    );
+    const id = res.results[0].item.id;
+    expect(res.results[0].item.iconMode).toBeUndefined();
+
+    const builtin = await repo.updateItem(id, { iconMode: 'builtin' });
+    expect(builtin.iconMode).toBe('builtin');
+    await repo.inbound([baseInput({ qty: 2 })], { method: 'manual', actor: '测试员' });
+    let item = (await repo.db.items.toArray()).find((i) => i.id === id)!;
+    expect(item.iconMode).toBe('builtin');
+
+    const auto = await repo.updateItem(id, { iconMode: 'auto' });
+    expect(auto.iconMode).toBe('auto');
+    item = (await repo.db.items.toArray()).find((i) => i.id === id)!;
+    expect(item.iconMode).toBe('auto');
+  });
 });

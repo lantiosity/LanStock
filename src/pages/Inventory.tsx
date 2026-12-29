@@ -569,7 +569,7 @@ export default function Inventory() {
                         </td>
                         <td>
                           <div className="item-cell">
-                            <ItemGlyph category={item.category} size="md" />
+                            <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="md" />
                             <div className="item-cell-main">
                               <button
                                 type="button"
@@ -663,7 +663,7 @@ export default function Inventory() {
                           onChange={() => toggleSelected(item.id)}
                         />
                       </span>
-                      <ItemGlyph category={item.category} size="md" />
+                      <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="md" />
                       <div className="inv-card-title">
                         <strong>{item.mpn}</strong>
                         <span>{item.lcscCode || '无编号'} · {item.brand || '未知品牌'}</span>

@@ -29,6 +29,7 @@ import { Modal } from '@/components/ui/Modal';
 import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { StockStatusBadge } from '@/components/ui/StockStatusBadge';
 import { lcscCategoryOf, priceForQuantity, searchLcsc } from '@/lib/lcsc';
+import { applyLcscMetadata, lookupLcscEnrichmentProduct } from '@/lib/lcsc-enrichment';
 import { applyStockCost } from '@/lib/cost';
 import { cn } from '@/lib/cn';
 import { formatMoney, formatNumber, formatUnitPrice } from '@/lib/format';
@@ -253,20 +254,48 @@ export default function LcscSearch() {
     }
     setAdding(true);
     try {
+      let product = selected;
+      try {
+        // 搜索列表不含规格参数，入库前再取一次商品详情；失败时回退到搜索结果。
+        const detail = await lookupLcscEnrichmentProduct({
+          lcscCode: selected.lcscCode,
+          productUrl: selected.productUrl
+        });
+        if (detail) product = detail;
+      } catch {
+        // 详情查询失败不阻断入库
+      }
+      const meta = applyLcscMetadata(
+        {
+          lcscCode: selected.lcscCode,
+          mpn: selected.mpn || selected.lcscCode,
+          brand: selected.brand,
+          pkg: selected.pkg,
+          category: selectedCategory,
+          description: selected.description,
+          params: selected.params || {},
+          datasheetUrl: selected.datasheetUrl,
+          productUrl: selected.productUrl,
+          imageUrl: selected.imageUrl,
+          supplier: '立创商城'
+        },
+        product
+      );
+      const enrichedMpn = meta.mpn || selected.mpn || selected.lcscCode;
       const res = await repo.inbound(
         [
           {
-            lcscCode: selected.lcscCode,
-            mpn: selected.mpn || selected.lcscCode,
-            brand: selected.brand,
-            pkg: selected.pkg,
-            category: selectedCategory,
-            description: selected.description,
-            params: selected.params || {},
-            datasheetUrl: selected.datasheetUrl,
-            productUrl: selected.productUrl,
-            imageUrl: selected.imageUrl,
-            supplier: '立创商城',
+            lcscCode: meta.lcscCode || selected.lcscCode,
+            mpn: enrichedMpn,
+            brand: meta.brand || '',
+            pkg: meta.pkg || '',
+            category: meta.category || selectedCategory,
+            description: meta.description || '',
+            params: meta.params || {},
+            datasheetUrl: meta.datasheetUrl || '',
+            productUrl: meta.productUrl || '',
+            imageUrl: meta.imageUrl || '',
+            supplier: meta.supplier || '立创商城',
             location: location.trim(),
             batch: batch.trim(),
             qty: modalQty,
@@ -279,7 +308,7 @@ export default function LcscSearch() {
         {
           method: 'lcsc',
           actor: settings.actorName,
-          title: `立创商城入库 · ${selected.mpn}`,
+          title: `立创商城入库 · ${enrichedMpn}`,
           ref: batch.trim() || selected.lcscCode,
           note: `来自立创商城搜索（${selected.lcscCode}），数量 ${modalQty}，单价 ${formatUnitPrice(modalCost)}`
         }
@@ -290,11 +319,11 @@ export default function LcscSearch() {
       }
       const added = res.results[0];
       await refresh();
-      const addedInfo = { itemId: added.item.id, mpn: selected.mpn, qty: modalQty, location: location.trim() };
+      const addedInfo = { itemId: added.item.id, mpn: enrichedMpn, qty: modalQty, location: location.trim() };
       setLastAdded(addedInfo);
       toast.success(
         `${added.created ? '已新建物料并' : '已合并入库'} ${formatNumber(modalQty)} 件`,
-        `${selected.mpn} · ${location.trim()} · 入库后库存 ${formatNumber(added.stockAfter)} 件`
+        `${enrichedMpn} · ${location.trim()} · 入库后库存 ${formatNumber(added.stockAfter)} 件`
       );
       setSelected(null);
     } catch (err) {
@@ -311,7 +340,7 @@ export default function LcscSearch() {
         backLabel="返回入库工作台"
         eyebrow="LCSC SEARCH"
         title="搜索立创商城"
-        description="输入型号、立创编号或关键词查询立创商城公开商品信息。选择入库数量后，系统会按当前数量匹配人民币阶梯价，可直接选择库位完成入库。"
+        description="输入型号、立创编号或关键词查询立创商城公开商品信息。选择入库数量后，系统会按当前数量匹配人民币阶梯价，入库前自动补取商品详情并保存立创主图与规格参数。"
         actions={
           <Link to="/inbound/manual" className={buttonClass('secondary', 'md')}>
             <PackagePlus size={16} />
@@ -668,7 +697,7 @@ export default function LcscSearch() {
               </InlineAlert>
             )}
             <div className="lcsc-add-product">
-              <ItemGlyph category={selectedCategory} size="lg" />
+              <ItemGlyph category={selectedCategory} imageUrl={selected.imageUrl} size="lg" />
               <div className="lcsc-add-product-main">
                 <strong>{selected.mpn}</strong>
                 <span>{selected.lcscCode} · {selected.brand || '未知品牌'} · {selected.pkg || '未填封装'} · {selectedCategory}</span>

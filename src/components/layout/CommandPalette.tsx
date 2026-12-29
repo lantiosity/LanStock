@@ -111,7 +111,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
             subtitle: `${i.category || '其他'} · ${i.brand || '未知品牌'} · 库存 ${i.stock.toLocaleString('zh-CN')} · ${i.location}`,
             keywords: '',
             to: `/inventory?item=${encodeURIComponent(i.id)}`,
-            icon: <ItemGlyph category={i.category} size="xs" />,
+            icon: <ItemGlyph category={i.category} imageUrl={i.imageUrl} iconMode={i.iconMode} size="xs" />,
             group: '库存物料' as const
           }))
       : [];

@@ -720,7 +720,7 @@ export default function ScanInbound() {
                 )}
 
                 <div className="pending-product">
-                  <ItemGlyph category={pending.category || '其他'} size="lg" />
+                  <ItemGlyph category={pending.category || '其他'} imageUrl={pending.imageUrl} size="lg" />
                   <div className="pending-product-main">
                     <strong>{pending.mpn || pending.lcscCode || '等待补全型号'}</strong>
                     <span>

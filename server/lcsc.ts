@@ -22,6 +22,11 @@ export const LCSC_SUPPLIER = '立创商城';
 export const LCSC_CACHE_TTL_MS = 5 * 60 * 1000;
 export const LCSC_CACHE_MAX_ENTRIES = 100;
 export const LCSC_FETCH_TIMEOUT_MS = 15_000;
+/** 商品详情（主图、参数等）变化较少，单独使用更长缓存。 */
+export const LCSC_DETAIL_CACHE_TTL_MS = 30 * 60 * 1000;
+export const LCSC_DETAIL_CACHE_MAX_ENTRIES = 500;
+const MOBILE_DETAIL_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 export const LCSC_DEFAULT_PAGE_SIZE = 30;
 export const LCSC_MIN_PAGE = 1;
 export const LCSC_MAX_PAGE = 50;
@@ -68,6 +73,10 @@ export interface LcscServiceOptions {
 export interface LcscService {
   searchLcsc(query: string, page?: number): Promise<LcscSearchResponse>;
   getLcscProduct(code: string): Promise<LcscProduct | null>;
+  /** 通过立创移动端商品接口获取主图与完整规格参数（不包含可靠的人民币阶梯价）。 */
+  getLcscDetail(code: string): Promise<LcscProduct | null>;
+  /** 通过立创移动端商品接口按商品 ID 获取主图与完整规格参数。 */
+  getLcscItem(id: string): Promise<LcscProduct | null>;
   clearCache(): void;
 }
 
@@ -746,6 +755,140 @@ async function fetchLcedaItemParams(
   return parseLcedaItemParams(extractNextData(html));
 }
 
+/* ------------------------------ 立创移动端商品详情 ------------------------------ */
+
+function mobileHeaders(): Record<string, string> {
+  return {
+    'User-Agent': MOBILE_DETAIL_USER_AGENT,
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    Referer: 'https://m.szlcsc.com/',
+    Origin: 'https://m.szlcsc.com'
+  };
+}
+
+/** 请求立创移动端公开 JSON 接口（商品 ID 解析与商品详情）。 */
+async function fetchMobileJson(
+  url: string,
+  fetchImpl: LcscFetchLike,
+  timeoutMs: number
+): Promise<Record<string, unknown>> {
+  return withTimeout(timeoutMs, fetchImpl, async (signal) => {
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: 'GET',
+        headers: mobileHeaders(),
+        redirect: 'follow',
+        signal
+      });
+    } catch {
+      if (signal.aborted) throw timeoutError();
+      throw new LcscError(502, 'LCSC_UPSTREAM', '无法连接立创商城，请检查网络后重试');
+    }
+    if (!response.ok) {
+      throw new LcscError(502, 'LCSC_UPSTREAM', `立创商城返回异常响应（HTTP ${response.status}），请稍后重试`);
+    }
+    try {
+      const parsed = (await response.json()) as unknown;
+      if (!parsed || typeof parsed !== 'object') throw new Error('empty json');
+      return parsed as Record<string, unknown>;
+    } catch (error) {
+      if (error instanceof LcscError) throw error;
+      if (signal.aborted) throw timeoutError();
+      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城返回了无法识别的数据，请稍后重试');
+    }
+  });
+}
+
+function mobileParams(result: Record<string, unknown>): Record<string, string> {
+  const raw = result.param ?? result.paramList;
+  if (Array.isArray(raw)) {
+    const params: Record<string, string> = {};
+    let count = 0;
+    for (const entry of raw) {
+      const record = asRecord(entry);
+      if (!record) continue;
+      const name = stripHtml(text(record.parameterName ?? record.paramName));
+      const value = stripHtml(
+        text(record.parameterDetailValue) || text(record.parameterValue) || text(record.paramValue)
+      );
+      if (name && value) {
+        params[name] = value;
+        if (++count >= 80) break;
+      }
+    }
+    return params;
+  }
+  return mapParams(raw);
+}
+
+/**
+ * 将移动端商品详情（完整响应或 result 对象）映射为 LcscProduct。
+ * 该接口提供主图与完整规格参数，但匿名请求不返回人民币阶梯价，
+ * 因此 price=0、priceTiers=[]；阶梯价由搜索接口单独补充。
+ */
+export function mapMobileLcscProduct(data: unknown, fallbackId = ''): LcscProduct | null {
+  const outer = asRecord(data);
+  if (!outer) return null;
+  const wrappedResult = asRecord(outer.result);
+  let result: Record<string, unknown>;
+  if (wrappedResult) {
+    if (num(outer.code, 0) !== 200 || outer.ok === false) return null;
+    result = wrappedResult;
+  } else if ('result' in outer || typeof outer.code === 'number') {
+    // 业务错误响应（如 402 未找到）或缺少 result 对象，不作为商品详情。
+    return null;
+  } else {
+    result = outer;
+  }
+  const code = text(result.code).trim();
+  if (!code) return null;
+  const productId = text(result.id).trim() || fallbackId;
+  const minBuy = Math.max(1, Math.trunc(num(result.minBuyNumber, 1)));
+  const stock = Math.max(0, Math.trunc(num(result.stockNumber ?? result.totalStockNumber, 0)));
+  const pdfUrl = text(result.pdfUrl).trim();
+  // 列表图标无需加载百 KB 级原图；立创同时提供与搜索接口一致的 middle 主图。
+  const imageUrl = takeFirstImage(result.image).replace(
+    '/upload/public/product/source/',
+    '/upload/public/product/middle/'
+  );
+  return {
+    lcscCode: code,
+    mpn: text(result.model).trim(),
+    brand: stripHtml(text(result.brandName)),
+    pkg: text(result.encapsulationModel).trim() || text(result.standard).trim(),
+    category: text(result.catalogName).trim(),
+    description: stripHtml(text(result.name)),
+    stock,
+    price: 0,
+    priceTiers: [],
+    minBuy,
+    moq: minBuy,
+    unit: text(result.stockUnit).trim() || '个',
+    stockStatus: text(result.productStockStatus).trim() || (stock > 0 ? 'yes' : 'no'),
+    productUrl: productId ? `${ITEM_URL_BASE}/${productId}.html` : '',
+    imageUrl,
+    datasheetUrl: resolveDatasheetUrl(pdfUrl),
+    params: mobileParams(result),
+    isMro: Boolean(result.isMro ?? result.isMroProduct),
+    supplier: LCSC_SUPPLIER,
+    minPackageQty: Math.max(0, Math.trunc(num(result.productMinEncapsulationNumber ?? result.packageNumber, 0))),
+    minPackageUnit: text(result.packageUnit).trim()
+  };
+}
+
+function mobileProductIdFromPayload(payload: Record<string, unknown>): string | null {
+  if (num(payload.code, 0) !== 200 || payload.ok === false) return null;
+  const id = text(payload.result).trim();
+  return /^\d{1,20}$/.test(id) ? id : null;
+}
+
+function mobileProductFromPayload(payload: Record<string, unknown>, fallbackId = ''): LcscProduct | null {
+  if (num(payload.code, 0) !== 200 || payload.ok === false) return null;
+  return mapMobileLcscProduct(payload, fallbackId);
+}
+
 /* ------------------------------ 缓存与服务 ------------------------------ */
 
 type CacheEntry = { value: LcscSearchResponse; expiresAt: number };
@@ -753,10 +896,20 @@ type CacheStore = {
   entries: Map<string, CacheEntry>;
   inflight: Map<string, Promise<LcscSearchResponse>>;
   paramEntries: Map<string, Record<string, string>>;
+  idEntries: Map<string, { value: string; expiresAt: number }>;
+  detailEntries: Map<string, { value: LcscProduct; expiresAt: number }>;
+  detailInflight: Map<string, Promise<LcscProduct | null>>;
 };
 
 function createStore(): CacheStore {
-  return { entries: new Map(), inflight: new Map(), paramEntries: new Map() };
+  return {
+    entries: new Map(),
+    inflight: new Map(),
+    paramEntries: new Map(),
+    idEntries: new Map(),
+    detailEntries: new Map(),
+    detailInflight: new Map()
+  };
 }
 
 function readCache(store: CacheStore, key: string, now: number): LcscSearchResponse | null {
@@ -884,6 +1037,104 @@ async function enrichLcedaProduct(
   return product;
 }
 
+function assertMobileProductId(raw: unknown): string {
+  const id = text(raw).trim();
+  if (!/^\d{1,20}$/.test(id)) {
+    throw new LcscError(400, 'BAD_REQUEST', '立创商品 ID 格式不正确');
+  }
+  return id;
+}
+
+async function resolveMobileProductId(
+  codeInput: unknown,
+  store: CacheStore,
+  options: LcscServiceOptions
+): Promise<string | null> {
+  const code = assertLcscCode(codeInput).toUpperCase();
+  const now = (options.now ?? Date.now)();
+  const cached = store.idEntries.get(code);
+  if (cached && now < cached.expiresAt) {
+    store.idEntries.delete(code);
+    store.idEntries.set(code, cached);
+    return cached.value;
+  }
+  if (cached) store.idEntries.delete(code);
+
+  const payload = await fetchMobileJson(
+    `${ITEM_URL_BASE}/phone/product/id/by/code?productCode=${encodeURIComponent(code)}`,
+    options.fetchImpl ?? defaultFetchImpl,
+    options.timeoutMs ?? LCSC_FETCH_TIMEOUT_MS
+  );
+  const id = mobileProductIdFromPayload(payload);
+  if (!id) return null;
+  const ttlMs = Math.max(0, options.cacheTtlMs ?? LCSC_DETAIL_CACHE_TTL_MS);
+  store.idEntries.set(code, { value: id, expiresAt: (options.now ?? Date.now)() + ttlMs });
+  while (store.idEntries.size > 1000) {
+    const oldest = store.idEntries.keys().next();
+    if (oldest.done) break;
+    store.idEntries.delete(oldest.value);
+  }
+  return id;
+}
+
+async function fetchMobileProductById(
+  idInput: unknown,
+  store: CacheStore,
+  options: LcscServiceOptions
+): Promise<LcscProduct | null> {
+  const id = assertMobileProductId(idInput);
+  const nowFn = options.now ?? Date.now;
+  const now = nowFn();
+  const cached = store.detailEntries.get(id);
+  if (cached && now < cached.expiresAt) {
+    store.detailEntries.delete(id);
+    store.detailEntries.set(id, cached);
+    return cached.value;
+  }
+  if (cached) store.detailEntries.delete(id);
+
+  const pending = store.detailInflight.get(id);
+  if (pending) return pending;
+
+  const task = (async (): Promise<LcscProduct | null> => {
+    const payload = await fetchMobileJson(
+      `${ITEM_URL_BASE}/phone/p/${encodeURIComponent(id)}`,
+      options.fetchImpl ?? defaultFetchImpl,
+      options.timeoutMs ?? LCSC_FETCH_TIMEOUT_MS
+    );
+    const product = mobileProductFromPayload(payload, id);
+    if (!product) return null;
+    const ttlMs = Math.max(0, options.cacheTtlMs ?? LCSC_DETAIL_CACHE_TTL_MS);
+    const maxEntries = Math.max(
+      1,
+      Math.floor(options.cacheMaxEntries ?? LCSC_DETAIL_CACHE_MAX_ENTRIES)
+    );
+    store.detailEntries.set(id, { value: product, expiresAt: nowFn() + ttlMs });
+    while (store.detailEntries.size > maxEntries) {
+      const oldest = store.detailEntries.keys().next();
+      if (oldest.done) break;
+      store.detailEntries.delete(oldest.value);
+    }
+    return product;
+  })();
+  store.detailInflight.set(id, task);
+  try {
+    return await task;
+  } finally {
+    if (store.detailInflight.get(id) === task) store.detailInflight.delete(id);
+  }
+}
+
+async function fetchMobileProductByCode(
+  codeInput: unknown,
+  store: CacheStore,
+  options: LcscServiceOptions
+): Promise<LcscProduct | null> {
+  const id = await resolveMobileProductId(codeInput, store, options);
+  if (!id) return null;
+  return fetchMobileProductById(id, store, options);
+}
+
 /** 创建一个带独立缓存的立创服务实例（应用与测试均可注入 fetch）。 */
 export function createLcscService(options: LcscServiceOptions = {}): LcscService {
   const store = createStore();
@@ -895,10 +1146,15 @@ export function createLcscService(options: LcscServiceOptions = {}): LcscService
       if (!product || upstream === 'html') return product;
       return enrichLcedaProduct(product, store, options);
     },
+    getLcscDetail: (code) => fetchMobileProductByCode(code, store, options),
+    getLcscItem: (id) => fetchMobileProductById(id, store, options),
     clearCache: () => {
       store.entries.clear();
       store.inflight.clear();
       store.paramEntries.clear();
+      store.idEntries.clear();
+      store.detailEntries.clear();
+      store.detailInflight.clear();
     }
   };
 }
@@ -931,8 +1187,22 @@ export function getLcscProduct(code: string, options: LcscServiceOptions = {}): 
   });
 }
 
+/** 通过立创移动端商品接口按编号查询主图与完整规格参数（不含人民币阶梯价）。 */
+export function getLcscDetail(code: string, options: LcscServiceOptions = {}): Promise<LcscProduct | null> {
+  return fetchMobileProductByCode(code, sharedStore, options);
+}
+
+/** 通过立创移动端商品接口按商品 ID 查询主图与完整规格参数。 */
+export function getLcscItem(id: string, options: LcscServiceOptions = {}): Promise<LcscProduct | null> {
+  return fetchMobileProductById(id, sharedStore, options);
+}
+
 /** 清空模块级默认实例的缓存与进行中的请求记录（主要供测试使用）。 */
 export function clearLcscCache(): void {
   sharedStore.entries.clear();
   sharedStore.inflight.clear();
+  sharedStore.paramEntries.clear();
+  sharedStore.idEntries.clear();
+  sharedStore.detailEntries.clear();
+  sharedStore.detailInflight.clear();
 }

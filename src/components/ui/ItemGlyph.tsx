@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   BatteryCharging,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { categoryFamily, type CategoryFamily } from '@/lib/category';
+import type { IconMode } from '@/types';
 
 type GlyphTone = 'amber' | 'blue' | 'purple' | 'red' | 'green' | 'teal' | 'slate' | 'muted';
 
@@ -41,11 +43,15 @@ export function glyphStyle(category: string) {
 
 export function ItemGlyph({
   category,
+  imageUrl,
+  iconMode,
   size = 'md',
   className,
   iconSize
 }: {
   category?: string;
+  imageUrl?: string;
+  iconMode?: IconMode;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
   className?: string;
   iconSize?: number;
@@ -53,12 +59,42 @@ export function ItemGlyph({
   const g = glyphStyle(category || '其他');
   const Icon = g.icon;
   const dims: Record<string, number> = { xs: 14, sm: 16, md: 20, lg: 24, xl: 30 };
+  const candidate = iconMode === 'builtin' ? '' : normalizeImageUrl(imageUrl);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  useEffect(() => {
+    setFailedUrl(null);
+  }, [candidate]);
+  const showImage = Boolean(candidate) && failedUrl !== candidate;
   return (
     <span
-      className={cn('item-glyph', `glyph-${size}`, `glyph-tone-${g.tone}`, className)}
+      className={cn(
+        'item-glyph',
+        `glyph-${size}`,
+        `glyph-tone-${g.tone}`,
+        showImage && 'has-image',
+        className
+      )}
       aria-hidden="true"
     >
-      <Icon size={iconSize ?? dims[size]} strokeWidth={1.9} />
+      {showImage ? (
+        <img
+          className="item-glyph-img"
+          src={candidate}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          draggable={false}
+          onError={() => setFailedUrl(candidate)}
+        />
+      ) : (
+        <Icon size={iconSize ?? dims[size]} strokeWidth={1.9} />
+      )}
     </span>
   );
+}
+
+function normalizeImageUrl(value: unknown): string {
+  const s = String(value ?? '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
 }

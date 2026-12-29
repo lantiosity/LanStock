@@ -187,7 +187,7 @@ export default function QuickOutbound() {
             />
             {selectedItem && (
               <div className="outbound-selected-item">
-                <ItemGlyph category={selectedItem.category} size="lg" />
+                <ItemGlyph category={selectedItem.category} imageUrl={selectedItem.imageUrl} iconMode={selectedItem.iconMode} size="lg" />
                 <div className="outbound-selected-main">
                   <strong>{selectedItem.mpn}</strong>
                   <span>{selectedItem.lcscCode || '无编号'} · {selectedItem.brand || '未知品牌'} · {selectedItem.pkg || '未填封装'}</span>
@@ -291,7 +291,7 @@ export default function QuickOutbound() {
             {selectedItem ? (
               <>
                 <div className="preview-item">
-                  <ItemGlyph category={selectedItem.category} size="lg" />
+                  <ItemGlyph category={selectedItem.category} imageUrl={selectedItem.imageUrl} iconMode={selectedItem.iconMode} size="lg" />
                   <div>
                     <strong>{selectedItem.mpn}</strong>
                     <span>{selectedItem.lcscCode || '无编号'} · {selectedItem.location}{selectedItem.batch ? ` / ${selectedItem.batch}` : ''}</span>

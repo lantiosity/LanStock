@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -40,6 +40,7 @@ import {
 } from '@/lib/parsers/inventory-import';
 import { repo } from '@/db/repository';
 import type { ImportMode, ImportSummary } from '@/db/repository';
+import { enrichInventoryRows, type InventoryEnrichmentStats } from '@/lib/lcsc-enrichment';
 import { useApp } from '@/context/AppContext';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
@@ -84,6 +85,7 @@ type ImportSuccess = {
   sourceLabel: string;
   summary: ImportSummary;
   skippedErrors: number;
+  lcsc: InventoryEnrichmentStats;
 };
 
 export default function DataCenter() {
@@ -100,6 +102,12 @@ export default function DataCenter() {
   const [importError, setImportError] = useState('');
   const [parsing, setParsing] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importLcscPrice, setImportLcscPrice] = useState(false);
+  const [enrichProgress, setEnrichProgress] = useState<{ done: number; total: number } | null>(null);
+  const [priceProgress, setPriceProgress] = useState<{ done: number; total: number } | null>(null);
+  const [priceWaitSeconds, setPriceWaitSeconds] = useState<number | null>(null);
+  const [skippingPrice, setSkippingPrice] = useState(false);
+  const skipPriceRef = useRef(false);
   const [importSuccess, setImportSuccess] = useState<ImportSuccess | null>(null);
   const [exporting, setExporting] = useState<InventoryExportFormat | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -135,6 +143,14 @@ export default function DataCenter() {
 
   const globalMappingError = result?.errors.find((e) => e.rowNo === 0)?.message ?? '';
   const rowErrors = result?.errors.filter((e) => e.rowNo > 0) ?? [];
+  const lcscCodeCount = useMemo(() => {
+    if (!result) return 0;
+    return new Set(
+      result.rows
+        .map((row) => row.lcscCode.trim().toUpperCase())
+        .filter(Boolean)
+    ).size;
+  }, [result]);
   const canImport = Boolean(raw && result && result.rows.length > 0 && !importing && !globalMappingError);
 
   const setMappingAt = (index: number, value: string) => {
@@ -152,6 +168,12 @@ export default function DataCenter() {
     setImportError('');
     setImportSuccess(null);
     setMode('merge');
+    setImportLcscPrice(false);
+    setEnrichProgress(null);
+    setPriceProgress(null);
+    setPriceWaitSeconds(null);
+    setSkippingPrice(false);
+    skipPriceRef.current = false;
   };
 
   const handleInventoryFile = async (file: File) => {
@@ -202,6 +224,17 @@ export default function DataCenter() {
     setSourceLabel('');
     setImportError('');
     setMode('merge');
+    setImportLcscPrice(false);
+    setEnrichProgress(null);
+    setPriceProgress(null);
+    setPriceWaitSeconds(null);
+    setSkippingPrice(false);
+    skipPriceRef.current = false;
+  };
+
+  const handleSkipPrice = () => {
+    skipPriceRef.current = true;
+    setSkippingPrice(true);
   };
 
   const handleImport = async () => {
@@ -220,6 +253,14 @@ export default function DataCenter() {
               : mode === 'stocktake'
                 ? '表格数量会覆盖已有条目的库存并写入调整流水，可用流水的撤销功能整单回退；表格中未出现的条目不处理。'
                 : '只更新物料信息，不改变任何数量，也不会产生库存流水。'}
+            <br />
+            含立创编号的行会自动补全立创主图、参数与类目（查询失败不影响导入）。
+            {importLcscPrice
+              ? '已勾选“从立创商城导入价格”：按每行导入数量匹配立创阶梯价写入单价，未查到价格时保留表格原价。'
+              : '未勾选“从立创商城导入价格”：单价沿用表格内容。'}
+            {importLcscPrice && lcscCodeCount > 20
+              ? '本次编号较多，价格查询会按立创接口限流自动等待（约每 20 个编号等待 1 分钟），导入中可点击“跳过剩余价格”。'
+              : ''}
           </span>
         </span>
       ),
@@ -227,22 +268,68 @@ export default function DataCenter() {
       tone: mode === 'stocktake' ? 'accent' : 'primary'
     });
     if (!ok) return;
+    const priceRequested = importLcscPrice;
+    skipPriceRef.current = false;
+    setSkippingPrice(false);
+    setPriceProgress(null);
+    setPriceWaitSeconds(null);
     setImporting(true);
     try {
-      const summary = await repo.importRows(result.rows, mode, {
+      const estimatedCodes = new Set(result.rows.map((row) => row.lcscCode).filter(Boolean)).size;
+      setEnrichProgress(estimatedCodes > 0 ? { done: 0, total: estimatedCodes } : null);
+      const enriched = await enrichInventoryRows(result.rows, {
+        importPrice: priceRequested,
+        onProgress: (done, total) => setEnrichProgress({ done, total }),
+        onPriceProgress: (done, total) => {
+          setPriceProgress({ done, total });
+          setPriceWaitSeconds(null);
+        },
+        onPriceWait: (info) => setPriceWaitSeconds(Math.max(1, Math.ceil(info.waitMs / 1000))),
+        shouldStopPrice: () => skipPriceRef.current
+      });
+      setEnrichProgress(null);
+      setPriceProgress(null);
+      setPriceWaitSeconds(null);
+      const stats = enriched.stats;
+      const noteParts = [
+        `数据中心导入 · ${label}${rowErrors.length > 0 ? `，跳过 ${rowErrors.length} 行错误数据` : ''}`,
+        stats.requestedCodes > 0 ? '自动补全立创主图与参数' : '',
+        priceRequested ? '价格选项：从立创商城导入' : ''
+      ].filter(Boolean);
+      const summary = await repo.importRows(enriched.rows, mode, {
         actor: settings.actorName,
         sourceFile: sourceLabel,
-        note: `数据中心导入 · ${label}${rowErrors.length > 0 ? `，跳过 ${rowErrors.length} 行错误数据` : ''}`
+        note: noteParts.join('；')
       });
       await refresh();
-      setImportSuccess({ mode, sourceLabel, summary, skippedErrors: rowErrors.length });
+      setImportSuccess({ mode, sourceLabel, summary, skippedErrors: rowErrors.length, lcsc: stats });
       resetImport();
       const skipped = summary.skipped > 0 ? `，${summary.skipped} 行被跳过` : '';
-      toast.success(`${label}完成`, `新建 ${summary.created} 条、更新 ${summary.updated} 条、写入 ${summary.adjusted} 条库存变动${skipped}。`);
+      const missingCodes = stats.notFoundCodes + stats.failedCodes;
+      const lcscExtra =
+        stats.requestedCodes > 0
+          ? `；立创资料补全 ${stats.enrichedRows} 行${missingCodes > 0 ? `，${missingCodes} 个编号未查到或失败` : ''}`
+          : '';
+      const priceExtra = priceRequested && stats.requestedCodes > 0
+        ? stats.priceRows > 0
+          ? `，按立创阶梯价写入 ${stats.priceRows} 行单价${
+              stats.priceMissingRows > 0 ? `（${stats.priceMissingRows} 行保留原价）` : ''
+            }`
+          : '，未获取到可用立创价格（保留原单价）'
+        : '';
+      toast.success(
+        `${label}完成`,
+        `新建 ${summary.created} 条、更新 ${summary.updated} 条、写入 ${summary.adjusted} 条库存变动${skipped}${lcscExtra}${priceExtra}。`
+      );
     } catch (err) {
       toast.error('导入失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
       setImporting(false);
+      setEnrichProgress(null);
+      setPriceProgress(null);
+      setPriceWaitSeconds(null);
+      setSkippingPrice(false);
+      skipPriceRef.current = false;
     }
   };
 
@@ -349,6 +436,24 @@ export default function DataCenter() {
           新建 {importSuccess.summary.created} 条、更新 {importSuccess.summary.updated} 条、库存变动 {importSuccess.summary.adjusted} 行
           {importSuccess.summary.unchanged > 0 ? `、无变化 ${importSuccess.summary.unchanged} 条` : ''}
           {importSuccess.skippedErrors > 0 ? `；表格中有 ${importSuccess.skippedErrors} 行错误数据未导入` : ''}。
+          {importSuccess.lcsc.requestedCodes > 0 && (
+            <>
+              {' '}
+              立创资料：补全 {importSuccess.lcsc.enrichedRows} 行（{importSuccess.lcsc.foundCodes}/
+              {importSuccess.lcsc.requestedCodes} 个编号）
+              {importSuccess.lcsc.notFoundCodes + importSuccess.lcsc.failedCodes > 0
+                ? `，${importSuccess.lcsc.notFoundCodes + importSuccess.lcsc.failedCodes} 个编号未查到或查询失败`
+                : ''}
+              {importSuccess.lcsc.priceRequested
+                ? `；按立创阶梯价写入 ${importSuccess.lcsc.priceRows} 行单价${
+                    importSuccess.lcsc.priceMissingRows > 0
+                      ? `，${importSuccess.lcsc.priceMissingRows} 行保留原价`
+                      : ''
+                  }`
+                : ''}
+              。
+            </>
+          )}
         </InlineAlert>
       )}
 
@@ -508,6 +613,39 @@ export default function DataCenter() {
                       );
                     })}
                   </div>
+                  <div className="import-lcsc-enrich">
+                    <p className="import-lcsc-auto">
+                      <Sparkles size={14} />
+                      含立创编号的行会在导入前自动补全立创主图、规格参数与类目；单个编号查询失败不影响导入。
+                    </p>
+                    <label className={cn('import-lcsc-option', importLcscPrice && 'is-checked')}>
+                      <input
+                        id="import-lcsc-price"
+                        type="checkbox"
+                        aria-label="从立创商城导入价格"
+                        checked={importLcscPrice}
+                        onChange={(e) => setImportLcscPrice(e.target.checked)}
+                        disabled={importing}
+                      />
+                      <span>
+                        <strong>从立创商城导入价格</strong>
+                        <small>
+                          可选：按每行导入数量匹配立创阶梯价写入库存单价，未查到价格时保留表格原价。
+                          {mode === 'merge'
+                            ? '新条目直接采用该价格；已有条目按该价格作为本次入库成本重算移动加权均价。'
+                            : mode === 'stocktake'
+                              ? '新条目直接采用该价格；已有库存条目仍保留原移动加权均价（盘点只调整数量）。'
+                              : '新增或零库存条目采用该价格；已有库存条目仍保留原移动加权均价。'}
+                        </small>
+                      </span>
+                    </label>
+                    {importLcscPrice && lcscCodeCount > 20 && (
+                      <p className="import-lcsc-ratehint">
+                        本次含 {lcscCodeCount} 个立创编号：主图与参数可快速补全；立创价格接口约每 20 个编号触发限流并需等待约
+                        1 分钟，全部价格预计约 {Math.ceil(lcscCodeCount / 20)} 分钟。可在导入中点击「跳过剩余价格」，或取消勾选价格先快速导入。
+                      </p>
+                    )}
+                  </div>
                 </section>
 
                 <section className="mapping-section">
@@ -591,13 +729,39 @@ export default function DataCenter() {
                         ? `将处理 ${result.rows.length} 行${rowErrors.length > 0 ? `，跳过 ${rowErrors.length} 行错误数据` : ''}`
                         : '当前没有可导入的有效数据'}
                     </span>
+                    {importing && enrichProgress && !priceProgress && (
+                      <span className="import-enrich-progress" role="status">
+                        正在从立创商城补全主图与参数 {enrichProgress.done}/{enrichProgress.total}…
+                      </span>
+                    )}
+                    {importing && priceProgress && (
+                      <span className="import-enrich-progress" role="status">
+                        {priceWaitSeconds !== null
+                          ? `立创价格接口限流，等待约 ${priceWaitSeconds} 秒后继续（已匹配 ${priceProgress.done}/${priceProgress.total}）…`
+                          : `正在从立创商城获取阶梯价 ${priceProgress.done}/${priceProgress.total}…`}
+                      </span>
+                    )}
                   </div>
                   <div className="import-confirm-actions">
-                    <Button variant="secondary" onClick={resetImport} disabled={importing}>
-                      取消
-                    </Button>
+                    {importing && priceProgress ? (
+                      <Button variant="secondary" onClick={handleSkipPrice} disabled={skippingPrice}>
+                        {skippingPrice ? '正在跳过…' : '跳过剩余价格'}
+                      </Button>
+                    ) : (
+                      <Button variant="secondary" onClick={resetImport} disabled={importing}>
+                        取消
+                      </Button>
+                    )}
                     <Button icon={<CheckCircle2 size={17} />} loading={importing} disabled={!canImport} onClick={() => void handleImport()}>
-                      {importing ? '正在导入…' : `确认${MODE_LABELS[mode]}${result && result.rows.length > 0 ? `（${result.rows.length} 行）` : ''}`}
+                      {importing
+                        ? priceProgress
+                          ? priceWaitSeconds !== null
+                            ? `等待立创限流约 ${priceWaitSeconds} 秒`
+                            : `获取立创阶梯价 ${priceProgress.done}/${priceProgress.total}`
+                          : enrichProgress
+                            ? `补全立创资料 ${enrichProgress.done}/${enrichProgress.total}`
+                            : '正在导入…'
+                        : `确认${MODE_LABELS[mode]}${result && result.rows.length > 0 ? `（${result.rows.length} 行）` : ''}`}
                     </Button>
                   </div>
                 </div>

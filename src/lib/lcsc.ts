@@ -49,11 +49,70 @@ export async function searchLcsc(keyword: string, page = 1): Promise<LcscSearchR
 }
 
 /** 精确查询立创编号，未找到返回 null。 */
-export async function lookupLcsc(code: string): Promise<LcscProduct | null> {
+export async function lookupLcsc(
+  code: string,
+  options: { timeoutMs?: number } = {}
+): Promise<LcscProduct | null> {
   const clean = code.trim().toUpperCase();
   if (!/^C\d{3,}$/.test(clean)) return null;
-  const res = await getJson<LcscProductResponse>(`/api/lcsc/product/${encodeURIComponent(clean)}`, 25_000);
+  const timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 25_000;
+  const res = await getJson<LcscProductResponse>(`/api/lcsc/product/${encodeURIComponent(clean)}`, timeoutMs);
   return res.item ?? null;
+}
+
+/** 从立创商品链接中提取 item.szlcsc.com 的数字商品 ID。 */
+export function lcscItemIdFromUrl(value: string): string {
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== 'https:' || url.hostname !== 'item.szlcsc.com') return '';
+    const match = /^\/(\d{1,20})\.html$/.exec(url.pathname);
+    return match?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+async function lookupLcscMetadataPath(
+  path: string,
+  timeoutMs: number
+): Promise<LcscProduct | null> {
+  try {
+    const res = await getJson<LcscProductResponse>(path, timeoutMs);
+    return res.item ?? null;
+  } catch (err) {
+    // 查无此编号/商品时返回 null，交由调用方决定是否回退到其他数据源。
+    if (err instanceof LcscClientError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+/**
+ * 通过移动端商品详情接口获取主图与完整规格参数（不含人民币阶梯价）。
+ * 比搜索接口更适合批量补全，且不受搜索接口突发限流影响。
+ */
+export async function lookupLcscDetail(
+  code: string,
+  options: { timeoutMs?: number } = {}
+): Promise<LcscProduct | null> {
+  const clean = code.trim().toUpperCase();
+  if (!/^C\d{3,}$/.test(clean)) return null;
+  return lookupLcscMetadataPath(
+    `/api/lcsc/detail/${encodeURIComponent(clean)}`,
+    options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 15_000
+  );
+}
+
+/** 按立创数字商品 ID 获取主图与完整规格参数。 */
+export async function lookupLcscItem(
+  id: string,
+  options: { timeoutMs?: number } = {}
+): Promise<LcscProduct | null> {
+  const clean = id.trim();
+  if (!/^\d{1,20}$/.test(clean)) return null;
+  return lookupLcscMetadataPath(
+    `/api/lcsc/item/${encodeURIComponent(clean)}`,
+    options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 15_000
+  );
 }
 
 /** 按数量匹配立创阶梯价（用于入库单价默认值）。 */

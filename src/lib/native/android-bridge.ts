@@ -41,7 +41,10 @@ import { createCapacitorFetch, type NativeHttpClient } from './native-http';
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
 
 type JsonObject = Record<string, unknown>;
-type LcscRouteService = Pick<LcscService, 'searchLcsc' | 'getLcscProduct'>;
+type LcscRouteService = Pick<
+  LcscService,
+  'searchLcsc' | 'getLcscProduct' | 'getLcscDetail' | 'getLcscItem'
+>;
 
 interface NativeSystemIdentityPlugin {
   getIdentity(): Promise<{ deviceName?: string; username?: string }>;
@@ -182,6 +185,32 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
       }
       const item = await lcsc.getLcscProduct(code);
       if (!item) return jsonError(404, 'NOT_FOUND', '未找到该立创编号');
+      const body: LcscProductResponse = { item };
+      return json(200, body);
+    }
+    if (url.pathname.startsWith('/api/lcsc/detail/')) {
+      const rawCode = url.pathname.slice('/api/lcsc/detail/'.length);
+      let code: string;
+      try {
+        code = decodeURIComponent(rawCode);
+      } catch {
+        throw new LcscError(400, 'BAD_REQUEST', '立创编号格式不正确');
+      }
+      const item = await lcsc.getLcscDetail(code);
+      if (!item) return jsonError(404, 'NOT_FOUND', '未找到该立创编号');
+      const body: LcscProductResponse = { item };
+      return json(200, body);
+    }
+    if (url.pathname.startsWith('/api/lcsc/item/')) {
+      const rawId = url.pathname.slice('/api/lcsc/item/'.length);
+      let id: string;
+      try {
+        id = decodeURIComponent(rawId);
+      } catch {
+        throw new LcscError(400, 'BAD_REQUEST', '立创商品 ID 格式不正确');
+      }
+      const item = await lcsc.getLcscItem(id);
+      if (!item) return jsonError(404, 'NOT_FOUND', '未找到该立创商品');
       const body: LcscProductResponse = { item };
       return json(200, body);
     }

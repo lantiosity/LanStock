@@ -242,7 +242,7 @@ export default function ScanOutbound() {
               <div className="candidate-list">
                 {result.candidates.map((item) => (
                   <button key={item.id} type="button" className="candidate-row" onClick={() => goQuick(item, result.qrQty)}>
-                    <ItemGlyph category={item.category} size="md" />
+                    <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="md" />
                     <span className="candidate-main">
                       <strong>{item.mpn}</strong>
                       <small>{item.lcscCode || '无编号'} · {item.brand || '未知品牌'} · {item.pkg || '未填封装'}</small>

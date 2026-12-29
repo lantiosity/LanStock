@@ -123,6 +123,7 @@ export type UpdateItemPatch = Partial<
     | 'datasheetUrl'
     | 'productUrl'
     | 'imageUrl'
+    | 'iconMode'
     | 'supplier'
     | 'location'
     | 'batch'
@@ -181,7 +182,7 @@ type InboundProcessed = {
 
 const META_KEYS = [
   'lcscCode', 'mpn', 'brand', 'pkg', 'category', 'description', 'params',
-  'datasheetUrl', 'productUrl', 'imageUrl', 'supplier', 'location', 'batch',
+  'datasheetUrl', 'productUrl', 'imageUrl', 'iconMode', 'supplier', 'location', 'batch',
   'minStock', 'moq', 'notes'
 ] as const;
 
@@ -653,7 +654,7 @@ export class InventoryRepository {
             params: { ...cleanParams(rawInput.params), ...existing.params },
             datasheetUrl: existing.datasheetUrl || safeUrl(rawInput.datasheetUrl),
             productUrl: existing.productUrl || safeUrl(rawInput.productUrl),
-            imageUrl: existing.imageUrl || safeUrl(rawInput.imageUrl),
+            imageUrl: safeUrl(rawInput.imageUrl) || existing.imageUrl,
             supplier:
               existing.supplier || clampText(rawInput.supplier, 60) || (existing.lcscCode || code ? '立创商城' : ''),
             minStock: existing.minStock > 0 ? existing.minStock : safeNonNegInt(rawInput.minStock, 0),
@@ -932,6 +933,7 @@ export class InventoryRepository {
           if (cleanLine(patch.imageUrl) && !safeUrl(patch.imageUrl)) throw new Error('图片链接需以 http:// 或 https:// 开头');
           candidate.imageUrl = safeUrl(patch.imageUrl);
         }
+        if (patch.iconMode !== undefined) candidate.iconMode = patch.iconMode === 'builtin' ? 'builtin' : 'auto';
         if (patch.supplier !== undefined) candidate.supplier = clampText(patch.supplier, 60);
         if (patch.location !== undefined) candidate.location = clampText(patch.location, 40) || existing.location;
         if (patch.batch !== undefined) candidate.batch = clampText(patch.batch, 80);
@@ -1184,6 +1186,20 @@ export class InventoryRepository {
               candidate.productUrl = pu;
               metaChanged = true;
             }
+            const img = safeUrl(row.imageUrl);
+            if (img && candidate.imageUrl !== img) {
+              candidate.imageUrl = img;
+              metaChanged = true;
+            }
+            const incomingParams = cleanParams(row.params);
+            const mergedParams = { ...incomingParams, ...(candidate.params ?? {}) };
+            if (
+              Object.keys(incomingParams).length > 0 &&
+              stableStringify(candidate.params ?? {}) !== stableStringify(mergedParams)
+            ) {
+              candidate.params = mergedParams;
+              metaChanged = true;
+            }
             if (!candidate.category) {
               candidate.category = inferCategory({ description: candidate.description, mpn: candidate.mpn, pkg: candidate.pkg });
               metaChanged = true;
@@ -1242,10 +1258,10 @@ export class InventoryRepository {
               pkg: clampText(row.pkg, 80),
               category: normalizeCategory(row.category) || inferCategory({ description: row.description, mpn: initialMpn, pkg: row.pkg }),
               description: clampText(row.description, 500),
-              params: {},
+              params: cleanParams(row.params),
               datasheetUrl: safeUrl(row.datasheetUrl),
               productUrl: safeUrl(row.productUrl),
-              imageUrl: '',
+              imageUrl: safeUrl(row.imageUrl),
               supplier: clampText(row.supplier, 60) || (code ? '立创商城' : ''),
               location: clampText(row.location, 40) || '默认库位',
               batch: clampText(row.batch, 80),
@@ -1383,6 +1399,20 @@ export class InventoryRepository {
               candidate.productUrl = pu;
               changed = true;
             }
+            const img = safeUrl(row.imageUrl);
+            if (img && candidate.imageUrl !== img) {
+              candidate.imageUrl = img;
+              changed = true;
+            }
+            const incomingParams = cleanParams(row.params);
+            const mergedParams = { ...incomingParams, ...(candidate.params ?? {}) };
+            if (
+              Object.keys(incomingParams).length > 0 &&
+              stableStringify(candidate.params ?? {}) !== stableStringify(mergedParams)
+            ) {
+              candidate.params = mergedParams;
+              changed = true;
+            }
             if (!candidate.category) {
               candidate.category = inferCategory({ description: candidate.description, mpn: candidate.mpn, pkg: candidate.pkg });
               changed = true;
@@ -1423,10 +1453,10 @@ export class InventoryRepository {
               pkg: clampText(row.pkg, 80),
               category: normalizeCategory(row.category) || inferCategory({ description: row.description, mpn: initialMpn, pkg: row.pkg }),
               description: clampText(row.description, 500),
-              params: {},
+              params: cleanParams(row.params),
               datasheetUrl: safeUrl(row.datasheetUrl),
               productUrl: safeUrl(row.productUrl),
-              imageUrl: '',
+              imageUrl: safeUrl(row.imageUrl),
               supplier: clampText(row.supplier, 60) || (code ? '立创商城' : ''),
               location: clampText(row.location, 40) || '默认库位',
               batch: clampText(row.batch, 80),
@@ -1484,8 +1514,10 @@ export class InventoryRepository {
         pkg: r.pkg,
         category: r.category,
         description: r.description,
+        params: r.params,
         datasheetUrl: r.datasheetUrl,
         productUrl: r.productUrl,
+        imageUrl: r.imageUrl,
         supplier: r.supplier,
         location: r.location,
         batch: r.batch,

@@ -108,6 +108,7 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
   const [adjustError, setAdjustError] = useState('');
   const [adjustBusy, setAdjustBusy] = useState(false);
   const [printing, setPrinting] = useState(false);
+  const [iconSaving, setIconSaving] = useState(false);
 
   useEffect(() => {
     setTab('overview');
@@ -190,6 +191,26 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
       setFormError(err instanceof Error ? err.message : '保存失败，请稍后重试');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleIcon = async () => {
+    if (!item.imageUrl || iconSaving) return;
+    const next = item.iconMode === 'builtin' ? 'auto' : 'builtin';
+    setIconSaving(true);
+    try {
+      await repo.updateItem(item.id, { iconMode: next });
+      await refresh();
+      toast.success(
+        next === 'builtin' ? '已切换为内置类目图标' : '已切换为立创主图',
+        next === 'builtin'
+          ? '该偏好会随物料信息同步到其他设备，可随时切换回来。'
+          : '有立创主图时优先显示主图；无主图时自动使用内置类目图标。'
+      );
+    } catch (err) {
+      toast.error('图标切换失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setIconSaving(false);
     }
   };
 
@@ -306,7 +327,21 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
         footer={footer}
       >
         <div className="item-drawer-hero">
-          <ItemGlyph category={item.category} size="xl" />
+          <div className="item-drawer-icon">
+            <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="xl" />
+            {item.imageUrl && !archived && (
+              <button
+                type="button"
+                className="icon-mode-toggle"
+                onClick={() => void handleToggleIcon()}
+                disabled={iconSaving}
+                aria-label={item.iconMode === 'builtin' ? '切换为立创商城主图' : '切换为内置类目图标'}
+                title={item.iconMode === 'builtin' ? '切换为立创商城主图' : '切换为内置类目图标'}
+              >
+                {item.iconMode === 'builtin' ? '用立创主图' : '用类目图标'}
+              </button>
+            )}
+          </div>
           <div className="item-drawer-title">
             <div className="drawer-code-row">
               {item.lcscCode ? <span className="code-tag">{item.lcscCode}</span> : <span className="code-tag muted">无编号</span>}

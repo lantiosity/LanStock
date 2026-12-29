@@ -12,12 +12,13 @@ import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { StockStatusBadge } from '@/components/ui/StockStatusBadge';
 import { ITEM_CATEGORIES } from '@/lib/constants';
 import { lcscCategoryOf, lookupLcsc } from '@/lib/lcsc';
+import { applyLcscMetadata, lookupLcscEnrichmentProduct } from '@/lib/lcsc-enrichment';
 import { applyStockCost } from '@/lib/cost';
 import { formatMoney, formatNumber, formatUnitPrice } from '@/lib/format';
 import { findExistingItem, itemStockState } from '@/lib/inventory';
 import { inferCategory, normCode, parseMoney, parseQty } from '@/lib/normalize';
 import type { LcscProduct } from '@shared/contracts';
-import type { Item } from '@/types';
+import type { InboundInput, Item } from '@/types';
 
 type FormState = {
   lcscCode: string;
@@ -81,6 +82,9 @@ export default function ManualInbound() {
     [form.description, form.mpn, form.pkg]
   );
   const effectiveCategory = form.category || inferredCategory;
+  const lookupMatches = Boolean(lookupProduct && normCode(lookupProduct.lcscCode) === normCode(form.lcscCode));
+  const previewParams = lookupMatches ? params : {};
+  const previewImageUrl = lookupMatches ? lookupProduct?.imageUrl || '' : '';
   const qtyNumber = parseQty(form.qty);
   const costNumber = parseMoney(form.unitCost);
   const existing = useMemo(() => {
@@ -165,28 +169,48 @@ export default function ManualInbound() {
     try {
       const code = normCode(form.lcscCode);
       const mpn = form.mpn.trim() || code;
-      const res = await repo.inbound(
-        [
-          {
-            lcscCode: code,
-            mpn,
-            brand: form.brand,
-            pkg: form.pkg,
-            category: effectiveCategory,
-            description: form.description,
-            params,
-            datasheetUrl: form.datasheetUrl,
-            productUrl: form.productUrl,
-            supplier: form.supplier || (code ? '立创商城' : ''),
-            location: form.location,
-            batch: form.batch,
-            qty: qtyNumber,
-            unitCost: costNumber,
-            minStock: Number(form.minStock || 0),
-            moq: form.moq.trim() === '' ? 0 : Number(form.moq),
-            notes: form.notes
+      let matchedProduct = lookupMatches ? lookupProduct : null;
+      if (code && !matchedProduct) {
+        try {
+          // 未点击“带出资料”时，保存前自动查询一次；失败不阻断手动入库。
+          const product = await lookupLcscEnrichmentProduct({ lcscCode: code });
+          if (product) {
+            matchedProduct = product;
+            setLookupProduct(product);
+            setParams(product.params || {});
           }
-        ],
+        } catch {
+          // 立创不可用时仍按手动填写内容入库
+        }
+      }
+      let input: InboundInput = {
+        lcscCode: code,
+        mpn,
+        brand: form.brand,
+        pkg: form.pkg,
+        category: effectiveCategory,
+        description: form.description,
+        params: matchedProduct
+          ? { ...(matchedProduct.params || {}), ...(lookupMatches ? params : {}) }
+          : {},
+        datasheetUrl: form.datasheetUrl,
+        productUrl: form.productUrl,
+        imageUrl: matchedProduct?.imageUrl || '',
+        supplier: form.supplier || (code ? '立创商城' : ''),
+        location: form.location,
+        batch: form.batch,
+        qty: qtyNumber,
+        unitCost: costNumber,
+        minStock: Number(form.minStock || 0),
+        moq: form.moq.trim() === '' ? 0 : Number(form.moq),
+        notes: form.notes
+      };
+      if (matchedProduct) {
+        input = applyLcscMetadata(input, matchedProduct);
+        if (categoryEdited && form.category.trim()) input.category = form.category.trim();
+      }
+      const res = await repo.inbound(
+        [input],
         {
           method: 'manual',
           actor: settings.actorName,
@@ -220,7 +244,7 @@ export default function ManualInbound() {
         backLabel="返回入库工作台"
         eyebrow="MANUAL INBOUND"
         title="手动录入物料"
-        description="没有订单文件或包装码时，直接填写信息即可入库。填写立创编号可以自动带出型号、品牌、封装与参考价。"
+        description="没有订单文件或包装码时，直接填写信息即可入库。填写立创编号后，提交时会自动补全立创主图、规格参数与缺失的物料资料，也可先点击「带出资料」预览。"
       />
 
       <div className="form-layout">
@@ -237,7 +261,7 @@ export default function ManualInbound() {
             <div className="lcsc-assist-icon"><Sparkles size={18} /></div>
             <div className="lcsc-assist-main">
               <strong>从立创商城带出资料</strong>
-              <span>输入立创编号，自动补全型号、品牌、封装、参考单价与规格参数</span>
+              <span>输入立创编号，自动补全立创主图、型号、品牌、封装、参考单价与规格参数</span>
             </div>
             <div className="lcsc-assist-controls">
               <Input
@@ -419,7 +443,7 @@ export default function ManualInbound() {
               )}
             </div>
             <div className="preview-item">
-              <ItemGlyph category={effectiveCategory} size="lg" />
+              <ItemGlyph category={effectiveCategory} imageUrl={previewImageUrl} size="lg" />
               <div>
                 <strong>{form.mpn.trim() || '未填写型号'}</strong>
                 <span>{normCode(form.lcscCode) || '无立创编号'} · {form.brand.trim() || '未填品牌'} · {form.pkg.trim() || '未填封装'}</span>
@@ -447,7 +471,7 @@ export default function ManualInbound() {
               <div><span>本次入库金额</span><strong>{qtyNumber !== null && costNumber !== null ? formatMoney(qtyNumber * costNumber) : '—'}</strong></div>
               <div><span>库位 / 批次</span><strong>{form.location.trim() || '—'}{form.batch.trim() ? ` / ${form.batch.trim()}` : ''}</strong></div>
               <div><span>分类</span><strong>{effectiveCategory}</strong></div>
-              <div><span>带出参数</span><strong>{Object.keys(params).length > 0 ? `${Object.keys(params).length} 项` : '无'}</strong></div>
+              <div><span>带出参数</span><strong>{Object.keys(previewParams).length > 0 ? `${Object.keys(previewParams).length} 项` : '无'}</strong></div>
             </div>
           </div>
 
