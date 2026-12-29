@@ -255,6 +255,85 @@ export function planOutbound(items: Item[], requirements: OutboundRequirement[])
   };
 }
 
+export type OutboundPoolSelection = {
+  plan: OutboundPlan | null;
+  isDemo: boolean;
+  error: string | null;
+};
+
+/**
+ * 为界面选择「真实」或「演示」出库池并生成规划（绝不混用同一池中的两种库存）。
+ *
+ * 规则：
+ * - 任一行手动指定了库存条目时，整单只能使用该条目所属的池；手动指定的条目不可用
+ *   或同时指定了演示与真实条目时返回错误，避免静默改为匹配其他批次或混合扣减。
+ * - 未手动指定时优先使用真实库存；真实池完全无法满足任何数量时才回退演示池，
+ *   这样载入演示数据试算 BOM 的流程可用，而真实出库不会被演示批次占用。
+ * 调用方必须把返回的 isDemo 原样传给仓储的 outbound，保证与规划使用同一池。
+ */
+export function planOutboundForPool(
+  items: Item[],
+  requirements: OutboundRequirement[]
+): OutboundPoolSelection {
+  const active = items.filter(isActiveItem);
+  const byId = new Map(active.map((item) => [item.id, item] as const));
+  const preferredPools = new Set<boolean>();
+  for (const requirement of requirements) {
+    if (!requirement.preferredItemId) continue;
+    const picked = byId.get(requirement.preferredItemId);
+    if (!picked) {
+      return {
+        plan: null,
+        isDemo: false,
+        error: '手动指定的库存条目不存在或已归档，请重新选择'
+      };
+    }
+    preferredPools.add(Boolean(picked.isDemo));
+  }
+  if (preferredPools.size > 1) {
+    return {
+      plan: null,
+      isDemo: false,
+      error: '同一张出库单不能同时包含演示库存与真实库存，请分批出库'
+    };
+  }
+
+  const attempt = (pool: Item[], isDemo: boolean): OutboundPoolSelection => {
+    try {
+      return { plan: planOutbound(pool, requirements), isDemo, error: null };
+    } catch (error) {
+      return {
+        plan: null,
+        isDemo,
+        error: error instanceof Error ? error.message : '生成出库计划失败'
+      };
+    }
+  };
+
+  if (preferredPools.size === 1) {
+    const isDemo = preferredPools.has(true);
+    return attempt(
+      active.filter((item) => Boolean(item.isDemo) === isDemo),
+      isDemo
+    );
+  }
+
+  const realSelection = attempt(
+    active.filter((item) => !item.isDemo),
+    false
+  );
+  if (realSelection.plan && realSelection.plan.totalFulfilled > 0) return realSelection;
+  // 需求本身非法时真实池与演示池都会抛同样的错，直接返回真实池的错误供排查。
+  if (!realSelection.plan) return realSelection;
+
+  const demoPool = active.filter((item) => Boolean(item.isDemo));
+  if (demoPool.length > 0) {
+    const demoSelection = attempt(demoPool, true);
+    if (demoSelection.plan && demoSelection.plan.totalFulfilled > 0) return demoSelection;
+  }
+  return realSelection;
+}
+
 export function validateOutboundPlan(plan: OutboundPlan, allowPartial: boolean): void {
   if (plan.lines.length === 0) throw new Error('没有可出库的明细');
   if (plan.totalFulfilled <= 0) throw new Error('库存不足，没有任何明细可以出库');

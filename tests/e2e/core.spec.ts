@@ -246,6 +246,8 @@ test.describe('出库流程', () => {
     await expect(page.locator('#bom-project')).toHaveValue('环境节点主板 V1.2');
     await expect(page.locator('.order-summary')).toContainText('8 种');
     await page.locator('#bom-multiplier').fill('5');
+    // 仅演示库存时 BOM 走演示池并明确提示，不再因演示隔离被仓储层按“无库存”拒绝。
+    await expect(page.locator('.inline-alert', { hasText: '正在使用演示库存' })).toBeVisible();
     await expect(page.locator('.inline-alert', { hasText: '检测到缺料' })).toBeVisible();
     await expect(page.locator('.shortage-text', { hasText: '缺 1 件' })).toBeVisible();
     const confirm = page.locator('.order-confirm-actions .btn-primary');
@@ -285,6 +287,7 @@ test.describe('出库流程', () => {
     await page.getByRole('button', { name: /载入示例出库清单/ }).click();
     await expect(page.locator('.bulk-table tbody tr')).toHaveCount(3);
     await expect(page.locator('#bulk-project')).toHaveValue('教学套件领料清单');
+    await expect(page.locator('.inline-alert', { hasText: '正在使用演示库存' })).toBeVisible();
     await expect(page.locator('.inline-alert', { hasText: '检测到缺料' })).toBeVisible();
     const confirm = page.locator('.order-confirm-actions .btn-primary');
     await expect(confirm).toBeDisabled();

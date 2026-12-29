@@ -24,7 +24,7 @@ import { Field, Input, Textarea } from '@/components/ui/Field';
 import { Switch } from '@/components/ui/Misc';
 import { FileDrop } from '@/components/ui/FileDrop';
 import { parseBulkOutboundFile, parseBulkOutboundText, type BulkOutboundLine } from '@/lib/parsers/bulk';
-import { planOutbound } from '@/lib/inventory';
+import { planOutboundForPool } from '@/lib/inventory';
 import type { PlannedOutboundLine } from '@/types';
 import { downloadTemplateCsv } from '@/lib/exporters';
 import { formatMoney, formatNumber } from '@/lib/format';
@@ -86,14 +86,12 @@ export default function BulkOutbound() {
       })),
     [draft]
   );
-  const plan = useMemo(() => {
+  const poolSelection = useMemo(() => {
     if (!hasPreview) return null;
-    try {
-      return planOutbound(items, requirements);
-    } catch {
-      return null;
-    }
+    return planOutboundForPool(items, requirements);
   }, [items, requirements, hasPreview]);
+  const plan = poolSelection?.plan ?? null;
+  const planIsDemo = Boolean(plan && poolSelection?.isDemo);
 
   const loadDraft = (lines: BulkOutboundLine[], lineWarnings: string[], label: string) => {
     if (lines.length > 1000) throw new Error('单次最多导入 1,000 行出库清单，请拆分后分批出库');
@@ -185,6 +183,7 @@ export default function BulkOutbound() {
         ref: project,
         allowPartial,
         sourceFile: sourceLabel,
+        isDemo: planIsDemo,
         note: `批量清单 ${draft.length} 行，需求 ${plan.totalRequested} 件，出库 ${plan.totalFulfilled} 件，缺口 ${plan.totalShortage} 件`
       });
       await refresh();
@@ -350,6 +349,18 @@ export default function BulkOutbound() {
               </div>
             </div>
           </div>
+
+          {plan && planIsDemo && (
+            <InlineAlert tone="info" icon={<Info size={18} />} title="正在使用演示库存">
+              当前清单仅匹配演示条目；确认后生成演示出库记录，不会影响真实库存。
+            </InlineAlert>
+          )}
+
+          {poolSelection?.error && (
+            <InlineAlert tone="danger" icon={<AlertTriangle size={18} />} title="无法生成出库计划">
+              {poolSelection.error}
+            </InlineAlert>
+          )}
 
           {plan && plan.totalShortage > 0 && (
             <InlineAlert

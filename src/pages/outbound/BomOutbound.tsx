@@ -27,7 +27,7 @@ import { FileDrop } from '@/components/ui/FileDrop';
 import { Switch } from '@/components/ui/Misc';
 import { InventoryItemPicker } from '@/components/inventory/ItemPicker';
 import { parseBomFile, parseBomText, type ParsedBom } from '@/lib/parsers/bom';
-import { planOutbound } from '@/lib/inventory';
+import { planOutboundForPool } from '@/lib/inventory';
 import type { PlannedOutboundLine } from '@/types';
 import { downloadTemplateCsv } from '@/lib/exporters';
 import { cn } from '@/lib/cn';
@@ -116,14 +116,12 @@ export default function BomOutbound() {
     }));
   }, [draft, multiplier, multiplierValid, hasPreview]);
 
-  const plan = useMemo(() => {
+  const poolSelection = useMemo(() => {
     if (!hasPreview || !multiplierValid) return null;
-    try {
-      return planOutbound(items, requirements);
-    } catch {
-      return null;
-    }
+    return planOutboundForPool(items, requirements);
   }, [items, requirements, hasPreview, multiplierValid]);
+  const plan = poolSelection?.plan ?? null;
+  const planIsDemo = Boolean(plan && poolSelection?.isDemo);
 
   const loadDraft = (parsed: ParsedBom, label: string) => {
     if (parsed.lines.length > MAX_BOM_LINES) {
@@ -249,6 +247,7 @@ export default function BomOutbound() {
         ref: project,
         allowPartial,
         sourceFile: sourceLabel,
+        isDemo: planIsDemo,
         note: `BOM ${draft.length} 行，计划 ${multiplier} 套，需求 ${plan.totalRequested} 件，出库 ${plan.totalFulfilled} 件，缺口 ${plan.totalShortage} 件`
       });
       await refresh();
@@ -452,6 +451,18 @@ export default function BomOutbound() {
           {plan && overLimit && (
             <InlineAlert tone="danger" icon={<AlertTriangle size={18} />} title="需求数量过大">
               某一行需求超过 10 亿件，请降低计划套数或拆分 BOM 后再试。
+            </InlineAlert>
+          )}
+
+          {poolSelection?.error && (
+            <InlineAlert tone="danger" icon={<AlertTriangle size={18} />} title="无法生成出库计划">
+              {poolSelection.error}
+            </InlineAlert>
+          )}
+
+          {plan && planIsDemo && (
+            <InlineAlert tone="info" icon={<Info size={18} />} title="正在使用演示库存">
+              当前 BOM 仅匹配演示条目；确认后生成演示出库记录，不会影响真实库存。
             </InlineAlert>
           )}
 

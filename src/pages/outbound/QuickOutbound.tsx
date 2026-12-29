@@ -125,7 +125,8 @@ export default function QuickOutbound() {
           project: projectText,
           note: noteText,
           title: projectText ? `手动出库 · ${projectText}` : `手动出库 · ${selectedItem.mpn}`,
-          allowPartial: false
+          allowPartial: false,
+          isDemo: Boolean(selectedItem.isDemo)
         }
       );
       await refresh();

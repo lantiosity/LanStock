@@ -230,6 +230,7 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
     try {
       const res = await repo.adjustStock(item.id, value, {
         actor: settings.actorName,
+        isDemo: Boolean(item.isDemo),
         note: adjustNote.trim() || `盘点调整：${item.stock} → ${value}`
       });
       await refresh();
