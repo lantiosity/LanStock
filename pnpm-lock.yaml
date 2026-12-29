@@ -81,6 +81,9 @@ importers:
         specifier: ^7.4.1
         version: 7.4.1
     devDependencies:
+      7zip-bin:
+        specifier: 5.2.0
+        version: 5.2.0
       '@capacitor/cli':
         specifier: 9.2.1
         version: 9.2.1(supports-color@8.1.1)
@@ -158,6 +161,9 @@ importers:
         version: 3.3.1
 
 packages:
+
+  7zip-bin@5.2.0:
+    resolution: {integrity: sha512-ukTPVhqG4jNzMro2qA9HSCSSVJN3aN7tlb+hfqYCt3ER0yWroeA2VR38MNrOHLQ/cVj+DaIMad0kFCtWWowh/A==}
 
   '@apideck/better-ajv-errors@0.3.7':
     resolution: {integrity: sha512-TajUJwGWbDwkCx/CZi7tRE8PVB7simCvKJfHUsSdvps+aTM/PDPP4gkLmKnc+x3CE//y9i/nj74GqdL/hwk7Iw==}
@@ -4919,6 +4925,8 @@ packages:
     engines: {node: '>= 10'}
 
 snapshots:
+
+  7zip-bin@5.2.0: {}
 
   '@apideck/better-ajv-errors@0.3.7(ajv@8.21.0)':
     dependencies:
