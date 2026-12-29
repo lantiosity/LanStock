@@ -12,7 +12,10 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  ImageAsset,
   ServerStorageGetResponse,
+  ServerStorageImageAssetResponse,
+  ServerStoragePutImageAssetResponse,
   ServerStoragePutResponse,
   ServerStorageStatusResponse
 } from '../shared/contracts';
@@ -21,6 +24,10 @@ export const STORAGE_FILE_NAME = 'inventory.json';
 export const DEFAULT_STORAGE_NAME = '团队库存服务器';
 export const STORAGE_FORMAT = 'lanstock-server-storage';
 export const STORAGE_FORMAT_VERSION = 1;
+export const STORAGE_IMAGE_ASSET_FORMAT = 'lanstock-image';
+export const STORAGE_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+export const STORAGE_IMAGE_MAX_DATA_URL_LENGTH = 3_000_000;
+const STORAGE_IMAGE_ID_RE = /^[a-f0-9]{16,64}$/;
 
 export class StorageServiceError extends Error {
   readonly status: number;
@@ -46,6 +53,14 @@ export interface ServerStorageService {
   get(accessToken: string): Promise<ServerStorageGetResponse>;
   /** 以 baseRevision 做乐观锁保存完整快照。 */
   put(accessToken: string, input: ServerStoragePutInput): Promise<ServerStoragePutResponse>;
+  /** 读取缓存的立创主图资产；不存在返回 null。 */
+  getImageAsset(accessToken: string, id: string): Promise<ServerStorageImageAssetResponse>;
+  /** 保存缓存的立创主图资产（按 URL 派生 ID 幂等覆盖）。 */
+  putImageAsset(
+    accessToken: string,
+    id: string,
+    asset: unknown
+  ): Promise<ServerStoragePutImageAssetResponse>;
 }
 
 export type ServerStorageOptions = {
@@ -97,6 +112,54 @@ function rejectDemoEntry(record: Record<string, unknown>): void {
       '团队服务器不接受演示数据，请先清除当前设备上的演示数据后再连接或同步'
     );
   }
+}
+
+function validateImageAssetId(raw: unknown): string {
+  if (typeof raw !== 'string' || !STORAGE_IMAGE_ID_RE.test(raw)) {
+    throw new StorageServiceError(400, 'BAD_REQUEST', '主图资产 ID 格式不正确');
+  }
+  return raw;
+}
+
+function validateImageAsset(value: unknown, expectedId: string): ImageAsset {
+  if (!isRecord(value)) invalidFormat('imageAsset 必须为对象');
+  if (value.format !== STORAGE_IMAGE_ASSET_FORMAT) invalidFormat('imageAsset.format 无效');
+  if (value.version !== 1) invalidFormat('imageAsset.version 必须为 1');
+  if (value.id !== expectedId) invalidFormat('imageAsset.id 与路径不一致');
+  if (typeof value.url !== 'string' || !/^https:\/\/alimg\.szlcsc\.com\//i.test(value.url)) {
+    invalidFormat('imageAsset.url 必须为立创商城主图地址');
+  }
+  if (typeof value.dataUrl !== 'string' || !/^data:image\/[a-z0-9.+-]+;base64,/i.test(value.dataUrl)) {
+    invalidFormat('imageAsset.dataUrl 必须为图片 data URL');
+  }
+  if (value.dataUrl.length > STORAGE_IMAGE_MAX_DATA_URL_LENGTH) {
+    invalidFormat('imageAsset.dataUrl 超过大小限制');
+  }
+  if (typeof value.contentType !== 'string' || !/^image\//i.test(value.contentType)) {
+    invalidFormat('imageAsset.contentType 必须为图片类型');
+  }
+  if (
+    typeof value.bytes !== 'number' ||
+    !Number.isFinite(value.bytes) ||
+    value.bytes <= 0 ||
+    value.bytes > STORAGE_IMAGE_MAX_BYTES
+  ) {
+    invalidFormat('imageAsset.bytes 超过大小限制或无效');
+  }
+  if (typeof value.updatedAt !== 'string' || value.updatedAt.length === 0) {
+    invalidFormat('imageAsset.updatedAt 必须为非空字符串');
+  }
+  const encoded = value.dataUrl.slice(value.dataUrl.indexOf(',') + 1);
+  let decodedBytes = 0;
+  try {
+    decodedBytes = Buffer.from(encoded, 'base64').byteLength;
+  } catch {
+    invalidFormat('imageAsset.dataUrl 不是有效的 Base64');
+  }
+  if (decodedBytes > STORAGE_IMAGE_MAX_BYTES) {
+    invalidFormat('imageAsset 图片数据超过大小限制');
+  }
+  return value as unknown as ImageAsset;
 }
 
 /**
@@ -197,6 +260,8 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
   const name = options.name?.trim().slice(0, 60) || DEFAULT_STORAGE_NAME;
   const dir = path.resolve(options.dir?.trim() || path.join(process.cwd(), 'data'));
   const filePath = path.join(dir, STORAGE_FILE_NAME);
+  const imagesDir = path.join(dir, 'images');
+  const imageFilePath = (id: string) => path.join(imagesDir, `${id}.json`);
   const now = options.now ?? (() => new Date());
 
   let cacheLoaded = false;
@@ -305,6 +370,52 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
         cached = next;
         cacheLoaded = true;
         return { revision, updatedAt };
+      });
+    },
+
+    async getImageAsset(accessToken: string, idRaw: string): Promise<ServerStorageImageAssetResponse> {
+      authenticate(accessToken);
+      const id = validateImageAssetId(idRaw);
+      let raw: string;
+      try {
+        raw = await fsp.readFile(imageFilePath(id), 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { asset: null };
+        throw new StorageServiceError(500, 'INTERNAL', '读取团队服务器主图资产失败');
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new StorageServiceError(500, 'INTERNAL', '团队服务器主图资产文件损坏，无法读取');
+      }
+      try {
+        return { asset: validateImageAsset(parsed, id) };
+      } catch {
+        throw new StorageServiceError(500, 'INTERNAL', '团队服务器主图资产文件损坏，无法读取');
+      }
+    },
+
+    async putImageAsset(
+      accessToken: string,
+      idRaw: string,
+      assetRaw: unknown
+    ): Promise<ServerStoragePutImageAssetResponse> {
+      authenticate(accessToken);
+      const id = validateImageAssetId(idRaw);
+      const asset = validateImageAsset(assetRaw, id);
+      return enqueue(async () => {
+        const target = imageFilePath(id);
+        const tempPath = path.join(imagesDir, `.${id}.${process.pid}.${randomUUID()}.tmp`);
+        try {
+          await fsp.mkdir(imagesDir, { recursive: true });
+          await fsp.writeFile(tempPath, JSON.stringify(asset), { encoding: 'utf8', mode: 0o600 });
+          await fsp.rename(tempPath, target);
+        } catch {
+          await fsp.rm(tempPath, { force: true }).catch(() => undefined);
+          throw new StorageServiceError(500, 'INTERNAL', '保存团队服务器主图资产失败，请检查存储目录权限');
+        }
+        return { saved: true as const, updatedAt: asset.updatedAt };
       });
     }
   };

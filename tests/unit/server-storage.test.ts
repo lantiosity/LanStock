@@ -1,10 +1,16 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ImageAsset } from '@shared/contracts';
 import type { ServerStorageConfig, SyncData } from '@/types';
 import { createDb, type LanStockDB } from '@/db/db';
 import { createRepository, type InventoryRepository } from '@/db/repository';
 import { seedDemoData } from '@/db/demo';
 import { AsyncMutex } from '@/lib/lock';
-import { normalizeServerBaseUrl, ServerStorageClientError } from '@/lib/storage/client';
+import {
+  getServerImageAsset,
+  normalizeServerBaseUrl,
+  putServerImageAsset,
+  ServerStorageClientError
+} from '@/lib/storage/client';
 import {
   isServerSyncConflict,
   runServerPull,
@@ -25,6 +31,7 @@ async function makeRepo(): Promise<InventoryRepository> {
 }
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   while (openDbs.length) {
     const db = openDbs.pop()!;
     db.close();
@@ -426,5 +433,78 @@ describe('团队服务器地址校验', () => {
     for (const bad of ['', 'inventory.example.com', 'ftp://example.com', 'https://example.com/path', 'https://example.com/?a=1', 'https://example.com/#x', 'https://user:pass@example.com']) {
       expect(() => normalizeServerBaseUrl(bad)).toThrow(ServerStorageClientError);
     }
+  });
+});
+
+describe('团队服务器主图资产客户端', () => {
+  const id = 'd'.repeat(32);
+  const asset: ImageAsset = {
+    format: 'lanstock-image',
+    version: 1,
+    id,
+    url: 'https://alimg.szlcsc.com/upload/public/product/middle/a.jpg',
+    dataUrl: `data:image/jpeg;base64,${Buffer.from('image-bytes').toString('base64')}`,
+    contentType: 'image/jpeg',
+    bytes: 11,
+    updatedAt: '2026-12-29T02:00:00.000Z'
+  };
+
+  it('使用 Bearer 令牌读写 /api/storage/assets/:id 并校验返回结构', async () => {
+    const calls: Array<{ url: string; method: string; auth: string | null }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(input),
+        method: String(init?.method ?? 'GET'),
+        auth: headers.get('authorization')
+      });
+      if (init?.method === 'PUT') {
+        return new Response(
+          JSON.stringify({ saved: true, updatedAt: asset.updatedAt }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ asset: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await getServerImageAsset('https://team.example.com', 'team-token', id)).toBeNull();
+    expect(calls[0]).toEqual({
+      url: `https://team.example.com/api/storage/assets/${id}`,
+      method: 'GET',
+      auth: 'Bearer team-token'
+    });
+    expect(await putServerImageAsset('https://team.example.com', 'team-token', asset)).toEqual({
+      saved: true,
+      updatedAt: asset.updatedAt
+    });
+    expect(calls[1]).toMatchObject({
+      url: `https://team.example.com/api/storage/assets/${id}`,
+      method: 'PUT',
+      auth: 'Bearer team-token'
+    });
+    const putBody = fetchMock.mock.calls[1][1]?.body as string;
+    expect(JSON.parse(putBody)).toEqual({ asset });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ asset }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+    expect(await getServerImageAsset('https://team.example.com', 'team-token', id)).toEqual(asset);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ asset: { ...asset, dataUrl: 'not-image' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+    await expect(getServerImageAsset('https://team.example.com', 'team-token', id)).rejects.toMatchObject({
+      code: 'UPSTREAM'
+    });
   });
 });

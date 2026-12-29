@@ -117,6 +117,21 @@ describe('CapacitorHttp 原生 fetch 适配', () => {
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     release?.(nativeResponse(200, { late: true }));
   });
+
+  it('图片请求使用 arraybuffer 响应类型，并把原生 Base64 数据还原为图片字节', async () => {
+    const { http, calls } = makeHttp(() =>
+      nativeResponse(200, Buffer.from([1, 2, 3]).toString('base64'), { 'content-type': 'image/png' })
+    );
+    const nativeFetch = createCapacitorFetch(http);
+    const response = await nativeFetch('https://alimg.szlcsc.com/upload/public/product/middle/a.png', {
+      method: 'GET',
+      headers: { Accept: 'image/avif,image/webp,image/*,*/*;q=0.8' }
+    });
+    expect(calls[0]).toMatchObject({ responseType: 'arraybuffer' });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toContain('image/png');
+    expect(Array.from(new Uint8Array(await response.arrayBuffer()))).toEqual([1, 2, 3]);
+  });
 });
 
 describe('Android 原生 API 桥接：立创查询', () => {
@@ -257,6 +272,32 @@ describe('Android 原生 API 桥接：立创查询', () => {
     const invalid = await bridge.handle('https://localhost/api/lcsc/item/abc');
     expect(invalid?.status).toBe(400);
     expect(((await invalid!.json()) as { error: { code: string } }).error.code).toBe('BAD_REQUEST');
+  });
+
+  it('主图代理桥接：按 arraybuffer 获取立创图片字节并拒绝非法地址', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url.startsWith('https://alimg.szlcsc.com/')) {
+        return nativeResponse(200, Buffer.from([7, 8, 9]).toString('base64'), { 'content-type': 'image/jpeg' });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({ http });
+    const source = 'https://alimg.szlcsc.com/upload/public/product/middle/a.jpg';
+    const response = await bridge.handle(
+      `https://localhost/api/lcsc/image?url=${encodeURIComponent(source)}`
+    );
+    expect(calls[0]).toMatchObject({ url: source, method: 'GET', responseType: 'arraybuffer' });
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get('content-type')).toBe('image/jpeg');
+    expect(Array.from(new Uint8Array(await response!.arrayBuffer()))).toEqual([7, 8, 9]);
+
+    const missing = await bridge.handle('https://localhost/api/lcsc/image');
+    expect(missing?.status).toBe(400);
+    const invalid = await bridge.handle(
+      `https://localhost/api/lcsc/image?url=${encodeURIComponent('https://evil.example.com/a.jpg')}`
+    );
+    expect(invalid?.status).toBe(400);
+    expect(calls).toHaveLength(1);
   });
 
   it('校验 q / page / 编号，并映射上游错误码，与桌面路由保持一致', async () => {

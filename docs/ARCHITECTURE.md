@@ -24,9 +24,9 @@ Web / PWA / 桌面 / Android（共用 React 前端与领域层）
   InventoryRepository (src/db/repository.ts)
        │  dataWriteMutex ← 所有写操作 + 同步“读取→合并→落库”共用
        ▼
-  Dexie / IndexedDB: items · movements · operations · devices · meta
+  Dexie / IndexedDB: items · movements · operations · devices · meta · images（主图本机缓存）
        │
-       ├──► /api/lcsc/*  ──► LCEDA 公开搜索接口 + 可选商品详情页
+        ├──► /api/lcsc/*  ──► LCEDA 公开搜索接口 + 立创移动端详情 + 主图同源代理
        └──► /api/git/*   ──► GitHub / Gitee / GitLab REST API（私有仓库）
 ```
 
@@ -95,6 +95,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 
 **devices**：设备 ID、名称、首次登记与最近同步时间（同步快照的一部分，用于设备列表）。
 **meta**（仅本地，不同步）：`settings`、`syncConfig`（含令牌 / 口令）、`syncLogs`、`hlcLast`。
+**images**（仅本机缓存，不进入库存同步快照与完整备份）：`url`（规范化后的立创主图地址，主键）、`id`（由 URL 派生的 128 位资产 ID，索引）、`dataUrl`、`contentType`、`bytes`、`cachedAt`、`syncedStore?`、`syncedAt?`。数据库从 v1 升级到 v2 时新增该表；缓存可随时从立创或远端图片资产仓库重建。
 
 ### 2.2 库存规则
 
@@ -251,9 +252,25 @@ for attempt in 1..3:
 ### 3.5 自动同步
 
 - 启动：首次进入应用且已连接并开启自动同步时，1.5 秒后执行一次同步；
-- 变更：`computeDataSignature(items, movements, operations)` 对条目库存 / HLC / 删除时间 / 更新时间和实体数量、操作 id 生成签名；签名与上次同步完成时不同则延迟 8 秒自动同步；
+- 变更：`computeDataSignature(items, movements, operations)` 对每个物料条目的**全部字段**（含 `params` 规格参数、`unitCost` 移动均价、`stock` 库存、`imageUrl` 主图地址、`iconMode` 图标偏好、备注、分类、链接等）做稳定序列化并哈希，同时纳入流水 / 单据 / 设备数量与操作 / 设备摘要；签名与上次同步完成时不同则延迟 8 秒自动同步。团队服务器模式复用同一签名，本地变化后约 250ms 防抖自动保存；
 - 同步成功后会刷新签名，避免由自己同步引起的二次触发；
 - 所有手动与自动同步共用 `runningRef` 互斥，不会并发写远端。
+
+**文本与库存价值**：`items` 数组完整进入 Git 快照 `lanstock-sync.json`（加密模式下为密文）与团队服务器快照 `inventory.json`，不裁剪任何文本字段。库存数量与移动均价在同步合并后由流水并集通过 `replayStockCost` 确定性重放；无流水的条目保留自身 `unitCost`。因此库存价值（`stock × unitCost`）在两端一致，不需要也不保存为单独字段。合并时物料元数据按 HLC 取较新版本，其他文本字段随所属 Item 整体保留。
+
+### 3.5.1 立创主图空闲同步
+
+主图图片本身不进入 `lanstock-sync.json` / `inventory.json` 文本快照；随物料立即同步的是 `imageUrl` 文本地址，图片二进制由独立资产通道与本地缓存处理：
+
+- **资产格式**（`src/lib/image-assets.ts`）：仅接受 `https://alimg.szlcsc.com/...`；由规范化 URL 经 4 组 FNV token 派生 32 位十六进制资产 ID；远端格式为 `{ format: 'lanstock-image', version: 1, id, url, dataUrl, contentType, bytes, updatedAt }`。
+- **同源图片代理**：`GET /api/lcsc/image?url=…`（`server/lcsc.ts` 的 `fetchLcscImage`）仅允许 `alimg.szlcsc.com` HTTPS 地址，限制响应类型为 `image/*` 且不超过 2 MB；返回原始字节与 `Cache-Control: private, max-age=86400`。Android 桥接使用相同逻辑，`createCapacitorFetch` 对 `Accept: image/*` 请求使用 `arraybuffer` 并把原生 Base64 还原为字节；其他 JSON / 文本请求保持 `text`。
+- **本机缓存**（`src/lib/image-cache.ts`）：IndexedDB `images` 表持久化图片 data URL，内存 Map 经 `useSyncExternalStore` 通知 `ItemGlyph`；`ItemGlyph` 优先使用缓存 data URL，其次远程主图地址，加载失败回退内置类目图标。`ImageSyncHost`（挂载于 `main.tsx` 的 SyncProvider 内）在应用就绪后 hydrate 本机缓存，并在没有主同步、网络可用时通过 `requestIdleCallback`（回退 setTimeout 1.5s）逐张处理，每张之间间隔约 80ms；失败记录 60 秒后重试。
+- **本机空闲下载**：未配置同步时，缺少本机缓存的立创主图经 `/api/lcsc/image` 下载并写入 `images` 表，之后离线刷新仍可显示。
+- **跨设备资产通道**：已配置同步时按当前模式建立 `ImageAssetStore`（`src/lib/image-sync.ts`）：
+  - **Git**：每张主图单独写为私有仓库 `lanstock-images/<id>.json`（体积小，满足 Contents API 单文件限制，按 ID 幂等）；上传前先 GET，已有有效资产则跳过；PUT 冲突时重新读取重试。安卓 / Web / 桌面共用现有 `/api/git/file/get` 与 `/api/git/file/put`。
+  - **团队服务器**：`GET/PUT /api/storage/assets/:id`（Bearer 令牌），资产持久化到 `LANSTOCK_STORAGE_DIR/images/<id>.json`，与 `inventory.json` 独立，使用临时文件 + 原子重命名；客户端使用 `getServerImageAsset` / `putServerImageAsset`。资产接口继承 `/api/storage` 的 CORS 头。
+  - **状态机**：本地记录带 `syncedStore`（`git:provider:owner/repo@branch` 或 `server:url`）。当前远端已有资产则拉取到本机并缓存；远端没有则复用本机缓存（或先从立创下载）再上传并标记 `syncedStore`；当前远端已确认则跳过。旧仓库 / 旧服务器的记录在切换后自动重新检查。
+- **边界**：图片资产为公开的立创商品缩略图，存于私有同步仓库 / 团队服务器时不参与文本加密；本机缓存不进入完整备份，可重新下载或从资产通道拉取；删除物料不会自动清理远端历史资产文件，避免误删其他物料的共享图片。
 
 ### 3.6 Git 代理（`server/git.ts`）
 
@@ -297,15 +314,15 @@ for attempt in 1..3:
 **服务端（`server/storage.ts`）**
 
 - **启用与配置**：Node 入口读取 `LANSTOCK_STORAGE_TOKEN`（共享访问令牌，未设置则禁用）、`LANSTOCK_STORAGE_DIR`（默认 `process.cwd()/data`）、`LANSTOCK_STORAGE_NAME`（默认「团队库存服务器」）；`createApp({ storage })` 可注入存储服务，便于测试。桌面内嵌服务不启用团队存储（客户端直接连接远程团队服务器）。
-- **持久化**：目录下固定文件 `inventory.json`，格式 `{ format: 'lanstock-server-storage', version: 1, revision, updatedAt, data }`。写入先写同目录临时文件再原子重命名；同一进程内用 Promises 链串行化全部读写，保证修订号比较与写入的原子性。首次读取失败或文件损坏返回 `500 INTERNAL`，不会覆盖为空快照。要求单进程运行；一个存储目录对应一个团队工作区。
-- **认证**：`GET /api/storage/status` 公开返回 `{ enabled, name }`；`GET / PUT /api/storage/data` 需要 `Authorization: Bearer <token>`，用 `timingSafeEqual` 做恒定时间比较。未启用返回 `503 STORAGE_NOT_CONFIGURED`，令牌缺失或错误返回 `401 UNAUTHORIZED`。
+- **持久化**：目录下固定文件 `inventory.json`，格式 `{ format: 'lanstock-server-storage', version: 1, revision, updatedAt, data }`；立创主图资产独立保存于 `images/<id>.json`。写入先写同目录临时文件再原子重命名；同一进程内用 Promises 链串行化全部读写，保证修订号比较与写入的原子性。首次读取失败或主快照损坏返回 `500 INTERNAL`，不会覆盖为空快照。要求单进程运行；一个存储目录对应一个团队工作区。
+- **认证**：`GET /api/storage/status` 公开返回 `{ enabled, name }`；`GET / PUT /api/storage/data` 与 `GET / PUT /api/storage/assets/:id` 需要 `Authorization: Bearer <token>`，用 `timingSafeEqual` 做恒定时间比较。未启用返回 `503 STORAGE_NOT_CONFIGURED`，令牌缺失或错误返回 `401 UNAUTHORIZED`。
 - **乐观并发**：`PUT` 请求携带 `baseRevision`（首次为 `null`），必须与服务器当前修订号相同才接受；成功后生成新的 `randomUUID()` 修订号与 `updatedAt`。不匹配返回 `409 CONFLICT`，由客户端重新读取、合并后再提交。
 - **数据校验**：校验 `SyncData` 的最小结构（`schemaVersion === 1`、四个数组以及各记录合并规则所依赖的字段），拒绝包含 `isDemo: true` 的条目 / 流水 / 单据（`400 DEMO_NOT_ALLOWED`），防止演示数据进入团队库存。
-- **CORS 与 CSP**：`/api/storage/*` 返回 `Access-Control-Allow-Origin: *` 与允许 `Authorization, Content-Type` 的预检响应，供桌面 / Android 独立客户端跨源访问（Bearer 令牌认证、不使用 Cookie）。默认 Web 页面仍为 `connect-src 'self'`，因此 Web 版要求由团队服务器自身同时提供页面与存储接口；桌面壳通过 `createApp({ cspConnectSrc: "'self' https: http:" })` 允许连接远程 HTTPS / HTTP 团队服务器；Android 正式包禁止明文 HTTP，客户端校验为仅允许 HTTPS。
+- **CORS 与 CSP**：`/api/storage/*`（含主图资产接口）返回 `Access-Control-Allow-Origin: *` 与允许 `Authorization, Content-Type` 的预检响应，供桌面 / Android 独立客户端跨源访问（Bearer 令牌认证、不使用 Cookie）。默认 Web 页面仍为 `connect-src 'self'`，因此 Web 版要求由团队服务器自身同时提供页面与存储接口；桌面壳通过 `createApp({ cspConnectSrc: "'self' https: http:" })` 允许连接远程 HTTPS / HTTP 团队服务器；Android 正式包禁止明文 HTTP，客户端校验为仅允许 HTTPS。
 
 **客户端（`src/lib/storage/*`）**
 
-- **地址与请求**（`client.ts`）：规范化团队服务器根地址（仅 http/https 的 origin，不允许路径、查询或内嵌凭据）；`GET /status`、`GET /data`、`PUT /data` 统一超时、错误映射与中文提示；网络错误、超时、401、409、503 与非法响应分别映射为可读错误。`assertRuntimeAllowsServerUrl` 限制 Web 必须同源、HTTPS 页面不得连接 HTTP 团队服务器、Android 必须 HTTPS。
+- **地址与请求**（`client.ts`）：规范化团队服务器根地址（仅 http/https 的 origin，不允许路径、查询或内嵌凭据）；`GET /status`、`GET /data`、`PUT /data`、`GET /assets/:id`、`PUT /assets/:id` 统一超时、错误映射与中文提示；网络错误、超时、401、409、503 与非法响应分别映射为可读错误。`assertRuntimeAllowsServerUrl` 限制 Web 必须同源、HTTPS 页面不得连接 HTTP 团队服务器、Android 必须 HTTPS。
 - **合并与冲突重试**（`engine.ts`）：`runServerSync` 先 `GET` 当前快照，在本地写锁内 `loadLocal → touchDevice → mergeSyncData(local, remote) → applyMerged`，再以读取到的修订号 `PUT` 合并结果；修订号冲突时重读并重试，最多 3 次。合并复用与 Git 同步相同的并集 / HLC / 负库存校正 / 重放库存成本规则，因此多人并发修改保持确定性一致。`runServerPull` 只读取并合并远端新增内容，不 `PUT`，且不会丢弃本地未推送的修改。
 - **启动、自动保存与拉取**（`ServerStorageContext.tsx`）：应用启动在首次加载数据前执行一次 `syncServerStorageOnBoot`（失败只记录错误，不阻断使用本地缓存）；之后通过数据签名监听本地变化，约 250 ms 防抖后自动执行完整同步。页面打开且本地干净时每 20 秒执行一次拉取，窗口获得焦点、网络恢复（`online`）或手动「立即同步」时也触发。失败状态记录在本地配置中，按 5s / 15s / 30s 退避重试；顶部横幅显示失败与重试按钮。
 - **配置与保护**：团队服务器配置保存在 IndexedDB `meta.serverStorage`（`enabled/serverUrl/token/serverName/lastSyncAt/lastStatus/lastError/lastRevision`），仅存在当前设备。`ServerStorageProvider` 负责连接（先校验状态与令牌，再合并当前设备数据到服务器）、退出（移除地址与令牌，本地缓存保留为本地库存）、手动同步与「从服务器重新载入本机缓存」（`replaceLocalWithServerData` 清空本地库存表并写入服务器快照，保留本地设置与配置）。
@@ -328,10 +345,13 @@ for attempt in 1..3:
 | GET | `/api/storage/status` | — | `{ enabled: boolean, name: string }`（不返回令牌；未配置时为 `enabled:false`） |
 | GET | `/api/storage/data` | `Authorization: Bearer <token>` | `{ exists, revision, updatedAt, data }`；不存在时 `{ exists:false, revision:null, updatedAt:null, data:null }`；401 / 503 |
 | PUT | `/api/storage/data` | `Authorization: Bearer <token>`；`{ baseRevision: string \| null, data: SyncData }` | `{ revision, updatedAt }`；修订号不匹配 409 `CONFLICT`；格式错误 400；含演示数据 400 `DEMO_NOT_ALLOWED` |
+| GET | `/api/storage/assets/:id` | `Authorization: Bearer <token>` | `{ asset: ImageAsset \| null }`；ID 非法 400；令牌错误 401 |
+| PUT | `/api/storage/assets/:id` | `Authorization: Bearer <token>`；`{ asset: ImageAsset }` | `{ saved: true, updatedAt }`；校验 ID / URL / data URL / 图片大小，非法 400 |
 | GET | `/api/lcsc/search` | `q`（1–80 字符）、`page`（1–50，默认 1） | `LcscSearchResponse`（`items/page/pageSize/total/totalPages/fetchedAt/source`） |
 | GET | `/api/lcsc/product/:code` | C 编号 | `{ item: LcscProduct }`；无匹配 404；非法编号 400 |
 | GET | `/api/lcsc/detail/:code` | C 编号 | `{ item: LcscProduct }`：移动端主图 / 完整参数（价格留空），无匹配 404；非法编号 400 |
 | GET | `/api/lcsc/item/:id` | 立创数字商品 ID | `{ item: LcscProduct }`：移动端主图 / 完整参数（价格留空），无匹配 404；非法 ID 400 |
+| GET | `/api/lcsc/image` | `url`（仅 `https://alimg.szlcsc.com/...`） | 图片二进制与 `Content-Type`；非法地址 400；上游失败 / 非图片 / 超 2 MB 502 |
 | POST | `/api/git/verify` | `{ provider, token }` | `{ account }` |
 | POST | `/api/git/repo/create` | `{ provider, token, name, description? }` | `{ repo }` |
 | POST | `/api/git/repo/get` | `{ provider, token, owner, repo, repoId? }` | `{ repo }` |
@@ -375,6 +395,8 @@ for attempt in 1..3:
 | OAuth 授权访问令牌 / 一次性设备码 | 设备码仅在当前页面内存与本地请求中短期存在；换取后的访问令牌与刷新令牌写入 IndexedDB `meta.syncConfig` | 设备流不发送 Client Secret；GitHub 使用细粒度 App 权限与安装仓库范围，不申请 `repo`；授权页仅允许对应平台 HTTPS 域名；上游错误体不回传；令牌保存方式与手动令牌相同 |
 | 远端同步快照 | Git 私有仓库 `lanstock-sync.json` | 私有仓库 + 可选（默认）AES-256-GCM 加密；密文含完整性校验 |
 | 团队服务器库存快照 | 服务器 `LANSTOCK_STORAGE_DIR/inventory.json`（单进程、原子写） | `LANSTOCK_STORAGE_TOKEN` Bearer 认证（恒定时间比较）；CORS 供独立客户端访问；**不提供端到端加密**，依赖 HTTPS / VPN、服务器与备份目录访问控制 |
+| 立创主图本机缓存 | 当前设备 IndexedDB `images` 表（data URL） | 同源策略与本地设备安全；均为可重建的公开商品图片，不进入完整备份 |
+| 立创主图远端资产 | Git 私有仓库 `lanstock-images/<id>.json` 或团队服务器 `LANSTOCK_STORAGE_DIR/images/<id>.json` | 私有仓库权限或团队 Bearer 令牌；公开商品主图，不参与文本快照加密；代理仅允许 `alimg.szlcsc.com` 且限制 2 MB |
 | 团队服务器访问令牌 | 当前设备本地 IndexedDB `meta.serverStorage` | 与服务器地址一起仅保存在当前设备；退出团队服务器时移除；不写入同步仓库或日志 |
 | 桌面端运行时 | Electron 用户数据目录（Windows `%APPDATA%\LanStock` / Linux `~/.config/LanStock`） | 稳定 `lanstock://app` 来源的 IndexedDB；渲染进程关闭 Node 集成、开启 `contextIsolation` 与沙箱；`nodeIntegration: false`、`webSecurity: true` |
 | Android 端运行时 | 应用私有 WebView 存储（`allowBackup=false`） | `https://localhost` 安全来源；正式包关闭 WebView 调试、不允许明文 HTTP；仅申请 INTERNET 与 CAMERA（`required=false`）；APK 使用本地自签名发布密钥 |

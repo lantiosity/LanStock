@@ -5,10 +5,36 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { manualInbound } from './helpers';
+import { closeDrawer, manualInbound } from './helpers';
 
 const TOKEN = 'lanstock-e2e-team-storage-token-2026';
 const SERVER_NAME = 'E2E 团队库存';
+const SYNC_IMAGE_URL = 'https://alimg.szlcsc.com/upload/public/product/middle/20261229/team-e2e.svg';
+const SYNC_IMAGE_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#1565c0"/></svg>';
+const SYNC_PRODUCT = {
+  lcscCode: 'C7593',
+  mpn: 'NE555DR',
+  brand: 'TI(德州仪器)',
+  pkg: 'SOIC-8',
+  category: '555定时器/计时器',
+  description: '精密定时器 NE555',
+  stock: 120,
+  price: 0,
+  priceTiers: [],
+  minBuy: 1,
+  moq: 1,
+  unit: '个',
+  stockStatus: 'yes',
+  productUrl: 'https://item.szlcsc.com/8070.html',
+  imageUrl: SYNC_IMAGE_URL,
+  datasheetUrl: 'https://datasheet.example/ne555.pdf',
+  params: { 工作电压: '4.5V~16V', 输出电流: '200mA' },
+  isMro: false,
+  supplier: '立创商城',
+  minPackageQty: 1,
+  minPackageUnit: '个'
+};
 
 let child: ChildProcess | null = null;
 let dataDir = '';
@@ -49,7 +75,17 @@ async function waitForServer(url: string): Promise<void> {
 type ServerSnapshot = {
   exists: boolean;
   revision: string | null;
-  data: { items: Array<{ mpn: string; stock: number }>; movements: unknown[]; operations: unknown[] } | null;
+  data: {
+    items: Array<{
+      mpn: string;
+      stock: number;
+      params?: Record<string, string>;
+      unitCost?: number;
+      imageUrl?: string;
+    }>;
+    movements: unknown[];
+    operations: unknown[];
+  } | null;
 };
 
 async function serverSnapshot(): Promise<ServerSnapshot> {
@@ -247,5 +283,112 @@ test.describe('团队服务器集中存储', () => {
     const snapshot = await serverSnapshot();
     expect(snapshot.data?.items.map((item) => item.mpn).sort()).toEqual(['TEAM-A-001', 'TEAM-B-002']);
     await context.close();
+  });
+
+  test('文本与立创主图空闲同步到团队服务器并供其他成员拉取', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const contextA = await browser.newContext({ baseURL: storageUrl });
+    const pageA = await contextA.newPage();
+    await pageA.route('**/api/lcsc/detail/C7593', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ item: SYNC_PRODUCT }) })
+    );
+    await pageA.route('**/api/lcsc/item/8070', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ item: SYNC_PRODUCT }) })
+    );
+    const serveImage = (route: import('@playwright/test').Route) =>
+      route.fulfill({ status: 200, contentType: 'image/svg+xml', body: SYNC_IMAGE_SVG });
+    await pageA.route('https://alimg.szlcsc.com/**', serveImage);
+    await pageA.route('**/api/lcsc/image**', serveImage);
+    await connectTeamServer(pageA);
+    await manualInbound(pageA, {
+      mpn: 'TEAM-IMG-NE555',
+      lcscCode: 'C7593',
+      qty: 4,
+      unitCost: 3,
+      location: 'TEAM-IMG-01',
+      batch: 'TEAM-IMG'
+    });
+    await closeDrawer(pageA);
+
+    // A 空闲时上传主图资产到团队服务器（独立于团队库存快照）
+    let assetFiles: string[] = [];
+    await expect
+      .poll(
+        () => {
+          try {
+            assetFiles = fs
+              .readdirSync(path.join(dataDir, 'images'))
+              .filter((name) => name.endsWith('.json'));
+            return assetFiles.length;
+          } catch {
+            return 0;
+          }
+        },
+        { timeout: 25_000 }
+      )
+      .toBeGreaterThanOrEqual(1);
+    const asset = JSON.parse(fs.readFileSync(path.join(dataDir, 'images', assetFiles[0]), 'utf8')) as {
+      format: string;
+      url: string;
+      dataUrl: string;
+      contentType: string;
+    };
+    expect(asset).toMatchObject({
+      format: 'lanstock-image',
+      url: SYNC_IMAGE_URL,
+      contentType: 'image/svg+xml'
+    });
+    expect(asset.dataUrl).toMatch(/^data:image\/svg\+xml;base64,/);
+
+    // 文本数据（含参数、成本、库存价值）也自动保存到团队快照
+    await expect
+      .poll(
+        async () => {
+          const snapshot = await serverSnapshot();
+          const item = snapshot.data?.items.find((entry) => entry.mpn === 'TEAM-IMG-NE555');
+          return item
+            ? {
+                stock: item.stock,
+                unitCost: item.unitCost,
+                params: item.params,
+                imageUrl: item.imageUrl
+              }
+            : null;
+        },
+        { timeout: 20_000 }
+      )
+      .toMatchObject({
+        stock: 4,
+        unitCost: 3,
+        params: { 工作电压: '4.5V~16V', 输出电流: '200mA' },
+        imageUrl: SYNC_IMAGE_URL
+      });
+
+    // B：立创直连与图片代理均不可用，只能从团队服务器拉取主图资产
+    const contextB = await browser.newContext({ baseURL: storageUrl });
+    const pageB = await contextB.newPage();
+    await pageB.route('https://alimg.szlcsc.com/**', (route) => route.abort());
+    await pageB.route('**/api/lcsc/image**', (route) => route.fulfill({ status: 500, body: 'no proxy' }));
+    await connectTeamServer(pageB);
+    await pageB.goto('/inventory');
+    await pageB.locator('.inventory-filters .filter-search input').fill('C7593');
+    const row = pageB.locator('.inventory-row');
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText('TEAM-IMG-NE555');
+    await expect(row).toContainText('¥3.00');
+    await expect(row).toContainText('¥12.00');
+    await expect(row.locator('.item-glyph img')).toHaveAttribute('src', /^data:image\/svg\+xml;base64,/, {
+      timeout: 25_000
+    });
+    await row.locator('.item-mpn-btn').click();
+    const drawer = pageB.locator('.drawer-panel');
+    await expect(drawer).toContainText('关键参数 2 项');
+    await expect(drawer.locator('.param-grid')).toContainText('4.5V~16V');
+    await expect(drawer.locator('.param-grid')).toContainText('200mA');
+    await expect(drawer.locator('.item-metrics')).toContainText('¥3.00');
+    await expect(drawer.locator('.item-metrics')).toContainText('¥12.00');
+
+    await contextA.close();
+    await contextB.close();
   });
 });

@@ -30,6 +30,7 @@ import { createGitService, GitServiceError, type GitFetchLike, type GitService }
 import { createGitOAuthService, type GitOAuthService } from '../../../server/oauth';
 import {
   createLcscService,
+  fetchLcscImage,
   LCSC_MAX_PAGE,
   LCSC_MIN_PAGE,
   LcscError,
@@ -166,6 +167,22 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
   const systemIdentity = deps.systemIdentity ?? (() => nativeSystemIdentity.getIdentity());
 
   async function handleLcscGet(url: URL): Promise<Response> {
+    if (url.pathname === '/api/lcsc/image') {
+      const urlValues = url.searchParams.getAll('url');
+      if (urlValues.length !== 1 || urlValues[0].trim() === '') {
+        throw new LcscError(400, 'BAD_REQUEST', '缺少主图地址 url');
+      }
+      const image = await fetchLcscImage(urlValues[0], { fetchImpl: nativeFetch });
+      const body = new Uint8Array(image.bytes.byteLength);
+      body.set(image.bytes);
+      return new Response(body.buffer, {
+        status: 200,
+        headers: {
+          'Content-Type': image.contentType,
+          'Cache-Control': 'private, max-age=86400'
+        }
+      });
+    }
     if (url.pathname === '/api/lcsc/search') {
       const qValues = url.searchParams.getAll('q');
       if (qValues.length === 0) throw new LcscError(400, 'BAD_REQUEST', '缺少搜索关键词 q');

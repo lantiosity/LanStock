@@ -16,7 +16,10 @@ export function createFakeGitRemote() {
     verifyCalls: 0,
     createCalls: 0,
     getFileCalls: 0,
-    putFileCalls: 0
+    putFileCalls: 0,
+    assetGetCalls: 0,
+    assetPutCalls: 0,
+    assets: new Map<string, { content: string; version: number }>()
   };
   const VALID_TOKEN = 'ghp_e2e_valid_token';
 
@@ -82,6 +85,21 @@ export function createFakeGitRemote() {
     }
 
     if (url.pathname.endsWith('/api/git/file/get')) {
+      const path = typeof body.path === 'string' ? body.path : '';
+      if (path.startsWith('lanstock-images/')) {
+        state.assetGetCalls++;
+        const asset = state.assets.get(path);
+        return json(200, {
+          file: asset
+            ? {
+                exists: true,
+                content: asset.content,
+                version: String(asset.version),
+                revision: String(asset.version)
+              }
+            : { exists: false, content: null, version: null, revision: null }
+        });
+      }
       state.getFileCalls++;
       return json(200, {
         file: {
@@ -94,6 +112,25 @@ export function createFakeGitRemote() {
     }
 
     if (url.pathname.endsWith('/api/git/file/put')) {
+      const path = typeof body.path === 'string' ? body.path : '';
+      if (path.startsWith('lanstock-images/')) {
+        state.assetPutCalls++;
+        const asset = state.assets.get(path);
+        const currentVersion = asset ? String(asset.version) : null;
+        if (currentVersion !== (body.version ?? null)) {
+          return json(409, { error: { code: 'CONFLICT', message: '主图资产已被其他设备更新，请重试' } });
+        }
+        const next = {
+          content: Buffer.from(String(body.contentBase64 ?? ''), 'base64').toString('utf8'),
+          version: (asset?.version ?? 0) + 1
+        };
+        state.assets.set(path, next);
+        return json(200, {
+          version: String(next.version),
+          revision: String(next.version),
+          commit: `asset-${next.version}`
+        });
+      }
       state.putFileCalls++;
       const currentVersion = state.exists ? String(state.version) : null;
       if (currentVersion !== (body.version ?? null)) {

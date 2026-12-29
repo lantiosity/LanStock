@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { categoryFamily, type CategoryFamily } from '@/lib/category';
+import { useCachedImageData } from '@/lib/image-cache';
 import type { IconMode } from '@/types';
 
 type GlyphTone = 'amber' | 'blue' | 'purple' | 'red' | 'green' | 'teal' | 'slate' | 'muted';
@@ -59,7 +60,9 @@ export function ItemGlyph({
   const g = glyphStyle(category || '其他');
   const Icon = g.icon;
   const dims: Record<string, number> = { xs: 14, sm: 16, md: 20, lg: 24, xl: 30 };
-  const candidate = iconMode === 'builtin' ? '' : normalizeImageUrl(imageUrl);
+  const remoteCandidate = iconMode === 'builtin' ? '' : normalizeImageUrl(imageUrl);
+  const cachedImage = useCachedImageData(remoteCandidate);
+  const candidate = cachedImage ?? remoteCandidate;
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   useEffect(() => {
     setFailedUrl(null);

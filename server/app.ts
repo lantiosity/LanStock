@@ -27,7 +27,14 @@ import type {
   ServerStorageStatusResponse,
   SystemIdentityResponse
 } from '../shared/contracts';
-import { LCSC_MAX_PAGE, LCSC_MIN_PAGE, LcscError, createLcscService, type LcscService } from './lcsc';
+import {
+  LCSC_MAX_PAGE,
+  LCSC_MIN_PAGE,
+  LcscError,
+  createLcscService,
+  fetchLcscImage,
+  type LcscService
+} from './lcsc';
 import { GitServiceError, createGitService, type GitFetchLike, type GitService } from './git';
 import { createGitOAuthService, type GitOAuthService } from './oauth';
 import { createServerStorage, StorageServiceError, type ServerStorageService } from './storage';
@@ -337,6 +344,28 @@ export function createApp(options: CreateAppOptions = {}): Express {
     })
   );
 
+  app.get(
+    '/api/storage/assets/:id',
+    wrap(async (req, res) => {
+      const rawId = req.params.id;
+      const id = Array.isArray(rawId) ? (rawId[0] ?? '') : rawId;
+      res.json(await storage.getImageAsset(readBearerToken(req), id));
+    })
+  );
+
+  app.put(
+    '/api/storage/assets/:id',
+    wrap(async (req, res) => {
+      const rawId = req.params.id;
+      const id = Array.isArray(rawId) ? (rawId[0] ?? '') : rawId;
+      const body = readJsonObject(req);
+      if (!Object.prototype.hasOwnProperty.call(body, 'asset')) {
+        throw new StorageServiceError(400, 'BAD_REQUEST', '缺少主图资产数据（asset）');
+      }
+      res.json(await storage.putImageAsset(readBearerToken(req), id, body.asset));
+    })
+  );
+
   /* ------------------------------ 立创商城代理 ------------------------------ */
 
   app.get(
@@ -395,6 +424,20 @@ export function createApp(options: CreateAppOptions = {}): Express {
       }
       const body: LcscProductResponse = { item };
       res.json(body);
+    })
+  );
+
+  app.get(
+    '/api/lcsc/image',
+    wrap(async (req, res) => {
+      const rawUrl = req.query.url;
+      const url = Array.isArray(rawUrl) ? rawUrl[0] : rawUrl;
+      const image = await fetchLcscImage(url, { fetchImpl: options.fetchImpl });
+      res.status(200);
+      res.setHeader('Content-Type', image.contentType);
+      res.setHeader('Content-Length', String(image.bytes.byteLength));
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.end(Buffer.from(image.bytes));
     })
   );
 

@@ -79,7 +79,18 @@ function responseBodyText(data: unknown): string {
   }
 }
 
-function buildResponse(response: HttpResponse): Response {
+function decodeBase64Bytes(input: string): Uint8Array | null {
+  try {
+    const binary = atob(input.trim());
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function buildResponse(response: HttpResponse, binary = false): Response {
   const headers = new Headers();
   for (const [key, raw] of Object.entries(response.headers ?? {})) {
     if (raw === undefined || raw === null) continue;
@@ -92,8 +103,22 @@ function buildResponse(response: HttpResponse): Response {
   if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');
 
   const status = Number.isFinite(response.status) && response.status > 0 ? response.status : 502;
-  const bodyText = responseBodyText(response.data);
   const hasNoBody = status === 204 || status === 205 || status === 304;
+  if (binary && !hasNoBody && status >= 200 && status < 300) {
+    // CapacitorHttp 在原生层对 arraybuffer / blob 响应返回 Base64 字符串；
+    // 这里还原为字节数组，交由标准 Response 暴露 arrayBuffer()。
+    let bytes: Uint8Array | null = null;
+    if (response.data instanceof ArrayBuffer) bytes = new Uint8Array(response.data);
+    else if (ArrayBuffer.isView(response.data)) {
+      bytes = new Uint8Array(response.data.buffer, response.data.byteOffset, response.data.byteLength);
+    } else if (typeof response.data === 'string') bytes = decodeBase64Bytes(response.data);
+    if (bytes) {
+      const body = new Uint8Array(bytes.byteLength);
+      body.set(bytes);
+      return new Response(body.buffer, { status, headers });
+    }
+  }
+  const bodyText = responseBodyText(response.data);
   return new Response(hasNoBody ? null : bodyText, { status, headers });
 }
 
@@ -106,12 +131,17 @@ export function createCapacitorFetch(
     const method = (init.method ?? 'GET').toUpperCase();
     const headers = normalizeHeaders(init.headers);
     const data = await normalizeBody(init.body);
+    const accept = Object.entries(headers)
+      .filter(([key]) => key.toLowerCase() === 'accept')
+      .map(([, value]) => value.toLowerCase())
+      .join(',');
+    const binary = accept.includes('image/');
 
     const options: HttpOptions = {
       url: input,
       method,
       headers,
-      responseType: 'text',
+      responseType: binary ? 'arraybuffer' : 'text',
       connectTimeout: NATIVE_TIMEOUT_MS,
       readTimeout: NATIVE_TIMEOUT_MS
     };
@@ -119,6 +149,6 @@ export function createCapacitorFetch(
 
     const pending = client.request(options);
     const response = await raceAbort(pending, init.signal ?? null);
-    return buildResponse(response);
+    return buildResponse(response, binary);
   };
 }

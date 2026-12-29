@@ -518,6 +518,44 @@ describe('GET /api/lcsc/detail/:code 与 /api/lcsc/item/:id', () => {
     expect(itemInvalid.status).toBe(400);
     expect((await itemInvalid.json()).error.code).toBe('BAD_REQUEST');
   });
+
+  it('GET /api/lcsc/image 同源代理立创主图字节、拒绝非法地址并映射上游错误', async () => {
+    const fetchImpl = vi.fn(async (url: string): Promise<Response> => {
+      if (url.startsWith('https://alimg.szlcsc.com/')) {
+        if (url.includes('missing.jpg')) return new Response('not found', { status: 404 });
+        if (url.includes('badtype.jpg')) {
+          return new Response('bad', { status: 200, headers: { 'Content-Type': 'text/html' } });
+        }
+        return new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    const { request } = await startApp({ fetchImpl, staticDir: MISSING_STATIC_DIR });
+    const source = 'https://alimg.szlcsc.com/upload/public/product/middle/a.png';
+    const res = await request(`/api/lcsc/image?url=${encodeURIComponent(source)}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/png');
+    expect(res.headers.get('cache-control')).toContain('private');
+    expect(Array.from(new Uint8Array(await res.arrayBuffer()))).toEqual([1, 2, 3]);
+
+    const invalid = await request(`/api/lcsc/image?url=${encodeURIComponent('https://evil.example.com/a.png')}`);
+    expect(invalid.status).toBe(400);
+    await expect(invalid.json()).resolves.toMatchObject({ error: { code: 'BAD_REQUEST' } });
+
+    const missing = await request(
+      `/api/lcsc/image?url=${encodeURIComponent('https://alimg.szlcsc.com/missing.jpg')}`
+    );
+    expect(missing.status).toBe(502);
+    await expect(missing.json()).resolves.toMatchObject({ error: { code: 'LCSC_UPSTREAM' } });
+
+    const badType = await request(
+      `/api/lcsc/image?url=${encodeURIComponent('https://alimg.szlcsc.com/badtype.jpg')}`
+    );
+    expect(badType.status).toBe(502);
+  });
 });
 
 /* ========================================================================== */

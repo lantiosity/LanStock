@@ -327,7 +327,7 @@ export default function ServerStorage() {
                   <div><span>单据</span><strong>{formatNumber(operations.length)}<small> 张</small></strong></div>
                 </div>
                 <p className="storage-summary-note">
-                  这些数据来自团队服务器当前快照，可在任何一台连接该服务器的设备上查看。
+                  这些数据来自团队服务器当前快照，可在任何一台连接该服务器的设备上查看。立创主图会在空闲时缓存并同步到团队成员设备。
                 </p>
               </div>
 
@@ -336,7 +336,7 @@ export default function ServerStorage() {
                 <ul>
                   <li>团队服务器模式以访问令牌保护接口，但不提供端到端加密；服务器管理员可读取存储目录中的库存数据。</li>
                   <li>远程或跨网络使用时请为服务器启用 HTTPS（反向代理 / VPN），不要将访问令牌提交到 Git 仓库或发给无关人员。</li>
-                  <li>服务器上的库存保存在 <code>LANSTOCK_STORAGE_DIR</code>（默认 <code>./data</code>）中，请纳入服务器备份计划。</li>
+                  <li>服务器上的库存与立创主图缓存保存在 <code>LANSTOCK_STORAGE_DIR</code>（默认 <code>./data</code>）中（主图位于其 <code>images/</code> 子目录），请纳入服务器备份计划。</li>
                   <li>访问令牌与服务器地址仅保存在当前设备本地；退出团队服务器会同时移除它们。</li>
                 </ul>
                 <div className="storage-warning">

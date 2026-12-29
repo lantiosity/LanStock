@@ -25,6 +25,8 @@ export const LCSC_FETCH_TIMEOUT_MS = 15_000;
 /** 商品详情（主图、参数等）变化较少，单独使用更长缓存。 */
 export const LCSC_DETAIL_CACHE_TTL_MS = 30 * 60 * 1000;
 export const LCSC_DETAIL_CACHE_MAX_ENTRIES = 500;
+export const LCSC_IMAGE_HOST = 'alimg.szlcsc.com';
+export const LCSC_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const MOBILE_DETAIL_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 export const LCSC_DEFAULT_PAGE_SIZE = 30;
@@ -887,6 +889,78 @@ function mobileProductIdFromPayload(payload: Record<string, unknown>): string | 
 function mobileProductFromPayload(payload: Record<string, unknown>, fallbackId = ''): LcscProduct | null {
   if (num(payload.code, 0) !== 200 || payload.ok === false) return null;
   return mapMobileLcscProduct(payload, fallbackId);
+}
+
+/**
+ * 同源代理立创商城主图，供客户端在空闲时下载并缓存。
+ * 只允许 https://alimg.szlcsc.com 主机，限制响应体大小与类型，避免成为通用代理。
+ */
+export async function fetchLcscImage(
+  urlInput: unknown,
+  options: LcscServiceOptions = {}
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  const raw = text(urlInput).trim();
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new LcscError(400, 'BAD_REQUEST', '图片地址格式不正确');
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.hostname !== LCSC_IMAGE_HOST ||
+    (url.port && url.port !== '443') ||
+    url.username ||
+    url.password
+  ) {
+    throw new LcscError(400, 'BAD_REQUEST', '仅支持立创商城 https://alimg.szlcsc.com 主图地址');
+  }
+  const target = url.toString();
+  const timeoutMs = options.timeoutMs ?? LCSC_FETCH_TIMEOUT_MS;
+  const fetchImpl = options.fetchImpl ?? defaultFetchImpl;
+  return withTimeout(timeoutMs, fetchImpl, async (signal) => {
+    let response: Response;
+    try {
+      response = await fetchImpl(target, {
+        method: 'GET',
+        headers: {
+          'User-Agent': DESKTOP_USER_AGENT,
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          Referer: 'https://www.szlcsc.com/'
+        },
+        redirect: 'follow',
+        signal
+      });
+    } catch {
+      if (signal.aborted) throw timeoutError();
+      throw new LcscError(502, 'LCSC_UPSTREAM', '无法连接立创商城图片服务，请检查网络后重试');
+    }
+    if (!response.ok) {
+      throw new LcscError(502, 'LCSC_UPSTREAM', `立创商城主图暂时不可用（HTTP ${response.status}）`);
+    }
+    const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图返回了无法识别的格式');
+    }
+    const contentLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > LCSC_IMAGE_MAX_BYTES) {
+      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图超过缓存大小限制');
+    }
+    let buffer: ArrayBuffer;
+    try {
+      buffer = await response.arrayBuffer();
+    } catch {
+      if (signal.aborted) throw timeoutError();
+      throw new LcscError(502, 'LCSC_UPSTREAM', '读取立创商城主图失败，请稍后重试');
+    }
+    if (buffer.byteLength === 0) {
+      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图为空');
+    }
+    if (buffer.byteLength > LCSC_IMAGE_MAX_BYTES) {
+      throw new LcscError(502, 'LCSC_UPSTREAM', '立创商城主图超过缓存大小限制');
+    }
+    return { bytes: new Uint8Array(buffer), contentType };
+  });
 }
 
 /* ------------------------------ 缓存与服务 ------------------------------ */

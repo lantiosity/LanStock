@@ -1,5 +1,8 @@
 import type {
+  ImageAsset,
   ServerStorageGetResponse,
+  ServerStorageImageAssetResponse,
+  ServerStoragePutImageAssetResponse,
   ServerStoragePutResponse,
   ServerStorageStatusResponse
 } from '@shared/contracts';
@@ -173,6 +176,55 @@ export async function putServerStorageSnapshot(
   );
   if (typeof raw.revision !== 'string' || !raw.revision || typeof raw.updatedAt !== 'string') {
     throw new ServerStorageClientError('团队服务器返回的保存结果无法识别', 'UPSTREAM');
+  }
+  return raw;
+}
+
+/** 读取团队服务器缓存的立创主图资产；不存在返回 null。 */
+export async function getServerImageAsset(
+  baseUrl: string,
+  token: string,
+  id: string
+): Promise<ImageAsset | null> {
+  const raw = await requestJson<ServerStorageImageAssetResponse>(
+    baseUrl,
+    `/assets/${encodeURIComponent(id)}`,
+    { method: 'GET' },
+    { token, timeoutMs: 20_000 }
+  );
+  if (raw.asset === null) return null;
+  const asset = raw.asset;
+  if (
+    !asset ||
+    asset.format !== 'lanstock-image' ||
+    asset.version !== 1 ||
+    asset.id !== id ||
+    typeof asset.dataUrl !== 'string' ||
+    !asset.dataUrl.startsWith('data:image/')
+  ) {
+    throw new ServerStorageClientError('团队服务器返回的主图资产格式无法识别', 'UPSTREAM');
+  }
+  return asset;
+}
+
+/** 上传缓存的立创主图资产到团队服务器（按 ID 幂等覆盖）。 */
+export async function putServerImageAsset(
+  baseUrl: string,
+  token: string,
+  asset: ImageAsset
+): Promise<ServerStoragePutImageAssetResponse> {
+  const raw = await requestJson<ServerStoragePutImageAssetResponse>(
+    baseUrl,
+    `/assets/${encodeURIComponent(asset.id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ asset })
+    },
+    { token, timeoutMs: 30_000 }
+  );
+  if (raw.saved !== true || typeof raw.updatedAt !== 'string') {
+    throw new ServerStorageClientError('团队服务器返回的主图保存结果无法识别', 'UPSTREAM');
   }
   return raw;
 }

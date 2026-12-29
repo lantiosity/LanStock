@@ -22,6 +22,21 @@ function tempDir(): string {
   return dir;
 }
 
+function sampleImageAsset(over: Record<string, unknown> = {}) {
+  const id = 'a'.repeat(32);
+  return {
+    format: 'lanstock-image',
+    version: 1,
+    id,
+    url: 'https://alimg.szlcsc.com/upload/public/product/middle/20261112/a.jpg',
+    dataUrl: `data:image/jpeg;base64,${Buffer.from('fake-image').toString('base64')}`,
+    contentType: 'image/jpeg',
+    bytes: 10,
+    updatedAt: '2026-12-29T02:00:00.000Z',
+    ...over
+  };
+}
+
 function sampleData(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     schemaVersion: 1,
@@ -248,6 +263,43 @@ describe('团队服务器存储服务', () => {
     await expect(storage.put(TOKEN, { baseRevision: null, data: sampleData() })).rejects.toMatchObject({ status: 500 });
     expect(fs.readFileSync(path.join(dir, STORAGE_FILE_NAME), 'utf8')).toBe('{broken json');
   });
+
+  it('主图资产可独立持久化与重载，校验令牌、ID、格式与大小，且不影响库存快照', async () => {
+    const dir = tempDir();
+    const storage = createServerStorage({ token: TOKEN, dir });
+    const asset = sampleImageAsset();
+    expect(await storage.getImageAsset(TOKEN, asset.id)).toEqual({ asset: null });
+    expect(await storage.putImageAsset(TOKEN, asset.id, asset)).toEqual({
+      saved: true,
+      updatedAt: asset.updatedAt
+    });
+    expect(await storage.getImageAsset(TOKEN, asset.id)).toEqual({ asset });
+    // 资产文件位于 images/ 子目录，与 inventory.json 分离。
+    expect(fs.existsSync(path.join(dir, 'images', `${asset.id}.json`))).toBe(true);
+
+    const reloaded = createServerStorage({ token: TOKEN, dir });
+    expect(await reloaded.getImageAsset(TOKEN, asset.id)).toEqual({ asset });
+    // 独立资产不会创建或改变团队库存快照
+    expect(await reloaded.get(TOKEN)).toMatchObject({ exists: false });
+
+    await expect(storage.getImageAsset('wrong-token', asset.id)).rejects.toMatchObject({ status: 401 });
+    await expect(storage.putImageAsset('wrong-token', asset.id, asset)).rejects.toMatchObject({ status: 401 });
+    await expect(storage.getImageAsset(TOKEN, '../bad')).rejects.toMatchObject({ status: 400 });
+    await expect(storage.getImageAsset(TOKEN, 'not-hex')).rejects.toMatchObject({ status: 400 });
+    for (const bad of [
+      { ...asset, id: 'b'.repeat(32) },
+      { ...asset, format: 'other' },
+      { ...asset, url: 'https://evil.example.com/a.jpg' },
+      { ...asset, dataUrl: 'data:text/plain;base64,QQ==' },
+      { ...asset, contentType: 'text/plain' },
+      { ...asset, bytes: 0 },
+      { ...asset, bytes: 3 * 1024 * 1024 },
+      { ...asset, updatedAt: '' }
+    ]) {
+      await expect(storage.putImageAsset(TOKEN, asset.id, bad)).rejects.toMatchObject({ status: 400 });
+    }
+    expect(await storage.getImageAsset(TOKEN, asset.id)).toEqual({ asset });
+  });
 });
 
 describe('团队服务器存储 HTTP 路由', () => {
@@ -332,6 +384,52 @@ describe('团队服务器存储 HTTP 路由', () => {
     const data = await request('/api/storage/data', { headers: { Authorization: 'Bearer anything' } });
     expect(data.status).toBe(503);
     await expect(data.json()).resolves.toMatchObject({ error: { code: 'STORAGE_NOT_CONFIGURED' } });
+  });
+
+  it('主图资产接口需 Bearer 令牌，支持按资产 ID 保存 / 读取与格式校验', async () => {
+    const storage = createServerStorage({ token: TOKEN, dir: tempDir() });
+    const { request } = await startApp({ storage });
+    const asset = sampleImageAsset({ id: 'c'.repeat(32) });
+    const headers = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+
+    const missing = await request(`/api/storage/assets/${asset.id}`, { headers });
+    expect(missing.status).toBe(200);
+    await expect(missing.json()).resolves.toEqual({ asset: null });
+
+    const unauth = await request(`/api/storage/assets/${asset.id}`);
+    expect(unauth.status).toBe(401);
+    await expect(unauth.json()).resolves.toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+
+    const badId = await request('/api/storage/assets/not-hex', { headers });
+    expect(badId.status).toBe(400);
+
+    const put = await request(`/api/storage/assets/${asset.id}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ asset })
+    });
+    expect(put.status).toBe(200);
+    await expect(put.json()).resolves.toEqual({ saved: true, updatedAt: asset.updatedAt });
+
+    const got = await request(`/api/storage/assets/${asset.id}`, { headers });
+    expect(got.status).toBe(200);
+    await expect(got.json()).resolves.toEqual({ asset });
+
+    const missingAsset = await request(`/api/storage/assets/${asset.id}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({})
+    });
+    expect(missingAsset.status).toBe(400);
+    await expect(missingAsset.json()).resolves.toMatchObject({ error: { code: 'BAD_REQUEST' } });
+
+    const badBody = await request(`/api/storage/assets/${asset.id}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ asset: { ...asset, dataUrl: 'data:text/plain;base64,QQ==' } })
+    });
+    expect(badBody.status).toBe(400);
+    await expect(badBody.json()).resolves.toMatchObject({ error: { code: 'BAD_REQUEST' } });
   });
 
   it('CSP 可通过 cspConnectSrc 覆盖 connect-src，默认保持仅 self', async () => {

@@ -245,3 +245,31 @@ export type ServerStoragePutResponse = {
   revision: string;
   updatedAt: string;
 };
+
+/* ------------------------------ 立创主图资产（空闲同步） ------------------------------ */
+
+export type ImageAsset = {
+  format: 'lanstock-image';
+  version: 1;
+  /** 由主图 URL 派生的稳定资产 ID（十六进制） */
+  id: string;
+  url: string;
+  /** data:image/...;base64,... */
+  dataUrl: string;
+  contentType: string;
+  bytes: number;
+  updatedAt: string;
+};
+
+export type ServerStorageImageAssetResponse = {
+  asset: ImageAsset | null;
+};
+
+export type ServerStoragePutImageAssetRequest = {
+  asset: ImageAsset;
+};
+
+export type ServerStoragePutImageAssetResponse = {
+  saved: true;
+  updatedAt: string;
+};

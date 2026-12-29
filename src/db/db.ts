@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type { DeviceInfo, Item, Movement, Operation } from '@/types';
+import type { CachedImageRecord } from '@/lib/image-assets';
 
 export type MetaRow = { key: string; value: unknown };
 
@@ -10,6 +11,7 @@ export class LanStockDB extends Dexie {
   operations!: Table<Operation, string>;
   devices!: Table<DeviceInfo, string>;
   meta!: Table<MetaRow, string>;
+  images!: Table<CachedImageRecord, string>;
 
   constructor(name = 'lanstock') {
     super(name);
@@ -19,6 +21,14 @@ export class LanStockDB extends Dexie {
       operations: 'id, createdAt, kind, method, ref',
       devices: 'id',
       meta: 'key'
+    });
+    this.version(2).stores({
+      items: 'id, lcscCode, mpn, location, category, deletedAt, lww, updatedAt',
+      movements: 'id, itemId, operationId, createdAt, type, sourceKey, [itemId+createdAt]',
+      operations: 'id, createdAt, kind, method, ref',
+      devices: 'id',
+      meta: 'key',
+      images: 'url, id'
     });
   }
 }
