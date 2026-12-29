@@ -17,9 +17,15 @@ import type {
 import type { ParsedInventoryRow } from '@/lib/parsers/inventory-import';
 import type { LanStockDB } from './db';
 import { getDb } from './db';
-import { AsyncMutex, dataWriteMutex } from '@/lib/lock';
+import {
+  AsyncMutex,
+  crossTabWriteLockName,
+  dataWriteMutex,
+  notifyOtherTabsDataChanged,
+  withCrossTabWriteLock
+} from '@/lib/lock';
 import { HlcClock } from '@/lib/sync/hlc';
-import { emptySyncData, mergeSyncData, stableStringify } from '@/lib/sync/merge';
+import { emptySyncData, mergeSyncData, replayStockCost, stableStringify } from '@/lib/sync/merge';
 import { applyStockCost } from '@/lib/cost';
 import {
   cleanLine,
@@ -35,7 +41,7 @@ import {
   planOutbound,
   validateOutboundPlan
 } from '@/lib/inventory';
-import { shortCode, uid } from '@/lib/utils';
+import { shortCode, shortHash, uid } from '@/lib/utils';
 import { METHOD_LABELS, STORAGE_KEYS } from '@/lib/constants';
 import { mergeCategory, normalizeCategory } from '@/lib/category';
 import {
@@ -192,6 +198,8 @@ export type MetadataImportResult = {
   created: number;
   updated: number;
   unchanged: number;
+  /** 零库存条目改价时生成的 delta:0 成本调整单；没有改价时为 null。 */
+  operation?: Operation | null;
 };
 
 export type StocktakeResult = {
@@ -200,6 +208,16 @@ export type StocktakeResult = {
   updated: number;
   adjusted: number;
   unchanged: number;
+  /** 缺少库存数量的行（不会当作 0 覆盖库存）。 */
+  skipped?: number;
+  messages?: string[];
+};
+
+/** 备份恢复入口：运行时逐字段校验并规范化，禁止把未校验数据直接写入数据库。 */
+export type BackupRestoreInput = {
+  items: unknown;
+  movements: unknown;
+  operations: unknown;
 };
 
 type InboundProcessed = {
@@ -260,6 +278,261 @@ function cleanParams(value: unknown): Record<string, string> {
     if (++count >= 60) break;
   }
   return out;
+}
+
+function textOf(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+/* ------------------------------ 备份校验与规范化 ------------------------------ */
+
+function backupError(detail: string): never {
+  throw new Error(`备份文件校验失败（包含无效记录）：${detail}，已取消恢复（现有库存未做任何修改）`);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function backupText(
+  value: unknown,
+  where: string,
+  options: { required?: boolean; max?: number; multiline?: boolean } = {}
+): string {
+  const { required = false, max = 500, multiline = false } = options;
+  if (value === undefined || value === null) {
+    if (required) backupError(`${where}缺失`);
+    return '';
+  }
+  if (typeof value !== 'string') backupError(`${where}必须为字符串`);
+  if (required && !value.trim()) backupError(`${where}不能为空`);
+  return clampText(value, max, multiline);
+}
+
+function backupNumber(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) backupError(`${where}必须为有限数值`);
+  return value;
+}
+
+function backupTime(value: unknown, where: string): string {
+  if (typeof value !== 'string' || !value.trim()) backupError(`${where}必须为非空时间字符串`);
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) backupError(`${where}不是有效时间`);
+  return new Date(ms).toISOString();
+}
+
+function backupOptionalTime(value: unknown, where: string): string | null {
+  if (value === undefined || value === null) return null;
+  return backupTime(value, where);
+}
+
+function backupBoolean(value: unknown, where: string): boolean {
+  if (typeof value !== 'boolean') backupError(`${where}必须为布尔值`);
+  return value;
+}
+
+const BACKUP_MOVEMENT_TYPES = new Set(['in', 'out', 'adjust']);
+const BACKUP_MOVEMENT_SOURCES = new Set([
+  'order', 'scan', 'lcsc', 'manual', 'import', 'quick', 'bom', 'bulk', 'count', 'system'
+]);
+const BACKUP_OPERATION_KINDS = new Set(['inbound', 'outbound', 'adjust', 'reversal']);
+const BACKUP_OPERATION_METHODS = new Set([
+  'order', 'scan', 'lcsc', 'manual', 'import', 'quick', 'bom', 'bulk', 'count', 'undo', 'system'
+]);
+
+function normalizeBackupItem(raw: unknown, index: number): Item {
+  const where = `第 ${index + 1} 条物料记录`;
+  if (!isPlainRecord(raw)) backupError(`${where}不是有效对象`);
+  const id = backupText(raw.id, `${where}的 id`, { required: true, max: 200 });
+  const lcscCode = backupText(raw.lcscCode, `${where}的 lcscCode`, { max: 120 });
+  const mpn = backupText(raw.mpn, `${where}的 mpn`, { max: 200 });
+  if (!lcscCode && !mpn) backupError(`${where}缺少型号与立创编号`);
+  if (raw.params !== undefined && raw.params !== null) {
+    if (!isPlainRecord(raw.params)) backupError(`${where}的 params 必须为对象`);
+    if (Object.values(raw.params).some((v) => typeof v !== 'string')) {
+      backupError(`${where}的 params 值必须为字符串`);
+    }
+  }
+  const stock = backupNumber(raw.stock, `${where}的 stock`);
+  const unitCost = backupNumber(raw.unitCost, `${where}的 unitCost`);
+  if (unitCost < 0) backupError(`${where}的 unitCost 不能为负数`);
+  const createdAt = backupTime(raw.createdAt, `${where}的 createdAt`);
+  const updatedAt = backupTime(raw.updatedAt, `${where}的 updatedAt`);
+  const lww = backupText(raw.lww, `${where}的 lww`, { required: true, max: 300 });
+  const deletedAt = backupOptionalTime(raw.deletedAt, `${where}的 deletedAt`);
+  const minStock =
+    raw.minStock === undefined || raw.minStock === null ? 0 : backupNumber(raw.minStock, `${where}的 minStock`);
+  const moq = raw.moq === undefined || raw.moq === null ? 0 : backupNumber(raw.moq, `${where}的 moq`);
+  if (raw.iconMode !== undefined && raw.iconMode !== 'auto' && raw.iconMode !== 'builtin') {
+    backupError(`${where}的 iconMode 无效`);
+  }
+  const isDemo = raw.isDemo === undefined ? false : backupBoolean(raw.isDemo, `${where}的 isDemo`);
+  const datasheetUrl = safeUrl(backupText(raw.datasheetUrl, `${where}的 datasheetUrl`, { max: 1200 }));
+  const productUrl = safeUrl(backupText(raw.productUrl, `${where}的 productUrl`, { max: 1200 }));
+  const imageUrl = safeUrl(backupText(raw.imageUrl, `${where}的 imageUrl`, { max: 1200 }));
+  const category = backupText(raw.category, `${where}的 category`, { max: 60 });
+  const description = backupText(raw.description, `${where}的 description`, { max: 500 });
+  const pkg = backupText(raw.pkg, `${where}的 pkg`, { max: 80 });
+  return {
+    id,
+    lcscCode,
+    mpn,
+    brand: backupText(raw.brand, `${where}的 brand`, { max: 80 }),
+    pkg,
+    category: normalizeCategory(category) || inferCategory({ description, mpn, pkg }),
+    description,
+    params: cleanParams(raw.params),
+    datasheetUrl,
+    productUrl,
+    imageUrl,
+    supplier: backupText(raw.supplier, `${where}的 supplier`, { max: 60 }),
+    location: backupText(raw.location, `${where}的 location`, { max: 40 }) || '默认库位',
+    batch: backupText(raw.batch, `${where}的 batch`, { max: 80 }),
+    stock: safeNonNegInt(Math.round(stock), 0),
+    minStock: safeNonNegInt(Math.round(minStock), 0),
+    unitCost: roundCost(unitCost),
+    moq: safeNonNegInt(Math.round(moq), 0),
+    notes: backupText(raw.notes, `${where}的 notes`, { max: 2000, multiline: true }),
+    createdAt,
+    updatedAt,
+    deletedAt,
+    lww,
+    ...(raw.iconMode === 'auto' || raw.iconMode === 'builtin' ? { iconMode: raw.iconMode } : {}),
+    ...(isDemo ? { isDemo: true } : {})
+  };
+}
+
+function normalizeBackupMovement(raw: unknown, index: number): Movement {
+  const where = `第 ${index + 1} 条流水记录`;
+  if (!isPlainRecord(raw)) backupError(`${where}不是有效对象`);
+  const id = backupText(raw.id, `${where}的 id`, { required: true, max: 200 });
+  const itemId = backupText(raw.itemId, `${where}的 itemId`, { required: true, max: 200 });
+  const operationId = backupText(raw.operationId, `${where}的 operationId`, { required: true, max: 200 });
+  if (typeof raw.type !== 'string' || !BACKUP_MOVEMENT_TYPES.has(raw.type)) backupError(`${where}的 type 无效`);
+  if (typeof raw.source !== 'string' || !BACKUP_MOVEMENT_SOURCES.has(raw.source)) {
+    backupError(`${where}的 source 无效`);
+  }
+  const delta = backupNumber(raw.delta, `${where}的 delta`);
+  if (!Number.isInteger(delta)) backupError(`${where}的 delta 必须为整数`);
+  const unitCost = backupNumber(raw.unitCost, `${where}的 unitCost`);
+  if (unitCost < 0) backupError(`${where}的 unitCost 不能为负数`);
+  if (!isPlainRecord(raw.itemMeta)) backupError(`${where}的 itemMeta 必须为对象`);
+  const meta = raw.itemMeta;
+  const itemMeta: Movement['itemMeta'] = {
+    mpn: backupText(meta.mpn, `${where}的 itemMeta.mpn`, { max: 200 }),
+    lcscCode: backupText(meta.lcscCode, `${where}的 itemMeta.lcscCode`, { max: 120 }),
+    pkg: backupText(meta.pkg, `${where}的 itemMeta.pkg`, { max: 80 }),
+    location: backupText(meta.location, `${where}的 itemMeta.location`, { max: 40 }),
+    batch: backupText(meta.batch, `${where}的 itemMeta.batch`, { max: 80 })
+  };
+  const itemLabel =
+    backupText(raw.itemLabel, `${where}的 itemLabel`, { max: 300 }) ||
+    `${itemMeta.mpn || itemMeta.lcscCode || '未命名物料'}${itemMeta.lcscCode ? ' · ' + itemMeta.lcscCode : ''}`;
+  let costBefore: number | undefined;
+  if (raw.costBefore !== undefined && raw.costBefore !== null) {
+    const n = backupNumber(raw.costBefore, `${where}的 costBefore`);
+    if (n < 0) backupError(`${where}的 costBefore 不能为负数`);
+    costBefore = roundCost(n);
+  }
+  if (raw.isReversal !== undefined) backupBoolean(raw.isReversal, `${where}的 isReversal`);
+  if (
+    raw.reversesOperationId !== undefined &&
+    raw.reversesOperationId !== null &&
+    typeof raw.reversesOperationId !== 'string'
+  ) {
+    backupError(`${where}的 reversesOperationId 必须为字符串`);
+  }
+  const isDemo = raw.isDemo === undefined ? false : backupBoolean(raw.isDemo, `${where}的 isDemo`);
+  const sourceKey = backupText(raw.sourceKey, `${where}的 sourceKey`, { max: 300 });
+  const reversalOf = typeof raw.reversesOperationId === 'string' ? clampText(raw.reversesOperationId, 200) : '';
+  return {
+    id,
+    operationId,
+    itemId,
+    itemLabel,
+    itemMeta,
+    type: raw.type as Movement['type'],
+    delta,
+    unitCost: roundCost(unitCost),
+    ...(costBefore !== undefined ? { costBefore } : {}),
+    project: backupText(raw.project, `${where}的 project`, { max: 80 }),
+    createdAt: backupTime(raw.createdAt, `${where}的 createdAt`),
+    actor: backupText(raw.actor, `${where}的 actor`, { max: 30 }),
+    note: backupText(raw.note, `${where}的 note`, { max: 500, multiline: true }),
+    source: raw.source as Movement['source'],
+    ...(sourceKey ? { sourceKey } : {}),
+    ...(raw.isReversal === true ? { isReversal: true } : {}),
+    ...(reversalOf ? { reversesOperationId: reversalOf } : {}),
+    ...(isDemo ? { isDemo: true } : {})
+  };
+}
+
+function normalizeBackupOperation(raw: unknown, index: number): Operation {
+  const where = `第 ${index + 1} 条单据记录`;
+  if (!isPlainRecord(raw)) backupError(`${where}不是有效对象`);
+  const id = backupText(raw.id, `${where}的 id`, { required: true, max: 200 });
+  if (typeof raw.kind !== 'string' || !BACKUP_OPERATION_KINDS.has(raw.kind)) backupError(`${where}的 kind 无效`);
+  if (typeof raw.method !== 'string' || !BACKUP_OPERATION_METHODS.has(raw.method)) {
+    backupError(`${where}的 method 无效`);
+  }
+  if (raw.sourceFile !== undefined && raw.sourceFile !== null && typeof raw.sourceFile !== 'string') {
+    backupError(`${where}的 sourceFile 必须为字符串`);
+  }
+  if (raw.isDemo !== undefined) backupBoolean(raw.isDemo, `${where}的 isDemo`);
+  if (
+    raw.reversesOperationId !== undefined &&
+    raw.reversesOperationId !== null &&
+    typeof raw.reversesOperationId !== 'string'
+  ) {
+    backupError(`${where}的 reversesOperationId 必须为字符串`);
+  }
+  const sourceFile = backupText(raw.sourceFile, `${where}的 sourceFile`, { max: 160 });
+  const reversesOperationId =
+    typeof raw.reversesOperationId === 'string' ? clampText(raw.reversesOperationId, 200) : '';
+  return {
+    id,
+    kind: raw.kind as Operation['kind'],
+    method: raw.method as Operation['method'],
+    title: backupText(raw.title, `${where}的 title`, { max: 120 }),
+    ref: backupText(raw.ref, `${where}的 ref`, { max: 80 }),
+    project: backupText(raw.project, `${where}的 project`, { max: 80 }),
+    actor: backupText(raw.actor, `${where}的 actor`, { max: 30 }),
+    note: backupText(raw.note, `${where}的 note`, { max: 1000, multiline: true }),
+    ...(sourceFile ? { sourceFile } : {}),
+    createdAt: backupTime(raw.createdAt, `${where}的 createdAt`),
+    ...(reversesOperationId ? { reversesOperationId } : {}),
+    ...(raw.isDemo === true ? { isDemo: true } : {})
+  };
+}
+
+function normalizeBackupData(backup: unknown): { items: Item[]; movements: Movement[]; operations: Operation[] } {
+  if (!isPlainRecord(backup)) backupError('备份数据不是有效对象');
+  const { items: rawItems, movements: rawMovements, operations: rawOperations } = backup;
+  if (!Array.isArray(rawItems) || !Array.isArray(rawMovements) || !Array.isArray(rawOperations)) {
+    backupError('缺少 items / movements / operations 数组');
+  }
+  const items = rawItems.map((raw, index) => normalizeBackupItem(raw, index));
+  const movements = rawMovements.map((raw, index) => normalizeBackupMovement(raw, index));
+  const operations = rawOperations.map((raw, index) => normalizeBackupOperation(raw, index));
+  const ensureUnique = (rows: Array<{ id: string }>, label: string) => {
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (seen.has(row.id)) backupError(`${label} ID 重复：${row.id}`);
+      seen.add(row.id);
+    }
+  };
+  ensureUnique(items, '物料');
+  ensureUnique(movements, '流水');
+  ensureUnique(operations, '单据');
+  return { items, movements, operations };
+}
+
+function deterministicReversalOperationId(originalId: string): string {
+  return `undo-op-${shortHash(`undo-op|${originalId}`)}${shortHash(`undo-op-v2|${originalId}`)}`;
+}
+
+function deterministicReversalMovementId(originalId: string, movementId: string): string {
+  return `undo-mv-${shortHash(`undo-mv|${originalId}|${movementId}`)}${shortHash(`undo-mv-v2|${originalId}|${movementId}`)}`;
 }
 
 function metadataEquals(a: Item, b: Item): boolean {
@@ -331,10 +604,16 @@ export class InventoryRepository {
         // 监听器异常不影响数据写入
       }
     }
+    // 通知同一浏览器中的其它标签页：只广播“数据已变化”，接收方按签名变化决定是否刷新；不回送给本标签页。
+    notifyOtherTabsDataChanged();
   }
 
   runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    return this.lock.run(fn);
+    return this.lock.run(() => withCrossTabWriteLock(this.crossTabLockName, fn));
+  }
+
+  private get crossTabLockName(): string {
+    return crossTabWriteLockName(this.db.name);
   }
 
   private resolveSystemIdentity(): Promise<SystemIdentityInput> {
@@ -533,9 +812,10 @@ export class InventoryRepository {
       this.db.operations.toArray(),
       this.db.devices.toArray()
     ]);
-    movements.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    operations.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    // 对历史遗留的损坏记录（缺失/非字符串时间或 ID）保持容错，避免启动或刷新时排序抛错导致无法进入工作区。
+    movements.sort((a, b) => textOf(b.createdAt).localeCompare(textOf(a.createdAt)) || textOf(b.id).localeCompare(textOf(a.id)));
+    operations.sort((a, b) => textOf(b.createdAt).localeCompare(textOf(a.createdAt)) || textOf(b.id).localeCompare(textOf(a.id)));
+    items.sort((a, b) => textOf(b.updatedAt).localeCompare(textOf(a.updatedAt)) || textOf(a.id).localeCompare(textOf(b.id)));
     return { items, movements, operations, devices };
   }
 
@@ -546,7 +826,7 @@ export class InventoryRepository {
       this.db.operations.toArray(),
       this.db.devices.toArray()
     ]);
-    const byId = <T extends { id: string }>(a: T, b: T) => a.id.localeCompare(b.id);
+    const byId = <T extends { id: string }>(a: T, b: T) => textOf(a.id).localeCompare(textOf(b.id));
     return {
       schemaVersion: 1,
       generatedAt: new Date().toISOString(),
@@ -560,14 +840,33 @@ export class InventoryRepository {
   /** 同步引擎专用：调用方已持有 runExclusive 锁。 */
   async applyMergedUnlocked(data: SyncData): Promise<void> {
     await this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, this.db.meta, async () => {
+      // 合并/规范化会移除重复冲正、重复扫码流水、随之变空的单据，以及被自然键归并移除的重复物料；
+      // 本机必须同步清理这些残留，否则本地仍保留重复操作/流水/物料，并在下次合并时被反复规范化。
+      // 调用方已持有写锁并保证 data 是“本机快照 ∪ 远端快照”经规范化后的完整结果，
+      // 因此“本机存在但合并结果中不存在的流水/单据/物料 ID”就是应清理的残留。
+      // 注意：同一条目内部的 R06 重复流水被去重后，条目仍存在于合并结果中（库存重算为 0），不会被删除。
+      const mergedItemIds = new Set(data.items.map((i) => i.id));
+      const mergedMovementIds = new Set(data.movements.map((m) => m.id));
+      const mergedOperationIds = new Set(data.operations.map((o) => o.id));
+      const localItemIds = (await this.db.items.toCollection().primaryKeys()) as string[];
+      const localMovementIds = (await this.db.movements.toCollection().primaryKeys()) as string[];
+      const localOperationIds = (await this.db.operations.toCollection().primaryKeys()) as string[];
+      const staleItemIds = localItemIds.filter((id) => !mergedItemIds.has(id));
+      const staleMovementIds = localMovementIds.filter((id) => !mergedMovementIds.has(id));
+      const staleOperationIds = localOperationIds.filter((id) => !mergedOperationIds.has(id));
       if (data.items.length) await this.db.items.bulkPut(data.items);
       if (data.movements.length) await this.db.movements.bulkPut(data.movements);
       if (data.operations.length) await this.db.operations.bulkPut(data.operations);
       if (data.devices.length) await this.db.devices.bulkPut(data.devices);
+      if (staleItemIds.length) await this.db.items.bulkDelete(staleItemIds);
+      if (staleMovementIds.length) await this.db.movements.bulkDelete(staleMovementIds);
+      if (staleOperationIds.length) await this.db.operations.bulkDelete(staleOperationIds);
       const clock = await this.loadClock();
       for (const item of data.items) clock.observe(item.lww);
       await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
     });
+    // 同步合并落库后同样通知其它标签页刷新（本标签页由同步上下文负责刷新与状态保存）。
+    notifyOtherTabsDataChanged();
   }
 
   /**
@@ -605,22 +904,34 @@ export class InventoryRepository {
   /* ------------------------------ 入库 ------------------------------ */
 
   async inbound(inputs: InboundInput[], opts: InboundOptions): Promise<InboundBatchResult> {
-    const result = await this.runExclusive(() => this.inboundUnlocked(inputs, opts));
+    const result = await this.runExclusive(async () => {
+      if (!Array.isArray(inputs) || inputs.length === 0) {
+        return { operation: null, results: [], skipped: [] };
+      }
+      const clock = await this.loadClock();
+      const { iso: nowIso, ms: nowMs } = parseIsoOrNow(opts.createdAt);
+      return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.meta, () =>
+        this.inboundInTransaction(clock, nowIso, nowMs, inputs, opts)
+      );
+    });
     if (result.results.length > 0) this.emitChange();
     return result;
   }
 
-  private async inboundUnlocked(inputs: InboundInput[], opts: InboundOptions): Promise<InboundBatchResult> {
-    if (!Array.isArray(inputs) || inputs.length === 0) {
-      return { operation: null, results: [], skipped: [] };
-    }
-    const clock = await this.loadClock();
-    const { iso: nowIso, ms: nowMs } = parseIsoOrNow(opts.createdAt);
+  /** 入库核心逻辑：调用方必须已持有写锁并开启包含 items/movements/operations/meta 的事务。 */
+  private async inboundInTransaction(
+    clock: HlcClock,
+    nowIso: string,
+    nowMs: number,
+    inputs: InboundInput[],
+    opts: InboundOptions
+  ): Promise<InboundBatchResult> {
     const actor = clampText(opts.actor, 30) || '我';
+    const isDemo = Boolean(opts.isDemo);
 
-    return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.meta, async () => {
-      const allItems = await this.db.items.toArray();
-      const workingItems = [...allItems];
+    {
+      // 演示与真实库存严格隔离：真实入库只能匹配真实物料，演示入库只能匹配演示物料。
+      const workingItems = (await this.db.items.toArray()).filter((i) => Boolean(i.isDemo) === isDemo);
       const allMovements = await this.db.movements.toArray();
       const allOperations = await this.db.operations.toArray();
       const opMap = new Map(allOperations.map((o) => [o.id, o]));
@@ -628,6 +939,7 @@ export class InventoryRepository {
       const activeSourceKeys = new Set<string>();
       for (const m of allMovements) {
         if (!m.sourceKey || m.type !== 'in') continue;
+        if (Boolean(m.isDemo) !== isDemo) continue;
         const op = opMap.get(m.operationId);
         if (!op || !reversed.has(op.id)) activeSourceKeys.add(m.sourceKey);
       }
@@ -737,7 +1049,7 @@ export class InventoryRepository {
             updatedAt: nowIso,
             deletedAt: null,
             lww: hlc,
-            ...(opts.isDemo ? { isDemo: true } : {})
+            ...(isDemo ? { isDemo: true } : {})
           };
           workingItems.push(item);
         }
@@ -757,7 +1069,7 @@ export class InventoryRepository {
           note: clampText(rawInput.notes, 500, true) || clampText(opts.note, 500, true),
           source: opts.method,
           ...(sourceKey ? { sourceKey } : {}),
-          ...(opts.isDemo ? { isDemo: true } : {})
+          ...(isDemo ? { isDemo: true } : {})
         };
         if (sourceKey) activeSourceKeys.add(sourceKey);
         processed.push({
@@ -787,7 +1099,7 @@ export class InventoryRepository {
         note: clampText(opts.note, 1000, true),
         ...(opts.sourceFile ? { sourceFile: clampText(opts.sourceFile, 160) } : {}),
         createdAt: nowIso,
-        ...(opts.isDemo ? { isDemo: true } : {})
+        ...(isDemo ? { isDemo: true } : {})
       };
       const newMovements = processed.map((p) => ({ ...p.movement, operationId }));
       const touchedItems = Array.from(new Map(processed.map((p) => [p.item.id, p.item])).values());
@@ -809,7 +1121,7 @@ export class InventoryRepository {
         })),
         skipped
       };
-    });
+    }
   }
 
   /* ------------------------------ 出库 ------------------------------ */
@@ -817,7 +1129,9 @@ export class InventoryRepository {
   async outbound(requirements: OutboundRequirement[], opts: OutboundOptions): Promise<OutboundResult> {
     const result = await this.runExclusive(async () => {
       return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, async () => {
-        const items = await this.db.items.toArray();
+        // 演示/真实出库互不占用对方库存；未带 isDemo 的真实操作不会消耗演示批次。
+        const isDemo = Boolean(opts.isDemo);
+        const items = (await this.db.items.toArray()).filter((i) => Boolean(i.isDemo) === isDemo);
         const plan = planOutbound(items, requirements);
         validateOutboundPlan(plan, Boolean(opts.allowPartial));
         const { iso: nowIso } = parseIsoOrNow(opts.createdAt);
@@ -838,7 +1152,7 @@ export class InventoryRepository {
           note: clampText(opts.note, 1000, true),
           ...(opts.sourceFile ? { sourceFile: clampText(opts.sourceFile, 160) } : {}),
           createdAt: nowIso,
-          ...(opts.isDemo ? { isDemo: true } : {})
+          ...(isDemo ? { isDemo: true } : {})
         };
         const itemMap = new Map(items.map((i) => [i.id, i]));
         const touched = new Map<string, Item>();
@@ -866,7 +1180,7 @@ export class InventoryRepository {
               actor,
               note: clampText(line.requirement.note, 500, true) || clampText(opts.note, 500, true),
               source: opts.method,
-              ...(opts.isDemo ? { isDemo: true } : {})
+              ...(isDemo ? { isDemo: true } : {})
             });
           }
         }
@@ -892,6 +1206,14 @@ export class InventoryRepository {
         const current = await this.db.items.get(itemId);
         if (!current) throw new Error('库存条目不存在');
         if (current.deletedAt) throw new Error('已归档的物料不能调整库存，请先恢复');
+        const isDemo = Boolean(opts.isDemo);
+        if (Boolean(current.isDemo) !== isDemo) {
+          throw new Error(
+            current.isDemo
+              ? '演示物料不能执行真实盘点调整，请先清除演示数据或使用演示操作'
+              : '演示盘点只能调整演示物料'
+          );
+        }
         const delta = newStock - current.stock;
         if (delta === 0) throw new Error('盘点数量与当前库存一致，无需调整');
         const { iso: nowIso } = parseIsoOrNow(opts.createdAt);
@@ -909,7 +1231,7 @@ export class InventoryRepository {
           actor,
           note: clampText(opts.note, 1000, true) || `盘点调整 ${current.stock} → ${newStock}`,
           createdAt: nowIso,
-          ...(opts.isDemo ? { isDemo: true } : {})
+          ...(isDemo ? { isDemo: true } : {})
         };
         const movement: Movement = {
           id: uid('mv'),
@@ -925,7 +1247,7 @@ export class InventoryRepository {
           actor,
           note: clampText(opts.note, 500, true) || `盘点：${current.stock} → ${newStock}`,
           source: 'count',
-          ...(opts.isDemo ? { isDemo: true } : {})
+          ...(isDemo ? { isDemo: true } : {})
         };
         await this.db.items.put(updated);
         await this.db.movements.add(movement);
@@ -1229,8 +1551,15 @@ export class InventoryRepository {
         if (operations.some((o) => o.reversesOperationId === operationId)) {
           throw new Error('该单据已撤销，请勿重复操作');
         }
+        // 冲正单 / 冲正流水使用由原单据与原流水推导出的确定性 ID：
+        // 两台设备在同步前分别撤销同一张单据时会生成相同 ID，合并时按 ID 并集去重，不会重复回补库存。
+        const newOpId = deterministicReversalOperationId(operationId);
+        if (operations.some((o) => o.id === newOpId)) {
+          throw new Error('该单据已撤销，请勿重复操作');
+        }
+        const originalIsDemo = Boolean(original.isDemo);
         const origMovements = (await this.db.movements.where('operationId').equals(operationId).toArray()).sort(
-          (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
+          (a, b) => textOf(a.createdAt).localeCompare(textOf(b.createdAt)) || textOf(a.id).localeCompare(textOf(b.id))
         );
         if (origMovements.length === 0) throw new Error('原单据没有库存流水，无法撤销');
 
@@ -1242,13 +1571,18 @@ export class InventoryRepository {
           const item = originalItems.get(m.itemId);
           if (!item) throw new Error('无法撤销：原单据关联的库存条目已不存在');
           if (item.deletedAt) throw new Error(`无法撤销：物料 ${itemLabel(item)} 已归档，请先恢复后再撤销`);
+          if (Boolean(item.isDemo) !== originalIsDemo) {
+            throw new Error('无法撤销：单据与库存条目的演示/真实归属不一致，请先核对演示数据');
+          }
           working.set(m.itemId, { ...item });
         }
 
         const { iso: nowIso } = parseIsoOrNow(opts.createdAt);
         const actor = clampText(opts.actor, 30) || '我';
-        const newOpId = uid('op');
         const reverseMovements: Movement[] = [];
+
+        const reversalIdFor = (movementId: string): string =>
+          deterministicReversalMovementId(original.id, movementId);
 
         for (const m of origMovements) {
           const current = working.get(m.itemId)!;
@@ -1261,7 +1595,7 @@ export class InventoryRepository {
             const restored: Item = { ...current, unitCost: restoreCost };
             working.set(m.itemId, restored);
             reverseMovements.push({
-              id: uid('mv'),
+              id: reversalIdFor(m.id),
               operationId: newOpId,
               itemId: m.itemId,
               itemLabel: itemLabel(restored),
@@ -1291,7 +1625,7 @@ export class InventoryRepository {
           const updated: Item = { ...current, stock: sc.stock, unitCost: sc.unitCost };
           working.set(m.itemId, updated);
           reverseMovements.push({
-            id: uid('mv'),
+            id: reversalIdFor(m.id),
             operationId: newOpId,
             itemId: m.itemId,
             itemLabel: itemLabel(updated),
@@ -1324,6 +1658,12 @@ export class InventoryRepository {
           ...(original.isDemo ? { isDemo: true } : {})
         };
 
+        if (reverseMovements.length > 0) {
+          const existingReverse = await this.db.movements.bulkGet(reverseMovements.map((m) => m.id));
+          if (existingReverse.some((m) => m !== undefined)) {
+            throw new Error('该单据的冲正流水已存在，请勿重复操作');
+          }
+        }
         await this.db.items.bulkPut(Array.from(working.values()));
         await this.db.movements.bulkAdd(reverseMovements);
         await this.db.operations.add(operation);
@@ -1360,20 +1700,43 @@ export class InventoryRepository {
         let updated = 0;
         let adjusted = 0;
         let unchanged = 0;
+        let skipped = 0;
+        const messages: string[] = [];
+        const isDemo = Boolean(opts.isDemo);
 
         for (const row of rows) {
+          if (row.qtyProvided === false) {
+            // 缺列 / 空单元格与显式 0 不同：盘点覆盖模式绝不能把“未填写”当作实盘为 0。
+            skipped++;
+            messages.push(
+              `第 ${row.rowNo} 行未填写库存数量，已跳过（盘点覆盖模式不会将空数量当作 0）`
+            );
+            continue;
+          }
+          const qty = Number(row.qty);
+          if (!Number.isFinite(qty) || !Number.isInteger(qty) || qty < 0) {
+            skipped++;
+            messages.push(`第 ${row.rowNo} 行库存数量无效，已跳过（应为非负整数）`);
+            continue;
+          }
           const code = normCode(row.lcscCode);
           const mpn = normMpn(row.mpn);
           if (!code && !mpn) {
             unchanged++;
             continue;
           }
-          const existing = findExistingItem(workingItems, {
-            lcscCode: code,
-            mpn,
-            location: row.location,
-            batch: row.batch
-          });
+          const minStockIn = Number.isFinite(row.minStock) ? Math.max(0, Math.round(row.minStock)) : 0;
+          const moqIn = Number.isFinite(row.moq) ? Math.max(0, Math.round(row.moq)) : 0;
+          const rowUnitCost = Number.isFinite(row.unitCost) ? roundCost(Math.max(0, row.unitCost)) : 0;
+          const existing = findExistingItem(
+            workingItems.filter((i) => Boolean(i.isDemo) === isDemo),
+            {
+              lcscCode: code,
+              mpn,
+              location: row.location,
+              batch: row.batch
+            }
+          );
           if (existing) {
             const candidate: Item = { ...existing };
             let metaChanged = false;
@@ -1430,15 +1793,15 @@ export class InventoryRepository {
               candidate.category = inferCategory({ description: candidate.description, mpn: candidate.mpn, pkg: candidate.pkg });
               metaChanged = true;
             }
-            if (row.minStock > 0 && candidate.minStock !== Math.round(row.minStock)) {
-              candidate.minStock = Math.round(row.minStock);
+            if (minStockIn > 0 && candidate.minStock !== minStockIn) {
+              candidate.minStock = minStockIn;
               metaChanged = true;
             }
-            if (row.moq > 0 && candidate.moq !== Math.round(row.moq)) {
-              candidate.moq = Math.round(row.moq);
+            if (moqIn > 0 && candidate.moq !== moqIn) {
+              candidate.moq = moqIn;
               metaChanged = true;
             }
-            const delta = row.qty - existing.stock;
+            const delta = qty - existing.stock;
             let current: Item = candidate;
             if (metaChanged) {
               current = { ...candidate, lww: tick(), updatedAt: nowIso };
@@ -1459,9 +1822,9 @@ export class InventoryRepository {
                 project: '',
                 createdAt: nowIso,
                 actor,
-                note: `盘点导入：${existing.stock} → ${row.qty}`,
+                note: `盘点导入：${existing.stock} → ${qty}`,
                 source: 'import',
-                ...(opts.isDemo ? { isDemo: true } : {})
+                ...(isDemo ? { isDemo: true } : {})
               });
               adjusted++;
             }
@@ -1475,7 +1838,7 @@ export class InventoryRepository {
           } else {
             created++;
             const initialMpn = mpn || code;
-            const initialMinStock = row.minStock > 0 ? Math.round(row.minStock) : safeNonNegInt(settings.defaultMinStock, 0);
+            const initialMinStock = minStockIn > 0 ? minStockIn : safeNonNegInt(settings.defaultMinStock, 0);
             const item: Item = {
               id: uid('item'),
               lcscCode: code,
@@ -1491,20 +1854,20 @@ export class InventoryRepository {
               supplier: clampText(row.supplier, 60) || (code ? '立创商城' : ''),
               location: clampText(row.location, 40) || '默认库位',
               batch: clampText(row.batch, 80),
-              stock: row.qty,
+              stock: qty,
               minStock: initialMinStock,
-              unitCost: roundCost(Math.max(0, row.unitCost)),
-              moq: safeNonNegInt(row.moq, 0),
+              unitCost: rowUnitCost,
+              moq: moqIn,
               notes: clampText(row.notes, 2000, true),
               createdAt: nowIso,
               updatedAt: nowIso,
               deletedAt: null,
               lww: tick(),
-              ...(opts.isDemo ? { isDemo: true } : {})
+              ...(isDemo ? { isDemo: true } : {})
             };
             workingItems.push(item);
             touched.set(item.id, item);
-            if (row.qty > 0) {
+            if (qty > 0) {
               adjusted++;
               movements.push({
                 id: uid('mv'),
@@ -1513,14 +1876,14 @@ export class InventoryRepository {
                 itemLabel: itemLabel(item),
                 itemMeta: itemMeta(item),
                 type: 'in',
-                delta: row.qty,
+                delta: qty,
                 unitCost: item.unitCost,
                 project: '',
                 createdAt: nowIso,
                 actor,
                 note: '盘点导入：新增物料',
                 source: 'import',
-                ...(opts.isDemo ? { isDemo: true } : {})
+                ...(isDemo ? { isDemo: true } : {})
               });
             }
           }
@@ -1539,14 +1902,21 @@ export class InventoryRepository {
             note: clampText(opts.note, 1000, true) || '以表格数量覆盖现有库存并记录差额',
             ...(opts.sourceFile ? { sourceFile: clampText(opts.sourceFile, 160) } : {}),
             createdAt: nowIso,
-            ...(opts.isDemo ? { isDemo: true } : {})
+            ...(isDemo ? { isDemo: true } : {})
           };
         }
         if (touched.size > 0) await this.db.items.bulkPut(Array.from(touched.values()));
         if (movements.length > 0) await this.db.movements.bulkAdd(movements);
         if (operation) await this.db.operations.add(operation);
         if (clockTouched) await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
-        return { operation, created, updated, adjusted, unchanged };
+        return {
+          operation,
+          created,
+          updated,
+          adjusted,
+          unchanged,
+          ...(skipped > 0 || messages.length > 0 ? { skipped, messages } : {})
+        };
       });
     });
     if (result.created > 0 || result.updated > 0 || result.adjusted > 0) this.emitChange();
@@ -1554,17 +1924,38 @@ export class InventoryRepository {
   }
 
   /**
-   * 仅导入/更新物料信息，不产生库存流水。已有条目只覆盖文件中非空的字段；
-   * 数量为 0 的零库存条目不创建流水。
+   * 仅导入/更新物料信息，不改变库存数量。已有条目只覆盖文件中非空的字段；
+   * 零库存条目改价时会同时写入 delta:0 成本调整流水与可撤销的调整单，
+   * 保证同步/合并按流水重放后均价不会被旧流水覆盖。
    */
   async upsertItemsMetadata(rows: ParsedInventoryRow[], opts: ImportOptions): Promise<MetadataImportResult> {
     const settings = await this.getSettings();
     const result = await this.runExclusive(async () => {
       const clock = await this.loadClock();
       const { iso: nowIso, ms: nowMs } = parseIsoOrNow(opts.createdAt);
-      return this.db.transaction('rw', this.db.items, this.db.meta, async () => {
+      return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.meta, () =>
+        this.upsertItemsMetadataInTransaction(clock, nowIso, nowMs, rows, opts, settings.defaultMinStock)
+      );
+    });
+    if (result.created > 0 || result.updated > 0) this.emitChange();
+    return result;
+  }
+
+  /** 元数据导入核心逻辑：调用方必须已持有写锁并开启包含 items/movements/operations/meta 的事务。 */
+  private async upsertItemsMetadataInTransaction(
+    clock: HlcClock,
+    nowIso: string,
+    nowMs: number,
+    rows: ParsedInventoryRow[],
+    opts: ImportOptions,
+    defaultMinStock: number
+  ): Promise<MetadataImportResult> {
+    {
+        const actor = clampText(opts.actor, 30) || '我';
+        const isDemo = Boolean(opts.isDemo);
         const workingItems = await this.db.items.toArray();
         const touched = new Map<string, Item>();
+        const costChanges = new Map<string, { item: Item; before: number; after: number }>();
         let created = 0;
         let updated = 0;
         let unchanged = 0;
@@ -1581,12 +1972,13 @@ export class InventoryRepository {
             unchanged++;
             continue;
           }
-          const existing = findExistingItem(workingItems, {
-            lcscCode: code,
-            mpn,
-            location: row.location,
-            batch: row.batch
-          });
+          const minStockIn = Number.isFinite(row.minStock) ? Math.max(0, Math.round(row.minStock)) : 0;
+          const moqIn = Number.isFinite(row.moq) ? Math.max(0, Math.round(row.moq)) : 0;
+          const rowUnitCost = Number.isFinite(row.unitCost) ? roundCost(row.unitCost) : 0;
+          const existing = findExistingItem(
+            workingItems.filter((i) => Boolean(i.isDemo) === isDemo),
+            { lcscCode: code, mpn, location: row.location, batch: row.batch }
+          );
           if (existing) {
             const candidate: Item = { ...existing };
             let changed = false;
@@ -1647,16 +2039,16 @@ export class InventoryRepository {
               candidate.mpn = candidate.lcscCode;
               changed = true;
             }
-            if (row.minStock > 0 && candidate.minStock !== Math.round(row.minStock)) {
-              candidate.minStock = Math.round(row.minStock);
+            if (minStockIn > 0 && candidate.minStock !== minStockIn) {
+              candidate.minStock = minStockIn;
               changed = true;
             }
-            if (row.moq > 0 && candidate.moq !== Math.round(row.moq)) {
-              candidate.moq = Math.round(row.moq);
+            if (moqIn > 0 && candidate.moq !== moqIn) {
+              candidate.moq = moqIn;
               changed = true;
             }
-            if (candidate.stock === 0 && row.unitCost > 0 && candidate.unitCost !== roundCost(row.unitCost)) {
-              candidate.unitCost = roundCost(row.unitCost);
+            if (candidate.stock === 0 && rowUnitCost > 0 && candidate.unitCost !== rowUnitCost) {
+              candidate.unitCost = rowUnitCost;
               changed = true;
             }
             if (!changed) {
@@ -1666,6 +2058,14 @@ export class InventoryRepository {
             const next: Item = { ...candidate, lww: tick(), updatedAt: nowIso };
             updated++;
             touched.set(next.id, next);
+            const pendingCost = costChanges.get(next.id);
+            if (candidate.unitCost !== existing.unitCost || pendingCost) {
+              costChanges.set(next.id, {
+                item: next,
+                before: pendingCost ? pendingCost.before : existing.unitCost,
+                after: candidate.unitCost
+              });
+            }
             const idx = workingItems.findIndex((i) => i.id === next.id);
             if (idx >= 0) workingItems[idx] = next;
           } else {
@@ -1687,96 +2087,180 @@ export class InventoryRepository {
               location: clampText(row.location, 40) || '默认库位',
               batch: clampText(row.batch, 80),
               stock: 0,
-              minStock: row.minStock > 0 ? Math.round(row.minStock) : safeNonNegInt(settings.defaultMinStock, 0),
-              unitCost: roundCost(Math.max(0, row.unitCost)),
-              moq: safeNonNegInt(row.moq, 0),
+              minStock: minStockIn > 0 ? minStockIn : safeNonNegInt(defaultMinStock, 0),
+              unitCost: rowUnitCost,
+              moq: moqIn,
               notes: clampText(row.notes, 2000, true),
               createdAt: nowIso,
               updatedAt: nowIso,
               deletedAt: null,
               lww: tick(),
-              ...(opts.isDemo ? { isDemo: true } : {})
+              ...(isDemo ? { isDemo: true } : {})
             };
             workingItems.push(item);
             touched.set(item.id, item);
           }
         }
+        let operation: Operation | null = null;
+        const priceMovements: Movement[] = [];
+        if (costChanges.size > 0) {
+          const opId = uid('op');
+          for (const [itemId, change] of costChanges) {
+            if (change.after === change.before) continue;
+            priceMovements.push({
+              id: uid('mv'),
+              operationId: opId,
+              itemId,
+              itemLabel: itemLabel(change.item),
+              itemMeta: itemMeta(change.item),
+              type: 'adjust',
+              delta: 0,
+              unitCost: change.after,
+              costBefore: change.before,
+              project: '',
+              createdAt: nowIso,
+              actor,
+              note: `更新库存单价：原移动均价 ¥${change.before.toFixed(4)} → ¥${change.after.toFixed(4)}`,
+              source: 'import',
+              ...(isDemo ? { isDemo: true } : {})
+            });
+          }
+          if (priceMovements.length > 0) {
+            operation = {
+              id: opId,
+              kind: 'adjust',
+              method: 'import',
+              title: `库存单价更新${opts.sourceFile ? ' · ' + opts.sourceFile : ''}`,
+              ref: clampText(opts.sourceFile ?? '', 80),
+              project: '',
+              actor,
+              note:
+                clampText(opts.note, 1000, true) ||
+                `为零库存条目更新库存单价，共 ${priceMovements.length} 条；不改变库存数量`,
+              ...(opts.sourceFile ? { sourceFile: clampText(opts.sourceFile, 160) } : {}),
+              createdAt: nowIso,
+              ...(isDemo ? { isDemo: true } : {})
+            };
+          }
+        }
         if (touched.size > 0) await this.db.items.bulkPut(Array.from(touched.values()));
+        if (priceMovements.length > 0) await this.db.movements.bulkAdd(priceMovements);
+        if (operation) await this.db.operations.add(operation);
         if (clockTouched) await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
-        return { created, updated, unchanged };
-      });
-    });
-    if (result.created > 0 || result.updated > 0) this.emitChange();
-    return result;
+        return { created, updated, unchanged, ...(operation ? { operation } : {}) };
+    }
   }
 
   async importRows(rows: ParsedInventoryRow[], mode: ImportMode, opts: ImportOptions): Promise<ImportSummary> {
     if (mode === 'stocktake') {
       const res = await this.stocktakeRows(rows, opts);
-      return { ...res, metadataOperation: null, skipped: 0, messages: [] };
+      return {
+        ...res,
+        metadataOperation: null,
+        skipped: res.skipped ?? 0,
+        messages: res.messages ?? []
+      };
     }
     if (mode === 'metadata') {
       const meta = await this.upsertItemsMetadata(rows, opts);
-      return { operation: null, metadataOperation: null, ...meta, adjusted: 0, skipped: 0, messages: [] };
+      const { operation: metadataOperation, ...counts } = meta;
+      return {
+        operation: null,
+        metadataOperation: metadataOperation ?? null,
+        ...counts,
+        adjusted: 0,
+        skipped: 0,
+        messages: []
+      };
     }
     const settings = await this.getSettings();
-    const summary: ImportSummary = {
-      operation: null,
-      metadataOperation: null,
-      created: 0,
-      updated: 0,
-      adjusted: 0,
-      unchanged: 0,
-      skipped: 0,
-      messages: []
-    };
     const stockRows = rows.filter((r) => r.qty > 0);
     const metaRows = rows.filter((r) => r.qty === 0);
-    if (stockRows.length > 0) {
-      const inputs: InboundInput[] = stockRows.map((r) => ({
-        lcscCode: r.lcscCode,
-        mpn: r.mpn || r.lcscCode,
-        brand: r.brand,
-        pkg: r.pkg,
-        category: r.category,
-        description: r.description,
-        params: r.params,
-        datasheetUrl: r.datasheetUrl,
-        productUrl: r.productUrl,
-        imageUrl: r.imageUrl,
-        supplier: r.supplier,
-        location: r.location,
-        batch: r.batch,
-        qty: r.qty,
-        unitCost: r.unitCost,
-        minStock: r.minStock > 0 ? r.minStock : safeNonNegInt(settings.defaultMinStock, 0),
-        moq: r.moq,
-        notes: r.notes
-      }));
-      const res = await this.inbound(inputs, {
-        method: 'import',
-        actor: opts.actor,
-        title: `数据导入 · 合并入库${opts.sourceFile ? ' · ' + opts.sourceFile : ''}`,
-        ref: opts.sourceFile || '',
-        note: opts.note || '从表格合并入库',
-        sourceFile: opts.sourceFile,
-        createdAt: opts.createdAt,
-        isDemo: opts.isDemo
+    if (stockRows.length === 0 && metaRows.length === 0) {
+      return {
+        operation: null,
+        metadataOperation: null,
+        created: 0,
+        updated: 0,
+        adjusted: 0,
+        unchanged: 0,
+        skipped: 0,
+        messages: []
+      };
+    }
+    const inputs: InboundInput[] = stockRows.map((r) => ({
+      lcscCode: r.lcscCode,
+      mpn: r.mpn || r.lcscCode,
+      brand: r.brand,
+      pkg: r.pkg,
+      category: r.category,
+      description: r.description,
+      params: r.params,
+      datasheetUrl: r.datasheetUrl,
+      productUrl: r.productUrl,
+      imageUrl: r.imageUrl,
+      supplier: r.supplier,
+      location: r.location,
+      batch: r.batch,
+      qty: r.qty,
+      unitCost: r.unitCost,
+      minStock: r.minStock > 0 ? r.minStock : safeNonNegInt(settings.defaultMinStock, 0),
+      moq: r.moq,
+      notes: r.notes
+    }));
+    // 合并模式：入库（qty>0）与建档/补全（qty===0）必须在同一个 Dexie 事务内完成，
+    // 任一阶段失败时整体回滚，避免“已入库但档案/成本只写了一半”的部分写入。
+    const result = await this.runExclusive(async () => {
+      const clock = await this.loadClock();
+      const { iso: nowIso, ms: nowMs } = parseIsoOrNow(opts.createdAt);
+      return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.meta, async () => {
+        const summary: ImportSummary = {
+          operation: null,
+          metadataOperation: null,
+          created: 0,
+          updated: 0,
+          adjusted: 0,
+          unchanged: 0,
+          skipped: 0,
+          messages: []
+        };
+        if (stockRows.length > 0) {
+          const res = await this.inboundInTransaction(clock, nowIso, nowMs, inputs, {
+            method: 'import',
+            actor: opts.actor,
+            title: `数据导入 · 合并入库${opts.sourceFile ? ' · ' + opts.sourceFile : ''}`,
+            ref: opts.sourceFile || '',
+            note: opts.note || '从表格合并入库',
+            sourceFile: opts.sourceFile,
+            createdAt: opts.createdAt,
+            isDemo: opts.isDemo
+          });
+          summary.operation = res.operation;
+          summary.created = res.results.filter((r) => r.created).length;
+          summary.updated = res.results.filter((r) => !r.created).length;
+          summary.adjusted = res.results.length;
+          summary.skipped += res.skipped.length;
+          for (const s of res.skipped) summary.messages.push(s.message);
+        }
+        if (metaRows.length > 0) {
+          const meta = await this.upsertItemsMetadataInTransaction(
+            clock,
+            nowIso,
+            nowMs,
+            metaRows,
+            opts,
+            settings.defaultMinStock
+          );
+          summary.created += meta.created;
+          summary.updated += meta.updated;
+          summary.unchanged += meta.unchanged;
+          if (meta.operation) summary.metadataOperation = meta.operation;
+        }
+        return summary;
       });
-      summary.operation = res.operation;
-      summary.created = res.results.filter((r) => r.created).length;
-      summary.updated = res.results.filter((r) => !r.created).length;
-      summary.adjusted = res.results.length;
-      summary.skipped += res.skipped.length;
-      for (const s of res.skipped) summary.messages.push(s.message);
-    }
-    if (metaRows.length > 0) {
-      const meta = await this.upsertItemsMetadata(metaRows, opts);
-      summary.created += meta.created;
-      summary.updated += meta.updated;
-      summary.unchanged += meta.unchanged;
-    }
-    return summary;
+    });
+    if (result.created > 0 || result.updated > 0 || result.adjusted > 0) this.emitChange();
+    return result;
   }
 
   /* ------------------------------ 清理与备份恢复 ------------------------------ */
@@ -1793,17 +2277,83 @@ export class InventoryRepository {
   async clearDemoData(): Promise<{ items: number; movements: number; operations: number }> {
     await this.assertLocalDataMutationAllowed('清除演示数据');
     const result = await this.runExclusive(async () => {
-      return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, async () => {
-        const demoItems = (await this.db.items.toArray()).filter((i) => i.isDemo).map((i) => i.id);
-        const demoMovements = (await this.db.movements.toArray()).filter((m) => m.isDemo).map((m) => m.id);
-        const demoOperations = (await this.db.operations.toArray()).filter((o) => o.isDemo).map((o) => o.id);
-        if (demoItems.length) await this.db.items.bulkDelete(demoItems);
-        if (demoMovements.length) await this.db.movements.bulkDelete(demoMovements);
-        if (demoOperations.length) await this.db.operations.bulkDelete(demoOperations);
-        return { items: demoItems.length, movements: demoMovements.length, operations: demoOperations.length };
+      const clock = await this.loadClock();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.meta, async () => {
+        const [allItems, allMovements, allOperations] = await Promise.all([
+          this.db.items.toArray(),
+          this.db.movements.toArray(),
+          this.db.operations.toArray()
+        ]);
+        const demoMovements = allMovements.filter((m) => m.isDemo);
+        const remainingMovements = allMovements.filter((m) => !m.isDemo);
+        const remainingByItem = new Map<string, Movement[]>();
+        for (const m of remainingMovements) {
+          const list = remainingByItem.get(m.itemId);
+          if (list) list.push(m);
+          else remainingByItem.set(m.itemId, [m]);
+        }
+        const demoMovementCountByItem = new Map<string, number>();
+        for (const m of demoMovements) {
+          demoMovementCountByItem.set(m.itemId, (demoMovementCountByItem.get(m.itemId) ?? 0) + 1);
+        }
+        // 只删除演示单据；若历史脏数据中有真实流水挂在该演示单据下，保留单据以免真实流水失去归属。
+        const realMovementOperationIds = new Set(remainingMovements.map((m) => m.operationId));
+        const demoOperations = allOperations.filter((o) => o.isDemo && !realMovementOperationIds.has(o.id));
+
+        const itemsToDelete: string[] = [];
+        const itemsToUpdate: Item[] = [];
+        for (const item of allItems) {
+          const realMovements = remainingByItem.get(item.id) ?? [];
+          const hadDemoMovements = demoMovementCountByItem.has(item.id);
+          if (item.isDemo) {
+            if (realMovements.length === 0) {
+              // 纯演示条目（其流水均为演示流水）：随演示流水一起删除。
+              itemsToDelete.push(item.id);
+              continue;
+            }
+            // 历史脏数据：真实入库曾合并到演示条目。保留条目并转为真实条目，
+            // 库存与成本仅按剩余的真实流水重放，随后删除全部演示流水。
+            const replay = replayStockCost(realMovements);
+            const next: Item = {
+              ...item,
+              stock: replay.stock,
+              unitCost: replay.unitCost,
+              updatedAt: nowIso,
+              lww: clock.tick(nowMs)
+            };
+            delete next.isDemo;
+            itemsToUpdate.push(next);
+          } else if (hadDemoMovements) {
+            // 历史脏数据：演示入库曾合并到真实条目。删除演示流水后按真实流水重算，
+            // 不改动任何真实流水与单据。
+            const replay = replayStockCost(realMovements);
+            itemsToUpdate.push({
+              ...item,
+              stock: realMovements.length > 0 ? replay.stock : 0,
+              unitCost: realMovements.length > 0 ? replay.unitCost : item.unitCost,
+              updatedAt: nowIso,
+              lww: clock.tick(nowMs)
+            });
+          }
+        }
+
+        if (itemsToDelete.length) await this.db.items.bulkDelete(itemsToDelete);
+        if (itemsToUpdate.length) await this.db.items.bulkPut(itemsToUpdate);
+        if (demoMovements.length) await this.db.movements.bulkDelete(demoMovements.map((m) => m.id));
+        if (demoOperations.length) await this.db.operations.bulkDelete(demoOperations.map((o) => o.id));
+        if (itemsToUpdate.length) {
+          await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
+        }
+        return {
+          items: itemsToDelete.length,
+          movements: demoMovements.length,
+          operations: demoOperations.length
+        };
       });
     });
-    if (result.items || result.movements || result.operations) this.emitChange();
+    if (result.items > 0 || result.movements > 0 || result.operations > 0) this.emitChange();
     return result;
   }
 
@@ -1824,34 +2374,18 @@ export class InventoryRepository {
     this.emitChange();
   }
 
-  /** 用完整备份替换本机库存、流水和单据；会校验数据并通过流水重算库存与成本。 */
-  async restoreBackup(backup: { items: Item[]; movements: Movement[]; operations: Operation[] }): Promise<{
+  /**
+   * 用完整备份替换本机库存、流水和单据。
+   * 写入前先逐字段严格校验并规范化（ID/时间/数值/URL）；任何校验失败都会在清空现有数据之前抛出，
+   * 现有库存、流水与单据保持不变。校验通过后通过流水重算库存与成本。
+   */
+  async restoreBackup(backup: BackupRestoreInput): Promise<{
     items: number;
     movements: number;
     operations: number;
   }> {
     await this.assertLocalDataMutationAllowed('恢复备份');
-    if (!Array.isArray(backup.items) || !Array.isArray(backup.movements) || !Array.isArray(backup.operations)) {
-      throw new Error('备份文件缺少 items / movements / operations 数据');
-    }
-    for (const item of backup.items) {
-      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || (!item.mpn && !item.lcscCode)) {
-        throw new Error('备份文件中包含无效的物料记录，已取消恢复');
-      }
-    }
-    for (const m of backup.movements) {
-      if (
-        !m || typeof m !== 'object' || typeof m.id !== 'string' || typeof m.itemId !== 'string' ||
-        typeof m.operationId !== 'string' || !Number.isFinite(m.delta)
-      ) {
-        throw new Error('备份文件中包含无效的流水记录，已取消恢复');
-      }
-    }
-    for (const o of backup.operations) {
-      if (!o || typeof o !== 'object' || typeof o.id !== 'string') {
-        throw new Error('备份文件中包含无效的单据记录，已取消恢复');
-      }
-    }
+    const normalized = normalizeBackupData(backup);
     const result = await this.runExclusive(async () => {
       const clock = await this.loadClock();
       return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, this.db.meta, async () => {
@@ -1860,9 +2394,9 @@ export class InventoryRepository {
         const source: SyncData = {
           schemaVersion: 1,
           generatedAt: nowIso,
-          items: backup.items,
-          movements: backup.movements,
-          operations: backup.operations,
+          items: normalized.items,
+          movements: normalized.movements,
+          operations: normalized.operations,
           devices
         };
         const { merged } = mergeSyncData(source, emptySyncData(nowIso));

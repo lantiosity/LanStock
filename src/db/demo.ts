@@ -245,7 +245,8 @@ export async function seedDemoData(
   );
   const latest = new Date(now - 12 * 60_000).toISOString();
   const itemsNow = (await repo.loadAll()).items;
-  const diode = itemsNow.find((i) => i.lcscCode === 'C7420318' && i.stock > 0);
+  // 演示出库只能指定演示物料，避免选中同料号的真实库存条目。
+  const diode = itemsNow.find((i) => i.isDemo && i.lcscCode === 'C7420318' && i.stock > 0);
   if (diode) {
     await repo.outbound([{ id: 'today-1', preferredItemId: diode.id, qty: 100, label: '教学套件 A', note: '教学套件 A 配套' }], {
       ...base,

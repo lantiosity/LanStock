@@ -12,6 +12,16 @@ export function isActiveItem(item: Item): boolean {
   return !item.deletedAt;
 }
 
+/**
+ * 旧版/损坏本地记录可能缺失字段或包含非字符串值：
+ * 统一安全转换为字符串，避免排序、匹配等访问器调用 localeCompare 时抛 TypeError。
+ */
+export function safeText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  return String(value);
+}
+
 export type StockState = 'ok' | 'low' | 'out';
 
 /** 库存状态：缺货优先于低库存。 */
@@ -50,7 +60,7 @@ export function findExistingItem(items: Item[], input: PartIdentityInput): Item 
   if (code) {
     const exact = candidates
       .filter((item) => item.lcscCode === code)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      .sort((a, b) => safeText(a.createdAt).localeCompare(safeText(b.createdAt)) || safeText(a.id).localeCompare(safeText(b.id)));
     if (exact.length) return exact[0];
   }
   if (mkey) {
@@ -60,7 +70,7 @@ export function findExistingItem(items: Item[], input: PartIdentityInput): Item 
         // 型号相同但立创编号明确冲突时，不合并（可能是不同料号/替代料）
         return !code || !item.lcscCode || item.lcscCode === code;
       })
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      .sort((a, b) => safeText(a.createdAt).localeCompare(safeText(b.createdAt)) || safeText(a.id).localeCompare(safeText(b.id)));
     if (byMpn.length) return byMpn[0];
   }
   return undefined;
@@ -81,7 +91,55 @@ export function findStockCandidates(
 }
 
 export function sortFifo<T extends Pick<Item, 'createdAt' | 'id'>>(items: T[]): T[] {
-  return [...items].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  return [...items].sort(
+    (a, b) => safeText(a.createdAt).localeCompare(safeText(b.createdAt)) || safeText(a.id).localeCompare(safeText(b.id))
+  );
+}
+
+export type InventorySortKey = 'smart' | 'updated' | 'stock-asc' | 'stock-desc' | 'value-desc' | 'name';
+
+function sortStateRank(item: Pick<Item, 'stock' | 'minStock'>): number {
+  const state = itemStockState(item);
+  return state === 'out' ? 0 : state === 'low' ? 1 : 2;
+}
+
+/**
+ * 库存页列表排序（纯函数）：
+ * 对旧记录缺失/非字符串的 createdAt、updatedAt、mpn、id 做安全字符串处理，避免页面排序抛 TypeError。
+ */
+export function sortInventoryItems(items: Item[], sort: InventorySortKey, archived = false): Item[] {
+  const list = items.slice();
+  const byCreated = (a: Item, b: Item) =>
+    safeText(a.createdAt).localeCompare(safeText(b.createdAt)) || safeText(a.id).localeCompare(safeText(b.id));
+  const byUpdatedDesc = (a: Item, b: Item) =>
+    safeText(b.updatedAt).localeCompare(safeText(a.updatedAt)) || safeText(a.id).localeCompare(safeText(b.id));
+  const byMpn = (a: Item, b: Item) => safeText(a.mpn).localeCompare(safeText(b.mpn));
+
+  if (sort === 'smart') {
+    if (archived) {
+      list.sort(byUpdatedDesc);
+    } else {
+      list.sort((a, b) => {
+        const r = sortStateRank(a) - sortStateRank(b);
+        if (r !== 0) return r;
+        const ra = a.minStock > 0 ? a.stock / a.minStock : Number.POSITIVE_INFINITY;
+        const rb = b.minStock > 0 ? b.stock / b.minStock : Number.POSITIVE_INFINITY;
+        if (ra !== rb) return ra - rb;
+        return byCreated(a, b);
+      });
+    }
+  } else if (sort === 'updated') {
+    list.sort(byUpdatedDesc);
+  } else if (sort === 'stock-asc') {
+    list.sort((a, b) => a.stock - b.stock || byMpn(a, b));
+  } else if (sort === 'stock-desc') {
+    list.sort((a, b) => b.stock - a.stock || byMpn(a, b));
+  } else if (sort === 'value-desc') {
+    list.sort((a, b) => b.stock * b.unitCost - a.stock * a.unitCost || byMpn(a, b));
+  } else {
+    list.sort((a, b) => safeText(a.mpn).localeCompare(safeText(b.mpn), 'zh-CN') || byCreated(a, b));
+  }
+  return list;
 }
 
 /**

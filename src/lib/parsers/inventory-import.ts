@@ -100,6 +100,12 @@ export type ParsedInventoryRow = {
   /** 立创规格参数；普通表格导入为空对象。 */
   params?: Record<string, string>;
   qty: number;
+  /**
+   * 是否在表格中实际填写了库存数量：
+   * 未映射数量列或数量单元格为空时为 false，显式填写 0 时为 true。
+   * 缺省视为 true（兼容旧调用方/旧测试数据）；盘点覆盖模式必须据此拒绝“缺少数量”的行。
+   */
+  qtyProvided?: boolean;
   unitCost: number;
   location: string;
   batch: string;
@@ -295,6 +301,7 @@ export function applyInventoryMapping(
   }
   const qtyDup = mapping.filter((f) => f === 'qty').length > 1;
   if (qtyDup) warnings.push('有多列被映射为“库存数量”，将使用最后一列的值');
+  let qtyMissingCount = 0;
 
   table.rows.forEach((rawRow, index) => {
     const rowNo = table.dataStartRow + index;
@@ -313,6 +320,7 @@ export function applyInventoryMapping(
     }
     const rawQty = get('qty');
     let qty = 0;
+    if (rawQty === '') qtyMissingCount++;
     if (rawQty !== '') {
       const parsedQty = parseQty(rawQty);
       if (parsedQty === null) {
@@ -352,6 +360,7 @@ export function applyInventoryMapping(
       imageUrl: '',
       params: {},
       qty,
+      qtyProvided: rawQty !== '',
       unitCost,
       location,
       batch: get('batch'),
@@ -364,8 +373,36 @@ export function applyInventoryMapping(
     });
   });
 
+  if (qtyMissingCount > 0) {
+    warnings.push(
+      `有 ${qtyMissingCount} 行未填写库存数量（缺少数量列或单元格为空）；解析结果标记为未提供数量（qtyProvided=false），盘点覆盖模式会标错并跳过这些行，不会按 0 清空库存`
+    );
+  }
   if (rows.length === 0 && errors.length === 0) errors.push({ rowNo: 0, message: '没有可导入的数据行' });
   return { rows, errors, warnings };
+}
+
+export const MISSING_STOCKTAKE_QTY_MESSAGE = '盘点覆盖模式必须填写库存数量（空单元格不会被当作 0）';
+
+export type InventoryImportMode = 'merge' | 'stocktake' | 'metadata';
+
+/** 盘点覆盖模式下，缺少库存数量的行必须报错并跳过，不能静默当作实盘为 0。 */
+export function stocktakeQtyErrors(rows: ParsedInventoryRow[]): Array<{ rowNo: number; message: string }> {
+  return rows
+    .filter((row) => row.qtyProvided === false)
+    .map((row) => ({
+      rowNo: row.rowNo,
+      message: `${MISSING_STOCKTAKE_QTY_MESSAGE}；该行将被跳过，不会把库存清 0`
+    }));
+}
+
+/** 提交导入前过滤掉当前模式下不可导入的行（仅盘点覆盖模式受“缺少数量”影响）。 */
+export function filterRowsForImportMode<T extends ParsedInventoryRow>(
+  rows: T[],
+  mode: InventoryImportMode
+): T[] {
+  if (mode !== 'stocktake') return rows;
+  return rows.filter((row) => row.qtyProvided !== false);
 }
 
 export function parseInventoryText(text: string): RawInventoryTable {

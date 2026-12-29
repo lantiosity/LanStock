@@ -19,6 +19,7 @@ import type {
 } from '@/types';
 import { repo } from '@/db/repository';
 import { syncServerStorageOnBoot } from '@/lib/storage/service';
+import { computeAppDataSignature, subscribeOtherTabDataChanges } from '@/lib/lock';
 import { BrandMark } from '@/components/layout/Logo';
 
 export type AppData = {
@@ -70,12 +71,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const appliedSeq = useRef(0);
   const seq = useRef(0);
   const mounted = useRef(true);
+  const signatureRef = useRef('');
 
   const refresh = useCallback(async (): Promise<AppData> => {
     const mySeq = ++seq.current;
     const next = await loadEverything();
     if (mounted.current && mySeq >= appliedSeq.current) {
       appliedSeq.current = mySeq;
+      signatureRef.current = computeAppDataSignature(next);
       setData(next);
       setRevision((r) => r + 1);
     }
@@ -94,6 +97,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const next = await loadEverything();
         if (cancelled) return;
         appliedSeq.current = ++seq.current;
+        signatureRef.current = computeAppDataSignature(next);
         setData(next);
         setRevision((r) => r + 1);
         setBootError(null);
@@ -110,6 +114,48 @@ export function AppProvider({ children }: { children: ReactNode }) {
       unsubscribe();
     };
   }, [refresh, bootAttempt]);
+
+  // 其它标签页写入了数据：按应用数据签名判断是否有变化，只有签名变化才刷新本地视图，避免无意义重渲染与循环广播。
+  useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let queued = false;
+
+    const refreshIfSignatureChanged = async () => {
+      const mySeq = ++seq.current;
+      try {
+        const next = await loadEverything();
+        if (disposed || !mounted.current || mySeq < appliedSeq.current) return;
+        const signature = computeAppDataSignature(next);
+        if (signature === signatureRef.current) return;
+        appliedSeq.current = mySeq;
+        signatureRef.current = signature;
+        setData(next);
+        setRevision((r) => r + 1);
+      } catch {
+        // 其它标签页的广播触发的刷新失败不打断当前页面；下一次写入/广播会再次尝试
+      }
+    };
+
+    const unsubscribe = subscribeOtherTabDataChanges(() => {
+      if (disposed) return;
+      queued = true;
+      if (timer !== null) return;
+      // 短时间内的多次写入合并为一次刷新
+      timer = setTimeout(() => {
+        timer = null;
+        if (!queued) return;
+        queued = false;
+        void refreshIfSignatureChanged();
+      }, 80);
+    });
+
+    return () => {
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, []);
 
   const retryBoot = useCallback(() => {
     setData(null);

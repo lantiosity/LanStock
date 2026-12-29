@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  ChevronRight,
   ClipboardPaste,
   DatabaseBackup,
   Download,
@@ -30,10 +29,12 @@ import {
 } from '@/lib/exporters';
 import {
   applyInventoryMapping,
+  filterRowsForImportMode,
   INVENTORY_FIELDS,
   INVENTORY_FIELD_LABELS,
   parseInventoryText,
   readInventoryFile,
+  stocktakeQtyErrors,
   type InventoryField,
   type InventoryImportDefaults,
   type RawInventoryTable
@@ -48,13 +49,13 @@ import { normCode } from '@/lib/normalize';
 import { useApp } from '@/context/AppContext';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHeader, InlineAlert, SectionHeading } from '@/components/ui/Misc';
+import { PageHeader, InlineAlert } from '@/components/ui/Misc';
 import { Button, buttonClass } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Field, Select, Textarea } from '@/components/ui/Field';
 import { FileDrop } from '@/components/ui/FileDrop';
 import { cn } from '@/lib/cn';
-import { formatMoney, formatNumber, timestampForFile } from '@/lib/format';
+import { formatMoney, formatNumber } from '@/lib/format';
 import { inventoryTotals } from '@/lib/selectors';
 
 const MODE_OPTIONS: Array<{ id: ImportMode; title: string; desc: string; icon: typeof Sparkles }> = [
@@ -67,7 +68,7 @@ const MODE_OPTIONS: Array<{ id: ImportMode; title: string; desc: string; icon: t
   {
     id: 'stocktake',
     title: '盘点覆盖库存',
-    desc: '用表格数量覆盖已有条目的库存并记录差额调整流水，表外条目不处理；新物料按表格数量新建。',
+    desc: '用表格数量覆盖已有条目的库存并记录差额调整流水；缺数量的行会标错并跳过（不会当作 0），表外条目不处理；新物料按表格数量新建。',
     icon: RefreshCw
   },
   {
@@ -133,19 +134,28 @@ export default function DataCenter() {
     return applyInventoryMapping(raw, mapping, defaults);
   }, [raw, mapping, defaults]);
 
+  const globalMappingError = result?.errors.find((e) => e.rowNo === 0)?.message ?? '';
+  const rowErrors = result?.errors.filter((e) => e.rowNo > 0) ?? [];
+  // 盘点覆盖模式：缺列/空单元格的“未填写数量”不能被当作实盘为 0，标记为行错误并在导入时跳过。
+  const modeRowErrors = mode === 'stocktake' && result ? stocktakeQtyErrors(result.rows) : [];
+  const allRowErrors = [...rowErrors, ...modeRowErrors].sort((a, b) => a.rowNo - b.rowNo);
+  const importableRows = result ? filterRowsForImportMode(result.rows, mode) : [];
+  const canImport = Boolean(raw && result && importableRows.length > 0 && !importing && !globalMappingError);
+
   const previewRows = useMemo(() => {
     if (!raw || !result) return [];
     const validByRow = new Map(result.rows.map((r) => [r.rowNo, r]));
-    const errorByRow = new Map(result.errors.map((e) => [e.rowNo, e.message]));
+    const errorByRow = new Map<number, string>();
+    for (const e of result.errors) errorByRow.set(e.rowNo, e.message);
+    if (mode === 'stocktake') {
+      for (const e of stocktakeQtyErrors(result.rows)) errorByRow.set(e.rowNo, e.message);
+    }
     return raw.rows.map((cells, index) => {
       const rowNo = raw.dataStartRow + index;
-      return { rowNo, cells, valid: validByRow.get(rowNo), error: errorByRow.get(rowNo) };
+      const error = errorByRow.get(rowNo);
+      return { rowNo, cells, valid: error ? undefined : validByRow.get(rowNo), error };
     });
-  }, [raw, result]);
-
-  const globalMappingError = result?.errors.find((e) => e.rowNo === 0)?.message ?? '';
-  const rowErrors = result?.errors.filter((e) => e.rowNo > 0) ?? [];
-  const canImport = Boolean(raw && result && result.rows.length > 0 && !importing && !globalMappingError);
+  }, [raw, result, mode]);
 
   const setMappingAt = (index: number, value: string) => {
     setMapping((prev) => {
@@ -219,20 +229,25 @@ export default function DataCenter() {
   };
 
   const handleImport = async () => {
-    if (!raw || !result || result.rows.length === 0) return;
+    if (!raw || !result || importableRows.length === 0) return;
+    const rowsToImport = importableRows;
     const label = MODE_LABELS[mode];
     const ok = await confirm({
       title: `确认${label}？`,
       description: (
         <span>
-          将处理表格中 <strong>{result.rows.length}</strong> 行有效数据
-          {rowErrors.length > 0 ? `，跳过 ${rowErrors.length} 行有错误的数据` : ''}。导入方式：<strong>{label}</strong>。
+          将处理表格中 <strong>{rowsToImport.length}</strong> 行有效数据
+          {allRowErrors.length > 0 ? `，跳过 ${allRowErrors.length} 行有错误的数据` : ''}。导入方式：<strong>{label}</strong>。
           <br />
           <span className="confirm-sub">
             {mode === 'merge'
               ? '数量会累加到匹配的库存条目；同物料、同库位、同批次自动合并并重算移动加权均价。'
               : mode === 'stocktake'
-                ? '表格数量会覆盖已有条目的库存并写入调整流水，可用流水的撤销功能整单回退；表格中未出现的条目不处理。'
+                ? `表格数量会覆盖已有条目的库存并写入调整流水，可用流水的撤销功能整单回退；表格中未出现的条目不处理。${
+                    modeRowErrors.length > 0
+                      ? `其中 ${modeRowErrors.length} 行未填写库存数量，将跳过这些行，不会把库存清 0。`
+                      : ''
+                  }`
                 : '只更新物料信息，不改变任何数量，也不会产生库存流水。'}
             <br />
             含立创编号的行会自动补全立创主图、参数与类目（查询失败不影响导入）。
@@ -260,15 +275,15 @@ export default function DataCenter() {
     let priceBackfillIds: string[] = [];
     setImporting(true);
     try {
-      const estimatedCodes = new Set(result.rows.map((row) => row.lcscCode).filter(Boolean)).size;
+      const estimatedCodes = new Set(rowsToImport.map((row) => row.lcscCode).filter(Boolean)).size;
       setEnrichProgress(estimatedCodes > 0 ? { done: 0, total: estimatedCodes } : null);
-      const enriched = await enrichInventoryRows(result.rows, {
+      const enriched = await enrichInventoryRows(rowsToImport, {
         onProgress: (done, total) => setEnrichProgress({ done, total })
       });
       setEnrichProgress(null);
       const stats = enriched.stats;
       const noteParts = [
-        `数据中心导入 · ${label}${rowErrors.length > 0 ? `，跳过 ${rowErrors.length} 行错误数据` : ''}`,
+        `数据中心导入 · ${label}${allRowErrors.length > 0 ? `，跳过 ${allRowErrors.length} 行错误数据` : ''}`,
         stats.requestedCodes > 0 ? '自动补全立创主图与参数' : '',
         priceRequested ? '价格选项：从立创商城导入（库存保存后后台补全）' : ''
       ].filter(Boolean);
@@ -283,14 +298,17 @@ export default function DataCenter() {
           const targetIds = new Set<string>();
           for (const row of enriched.rows) {
             if (row.unitCost !== 0 || !normCode(row.lcscCode)) continue;
-            const matched = findExistingItem(afterItems, {
-              lcscCode: row.lcscCode,
-              mpn: row.mpn,
-              location: row.location,
-              batch: row.batch,
-              defaultLocation: settings.defaultLocation
-            });
-            if (matched && !matched.deletedAt && matched.unitCost === 0) targetIds.add(matched.id);
+            const matched = findExistingItem(
+              afterItems.filter((item) => !item.deletedAt && !item.isDemo),
+              {
+                lcscCode: row.lcscCode,
+                mpn: row.mpn,
+                location: row.location,
+                batch: row.batch,
+                defaultLocation: settings.defaultLocation
+              }
+            );
+            if (matched && matched.unitCost === 0) targetIds.add(matched.id);
           }
           priceBackfillIds = Array.from(targetIds);
         } catch {
@@ -302,7 +320,7 @@ export default function DataCenter() {
         mode,
         sourceLabel,
         summary,
-        skippedErrors: rowErrors.length,
+        skippedErrors: allRowErrors.length,
         lcsc: stats,
         priceBackfillCount: priceRequested ? priceBackfillIds.length : null
       });
@@ -523,7 +541,7 @@ export default function DataCenter() {
                 )}
                 <div className="data-import-tips">
                   <div><strong>推荐表头：</strong>立创编号、型号、品牌、封装、分类、描述、库存数量、库存单价(¥)、库位、批次、安全库存、供应商、最小起订量、数据手册、商品链接、备注</div>
-                  <div><strong>最小要求：</strong>至少要包含“立创编号”或“型号”之一，以及“库存数量”列（仅更新信息模式可无数量列）。</div>
+                  <div><strong>最小要求：</strong>至少要包含“立创编号”或“型号”之一，以及“库存数量”列（仅更新信息模式可无数量列；盘点覆盖模式要求每行都填写数量，空值不会被当作 0）。</div>
                   <div><strong>多表库存备份：</strong>包含 components / inventory_items / storage_locations 等关联工作表的 Excel，会自动按物料 ID 与库位 ID 关联并展开为库存清单；已展平的衍生格式同样支持。</div>
                 </div>
               </>
@@ -645,19 +663,24 @@ export default function DataCenter() {
                     <div>
                       <h3><span className="inline-step">3</span> 校验与预览</h3>
                       <p>
-                        有效 <strong className="positive">{result?.rows.length ?? 0}</strong> 行
-                        {rowErrors.length > 0 && <> · 错误 <strong className="negative">{rowErrors.length}</strong> 行（将跳过）</>}
+                        有效 <strong className="positive">{importableRows.length}</strong> 行
+                        {allRowErrors.length > 0 && <> · 错误 <strong className="negative">{allRowErrors.length}</strong> 行（将跳过）</>}
                         {result && result.warnings.length > 0 && <> · 提示 {result.warnings.length} 条</>}
                         {previewRows.length > 30 ? ` · 下方仅显示前 30 行` : ''}
                       </p>
                     </div>
-                    {rowErrors.length > 0 && (
-                      <Badge tone="amber"><AlertTriangle size={13} /> 有 {rowErrors.length} 行需要修正</Badge>
+                    {allRowErrors.length > 0 && (
+                      <Badge tone="amber"><AlertTriangle size={13} /> 有 {allRowErrors.length} 行需要修正</Badge>
                     )}
                   </div>
                   {result && result.warnings.map((w) => (
                     <div key={w} className="mapping-warning"><Info size={14} /> {w}</div>
                   ))}
+                  {modeRowErrors.length > 0 && (
+                    <div className="mapping-warning">
+                      <AlertTriangle size={14} /> 盘点覆盖模式必须有库存数量：{modeRowErrors.length} 行未填写数量，已标记为错误并在导入时跳过（不会当作 0 清空库存）。
+                    </div>
+                  )}
                   <div className="import-preview-wrap">
                     <table className="import-preview-table">
                       <thead>
@@ -702,12 +725,12 @@ export default function DataCenter() {
                       </tbody>
                     </table>
                   </div>
-                  {rowErrors.length > 0 && (
+                  {allRowErrors.length > 0 && (
                     <div className="import-error-list">
-                      <strong>错误明细（{rowErrors.length} 行将跳过）</strong>
+                      <strong>错误明细（{allRowErrors.length} 行将跳过）</strong>
                       <ul>
-                        {rowErrors.slice(0, 6).map((e) => <li key={e.rowNo}>第 {e.rowNo} 行：{e.message}</li>)}
-                        {rowErrors.length > 6 && <li>… 还有 {rowErrors.length - 6} 行错误</li>}
+                        {allRowErrors.slice(0, 6).map((e) => <li key={e.rowNo}>第 {e.rowNo} 行：{e.message}</li>)}
+                        {allRowErrors.length > 6 && <li>… 还有 {allRowErrors.length - 6} 行错误</li>}
                       </ul>
                     </div>
                   )}
@@ -717,8 +740,8 @@ export default function DataCenter() {
                   <div>
                     <strong>{MODE_LABELS[mode]}</strong>
                     <span>
-                      {result && result.rows.length > 0
-                        ? `将处理 ${result.rows.length} 行${rowErrors.length > 0 ? `，跳过 ${rowErrors.length} 行错误数据` : ''}`
+                      {importableRows.length > 0
+                        ? `将处理 ${importableRows.length} 行${allRowErrors.length > 0 ? `，跳过 ${allRowErrors.length} 行错误数据` : ''}`
                         : '当前没有可导入的有效数据'}
                     </span>
                     {importing && enrichProgress && (
@@ -736,7 +759,7 @@ export default function DataCenter() {
                         ? enrichProgress
                           ? `补全立创资料 ${enrichProgress.done}/${enrichProgress.total}`
                           : '正在保存库存…'
-                        : `确认${MODE_LABELS[mode]}${result && result.rows.length > 0 ? `（${result.rows.length} 行）` : ''}`}
+                        : `确认${MODE_LABELS[mode]}${importableRows.length > 0 ? `（${importableRows.length} 行）` : ''}`}
                     </Button>
                   </div>
                 </div>
