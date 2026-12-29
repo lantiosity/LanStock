@@ -12,19 +12,39 @@
  * 并在 Gitee 发行版说明中指引使用 GitHub Releases 与 LanStock 自动更新的镜像渠道。
  * Windows 完整包（原生 7z）通常超过上限，由 GitHub 官方 / 镜像提供；Linux 完整包（tar.xz）、
  * Windows / Linux OTA 增量包（tar.xz）与 Android APK 在不超过上限时可上传 Gitee。
+ *
+ * 校验策略：
+ * - GitHub API 可用时，资产大小与 SHA-256 只以 GitHub 元数据（asset.size / asset.digest）为准，
+ *   缺少 digest 时才从 GitHub 官方 SHA256SUMS.txt 补全；本地同名文件只作为候选来源，
+ *   必须通过大小与 SHA-256 校验才会被上传，否则从 GitHub 重新下载校验（下载失败则报错）。
+ * - GitHub API 不可用时，回退到本地 manifest.json / SHA256SUMS.txt 的校验值；没有可信校验值的
+ *   文件会被拒绝，不会上传未知内容。
+ * - Gitee 已存在同名附件时，先比较大小与摘要；大小相同但摘要未知时流式下载并计算 SHA-256，
+ *   只有内容一致才跳过，否则删除旧附件后重新上传。下载缓存写入操作系统临时目录并在结束时清理，
+ *   不再写入 release/<version>/gitee-assets/。
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+  DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
   DEFAULT_UPLOAD_IDLE_TIMEOUT_MS,
   DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS,
+  buildAssetPlan,
+  collectReleaseFiles,
   describeUploadError,
+  evaluateGiteeAttachment,
+  hashRemoteContent,
+  resolveVerifiedAssetSource,
   runWithConcurrency,
-  uploadMultipartFile
+  syncGiteeAsset,
+  uploadMultipartFile,
+  verifyGiteeAttachmentsAfterUpload
 } from './lib/gitee-upload.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -34,7 +54,6 @@ const DEFAULT_GITEE_REPO = 'ytisoitnal/lanstock';
 const DEFAULT_GITHUB_REPO = 'lantiosity/LanStock';
 const MAX_GITEE_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 const MIRROR_MARKER = '<!-- lanstock-gitee-mirror -->';
-const METADATA_ASSETS = new Set(['SHA256SUMS.txt', 'manifest.json']);
 const MAX_UPLOAD_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 5_000;
 const SETTLE_CHECK_DELAY_MS = 2_000;
@@ -100,6 +119,10 @@ function formatMB(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function resolveUploadConcurrency() {
   const raw = Number(process.env.GITEE_UPLOAD_CONCURRENCY);
   if (!Number.isInteger(raw) || raw < 1 || raw > 6) return DEFAULT_UPLOAD_CONCURRENCY;
@@ -142,7 +165,7 @@ async function giteeJson(url, token, init = {}) {
       signal: AbortSignal.timeout(60_000)
     });
   } catch (error) {
-    throw new Error(`Gitee API 请求失败（${describeUploadError(error)}）`);
+    throw new Error(`Gitee API 请求失败（${describeUploadError(error)}）`, { cause: error });
   }
   let payload = null;
   try {
@@ -176,104 +199,6 @@ async function fetchGitHubRelease(args) {
   } catch (error) {
     console.warn(`读取 GitHub 发行版失败（${error.message}），将使用本地发布目录与说明。`);
     return null;
-  }
-}
-
-async function collectLocalFiles(dir) {
-  const files = new Map();
-  async function walk(current) {
-    let entries;
-    try {
-      entries = await fsp.readdir(current, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        await walk(full);
-      } else if (entry.isFile() && !files.has(entry.name)) {
-        files.set(entry.name, full);
-      }
-    }
-  }
-  await walk(dir);
-  return files;
-}
-
-function isReleaseAssetName(name) {
-  if (METADATA_ASSETS.has(name)) return true;
-  if (/^LanStock-.+-android-universal\.apk$/.test(name)) return true;
-  // 完整包：Windows 新 7z / 旧 zip，Linux 新 tar.xz / 旧 tar.gz。
-  if (/^LanStock-.+-windows-.+-portable\.(?:7z|zip)$/.test(name)) return true;
-  if (/^LanStock-.+-linux-.+\.tar\.(?:xz|gz)$/.test(name)) return true;
-  // OTA 增量包：Windows / Linux 均为 tar.xz，文件名携带实际 Electron 版本。
-  if (/^LanStock-.+-(?:windows|linux)-.+-ota-electron[0-9A-Za-z.+-]+\.tar\.xz$/.test(name)) return true;
-  return false;
-}
-
-async function buildAssetPlan(args, githubRelease, localFiles) {
-  const entries = new Map();
-  if (githubRelease) {
-    for (const asset of githubRelease.assets) {
-      if (!asset || typeof asset.name !== 'string' || !asset.name) continue;
-      entries.set(asset.name, {
-        name: asset.name,
-        size: Number.isFinite(Number(asset.size)) && Number(asset.size) > 0 ? Math.trunc(Number(asset.size)) : 0,
-        url: typeof asset.browser_download_url === 'string' ? asset.browser_download_url : '',
-        localPath: localFiles.get(asset.name) ?? ''
-      });
-    }
-  } else {
-    for (const [name, filePath] of localFiles) {
-      if (!isReleaseAssetName(name)) continue;
-      const stat = await fsp.stat(filePath);
-      entries.set(name, { name, size: stat.size, url: '', localPath: filePath });
-    }
-  }
-  for (const asset of entries.values()) {
-    if (asset.localPath) {
-      try {
-        asset.size = (await fsp.stat(asset.localPath)).size;
-      } catch {
-        asset.localPath = '';
-      }
-    }
-  }
-  const priority = (name) =>
-    name === 'SHA256SUMS.txt' ? 0 : name === 'manifest.json' ? 1 : name.endsWith('.apk') ? 2 : 3;
-  return [...entries.values()].sort((a, b) => priority(a.name) - priority(b.name) || a.name.localeCompare(b.name));
-}
-
-async function ensureDownloadedAsset(asset, releaseDir) {
-  if (asset.localPath) return asset.localPath;
-  if (!asset.url || !asset.url.startsWith('https://github.com/')) return '';
-  const directory = path.join(releaseDir, 'gitee-assets');
-  await fsp.mkdir(directory, { recursive: true });
-  const target = path.join(directory, asset.name);
-  const temporary = `${target}.download`;
-  console.log(`下载 GitHub 发布资产 ${asset.name}（${formatMB(asset.size)}）…`);
-  const response = await fetch(asset.url, {
-    headers: { Accept: 'application/octet-stream', 'User-Agent': 'LanStock-Gitee-Release-Sync' },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(20 * 60 * 1000)
-  });
-  if (!response.ok || !response.body) throw new Error(`下载 GitHub 资产失败（HTTP ${response.status}）`);
-  const { Readable } = await import('node:stream');
-  const { pipeline } = await import('node:stream/promises');
-  try {
-    await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(temporary));
-    const stat = await fsp.stat(temporary);
-    if (asset.size > 0 && stat.size !== asset.size) {
-      throw new Error(`下载的资产大小与 GitHub 清单不一致（${asset.name}）`);
-    }
-    await fsp.rename(temporary, target);
-    asset.localPath = target;
-    asset.size = stat.size;
-    return target;
-  } catch (error) {
-    await fsp.rm(temporary, { force: true });
-    throw error;
   }
 }
 
@@ -319,9 +244,79 @@ async function listGiteeAttachments(args, token, releaseId) {
   throw new Error('Gitee 附件列表返回了无法识别的数据');
 }
 
-function attachmentSize(attachment) {
-  const size = Number(attachment?.size);
-  return Number.isFinite(size) && size > 0 ? size : 0;
+function isGiteeHost(hostname) {
+  return hostname === 'gitee.com' || hostname.endsWith('.gitee.com');
+}
+
+/** 生成 Gitee 现有附件的下载候选地址；仅对 gitee.com 域名附带鉴权头，令牌不会进入 URL。 */
+function giteeAttachmentDownloadCandidates(args, releaseId, attachment) {
+  const candidates = [];
+  const seen = new Set();
+  const add = (rawUrl, allowAuthorization) => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return;
+    let parsed;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return;
+    }
+    if (parsed.protocol !== 'https:' || seen.has(parsed.href)) return;
+    seen.add(parsed.href);
+    candidates.push({ url: parsed.href, authorized: allowAuthorization && isGiteeHost(parsed.hostname) });
+  };
+  if (attachment && attachment.id !== undefined && attachment.id !== null && String(attachment.id) !== '') {
+    add(
+      `${GITEE_API}/repos/${args.giteeRepo}/releases/${encodeURIComponent(String(releaseId))}/attach_files/${encodeURIComponent(
+        String(attachment.id)
+      )}/download`,
+      true
+    );
+  }
+  if (attachment && typeof attachment.browser_download_url === 'string') {
+    add(attachment.browser_download_url, true);
+  }
+  return candidates;
+}
+
+/** 流式下载 Gitee 现有附件并计算 SHA-256（不落盘），用于同名同大小时的内容核对。 */
+async function hashGiteeAttachment(args, token, releaseId, attachment) {
+  const candidates = giteeAttachmentDownloadCandidates(args, releaseId, attachment);
+  if (candidates.length === 0) throw new Error(`Gitee 未返回 ${attachment?.name ?? '附件'} 的可下载地址`);
+  let lastError = null;
+  for (const candidate of candidates) {
+    const headers = {
+      Accept: 'application/octet-stream',
+      'User-Agent': 'LanStock-Gitee-Release-Sync',
+      'Accept-Encoding': 'identity'
+    };
+    if (candidate.authorized && token) headers.Authorization = `Bearer ${token}`;
+    try {
+      return await hashRemoteContent({
+        url: candidate.url,
+        headers,
+        maxBytes: MAX_GITEE_ATTACHMENT_BYTES,
+        totalTimeoutMs: DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_MS,
+        idleTimeoutMs: DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
+        label: '下载 Gitee 附件'
+      });
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw new Error(`无法下载 Gitee 附件 ${attachment?.name ?? ''} 进行校验：${describeUploadError(lastError)}`);
+}
+
+async function deleteGiteeAttachment(args, token, releaseId, attachment) {
+  if (!attachment || attachment.id === undefined || attachment.id === null || String(attachment.id) === '') {
+    throw new Error(`Gitee 附件 ${attachment?.name ?? ''} 缺少附件 ID，无法删除`);
+  }
+  await giteeJson(
+    `${GITEE_API}/repos/${args.giteeRepo}/releases/${encodeURIComponent(String(releaseId))}/attach_files/${encodeURIComponent(
+      String(attachment.id)
+    )}`,
+    token,
+    { method: 'DELETE' }
+  );
 }
 
 function validateUploadResponse(asset, response) {
@@ -368,7 +363,7 @@ function createUploadProgressLogger(asset) {
   };
 }
 
-async function uploadAttachmentWithRecovery(args, token, release, asset, localPath) {
+async function uploadAttachmentWithRecovery(args, token, release, asset, localPath, downloadHash) {
   let lastError = null;
   for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
     try {
@@ -390,33 +385,68 @@ async function uploadAttachmentWithRecovery(args, token, release, asset, localPa
       );
       if (error && error.nonRetryable) throw error;
 
-      // 上传可能已经在服务端完成但响应丢失；先等待片刻并查询远端，避免重复上传。
+      // 上传可能已经在服务端完成但响应丢失；先等待片刻并查询远端，且必须重新核对内容，
+      // 不能仅凭同名或大小就当作已上传成功。
       console.log(`  … 等待 Gitee 处理并检查 ${asset.name} 是否已实际到达…`);
-      await new Promise((resolve) => setTimeout(resolve, SETTLE_CHECK_DELAY_MS));
+      await sleep(SETTLE_CHECK_DELAY_MS);
+      let remoteAttachments = null;
       try {
-        const remoteAttachments = await listGiteeAttachments(args, token, release.id);
-        const found = remoteAttachments.find((attachment) => attachment && attachment.name === asset.name);
-        if (found) {
-          const remoteSize = attachmentSize(found);
-          if (remoteSize > 0 && remoteSize !== asset.size) {
-            throw new Error(`Gitee 已存在同名但大小不同的附件 ${asset.name}，请先在 Gitee 发行版中删除后重试`);
-          }
-          console.log(`  + 已在 Gitee 检测到 ${asset.name}（${formatMB(asset.size)}），按已上传处理`);
-          return;
-        }
+        remoteAttachments = await listGiteeAttachments(args, token, release.id);
       } catch (checkError) {
-        if (String(checkError.message).includes('同名但大小不同')) throw checkError;
         console.warn(`  ! 无法确认远端附件状态：${describeUploadError(checkError)}`);
+      }
+      if (Array.isArray(remoteAttachments)) {
+        const sameName = remoteAttachments.filter((attachment) => attachment && attachment.name === asset.name);
+        if (sameName.length > 0) {
+          const verdicts = [];
+          for (const attachment of sameName) {
+            verdicts.push(
+              await evaluateGiteeAttachment(
+                attachment,
+                { name: asset.name, size: asset.size, sha256: asset.sha256 },
+                { downloadHash }
+              )
+            );
+          }
+          const verifiedCount = verdicts.filter((verdict) => verdict.action === 'skip').length;
+          if (verifiedCount === 1 && sameName.length === 1) {
+            console.log(
+              `  + 已在 Gitee 检测到 ${asset.name}（${formatMB(asset.size)}，${verdicts[0].reason}），按已上传处理`
+            );
+            return;
+          }
+          const detail = sameName
+            .map((attachment, index) => `id=${attachment.id ?? '?'}：${verdicts[index].reason}`)
+            .join('；');
+          throw new Error(
+            `上传 ${asset.name} 后 Gitee 远端状态异常（同名附件 ${sameName.length} 个；${detail}），未自动重复上传，请清理后重试`,
+            { cause: error }
+          );
+        }
       }
 
       if (attempt < MAX_UPLOAD_ATTEMPTS) {
         const delayMs = RETRY_BASE_DELAY_MS * attempt;
         console.log(`  … ${Math.round(delayMs / 1000)} 秒后重试 ${asset.name}`);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await sleep(delayMs);
       }
     }
   }
   throw lastError ?? new Error(`上传 ${asset.name} 失败`);
+}
+
+function describePlanNotes(asset) {
+  const notes = [];
+  if (!asset.sha256) notes.push('缺少可信的 SHA-256 摘要，实际同步会失败');
+  else if (asset.digestSource === 'github-digest') notes.push('摘要来自 GitHub API');
+  else if (asset.digestSource === 'github-sha256sums') notes.push('摘要来自 GitHub 官方 SHA256SUMS.txt');
+  else if (asset.digestSource === 'local-metadata-anchor') notes.push('本地元数据校验基准文件');
+  else notes.push('摘要来自本地 SHA256SUMS.txt / manifest.json');
+  if (asset.localStatus === 'size-mismatch') notes.push('本地同名旧文件大小不符，将从 GitHub 重新下载并校验');
+  else if (asset.localPath) notes.push('本地候选文件将在上传前校验 SHA-256');
+  else if (asset.url) notes.push('本地缺失，实际同步时将从 GitHub 下载并校验');
+  else notes.push('本地缺失且没有 GitHub 下载地址');
+  return notes.join('；');
 }
 
 async function main() {
@@ -424,19 +454,40 @@ async function main() {
   // dry-run 只读取公开元数据并输出计划，不要求本机已登录 Gitee。
   const token = args.dryRun ? '' : resolveGiteeToken();
   const releaseDir = args.releaseDir;
-  const localFiles = await collectLocalFiles(releaseDir);
+  const { files: localFiles, legacyCacheDirs } = await collectReleaseFiles(releaseDir);
+  if (legacyCacheDirs.length > 0) {
+    const relative = legacyCacheDirs
+      .map((dir) => path.relative(releaseDir, dir).split(path.sep).join('/') || 'gitee-assets')
+      .join('、');
+    console.warn(
+      `提示：检测到旧的 Gitee 下载缓存目录（${relative}），已忽略；本脚本不再向发布目录写入缓存，建议手动清理。`
+    );
+  }
   const githubRelease = await fetchGitHubRelease(args);
-  const plan = await buildAssetPlan(args, githubRelease, localFiles);
+  if (!githubRelease) {
+    console.warn('未能从 GitHub 读取发行版元数据，将以本地 manifest.json / SHA256SUMS.txt 作为校验基准。');
+  }
+  const plan = await buildAssetPlan({
+    githubRelease,
+    localFiles,
+    releaseDir,
+    tag: args.tag,
+    fetchImpl: fetch,
+    log: console
+  });
   if (plan.length === 0) {
-    throw new Error(`未在 ${releaseDir} 或 GitHub 发行版中找到可同步的发布资产`);
+    throw new Error('未在本地发布目录或 GitHub 发行版中找到可同步的发布资产');
   }
   const baseBody =
     (githubRelease && typeof githubRelease.body === 'string' && githubRelease.body) ||
     (fs.existsSync(path.join(releaseDir, 'README.md')) ? await fsp.readFile(path.join(releaseDir, 'README.md'), 'utf8') : '');
-  const skippedAssets = plan.filter(
-    (asset) => asset.size > MAX_GITEE_ATTACHMENT_BYTES || (asset.size <= 0 && !asset.localPath)
-  );
-  const uploadable = plan.filter((asset) => !skippedAssets.includes(asset));
+  const skipReasons = new Map();
+  for (const asset of plan) {
+    if (asset.size > MAX_GITEE_ATTACHMENT_BYTES) skipReasons.set(asset, '超过 Gitee 100 MB 单附件限制');
+    else if (!(asset.size > 0)) skipReasons.set(asset, '预期大小未知，无法安全上传');
+  }
+  const skippedAssets = plan.filter((asset) => skipReasons.has(asset));
+  const uploadable = plan.filter((asset) => !skipReasons.has(asset));
   const title =
     (githubRelease && typeof githubRelease.name === 'string' && githubRelease.name) || `LanStock ${args.tag.slice(1)}`;
   const prerelease =
@@ -452,15 +503,29 @@ async function main() {
   console.log(`发布说明：${title}（${prerelease ? '预发布' : '正式版'}）`);
   console.log('同步计划：');
   for (const asset of plan) {
-    if (skippedAssets.includes(asset)) {
-      console.log(`  - 跳过 ${asset.name}（${asset.size > 0 ? formatMB(asset.size) : '大小未知'}，超过 Gitee 100 MB 单附件限制）`);
+    if (skipReasons.has(asset)) {
+      console.log(
+        `  - 跳过 ${asset.name}（${asset.size > 0 ? formatMB(asset.size) : '大小未知'}，${skipReasons.get(asset)}）`
+      );
     } else {
-      console.log(`  + 上传 ${asset.name}（${formatMB(asset.size)}）`);
+      console.log(`  + 上传 ${asset.name}（${formatMB(asset.size)}；${describePlanNotes(asset)}）`);
     }
   }
   if (args.dryRun) {
     console.log('dry-run：未创建 / 修改 Gitee 发行版，也未上传附件。');
     return;
+  }
+
+  // 存在缺少可信校验值的资产时，在修改任何 Gitee 状态之前中止，避免创建出缺少附件的发行版。
+  const unverifiable = uploadable.filter(
+    (asset) => !/^[0-9a-f]{64}$/.test(asset.sha256) || !(asset.size > 0)
+  );
+  if (unverifiable.length > 0) {
+    throw new Error(
+      `以下发布资产缺少可信的校验值，已中止同步且未修改 Gitee 发行版：${unverifiable
+        .map((asset) => `${asset.name}（${asset.problem || '缺少 SHA-256 摘要或大小'}）`)
+        .join('、')}`
+    );
   }
 
   let release = await findGiteeRelease(args, token);
@@ -500,57 +565,66 @@ async function main() {
   if (!release || !release.id) throw new Error('未能取得 Gitee 发行版 ID');
   console.log(`Gitee 发行版已准备：https://gitee.com/${args.giteeRepo}/releases/tag/${encodeURIComponent(args.tag)}`);
 
-  let attachments = await listGiteeAttachments(args, token, release.id);
-  const pendingUploads = [];
-  for (const asset of uploadable) {
-    const existing = attachments.find((attachment) => attachment && attachment.name === asset.name);
-    if (existing) {
-      const existingSize = attachmentSize(existing);
-      if (existingSize > 0 && existingSize !== asset.size) {
-        throw new Error(`Gitee 已存在同名但大小不同的附件 ${asset.name}，请先在 Gitee 发行版中删除后重试`);
-      }
-      console.log(`  = 已存在 ${asset.name}，跳过`);
-      continue;
-    }
-    const localPath = await ensureDownloadedAsset(asset, releaseDir);
-    if (!localPath) {
-      console.warn(`  ? 缺少本地文件且无 GitHub 下载地址，跳过 ${asset.name}`);
-      continue;
-    }
-    pendingUploads.push({ asset, localPath });
-  }
-
+  const logger = { info: (message) => console.log(message), warn: (message) => console.warn(message) };
+  const attachments = await listGiteeAttachments(args, token, release.id);
+  // 下载校验用的缓存只写入操作系统临时目录，并在结束时清理，不污染 release/<version>/。
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lanstock-gitee-sync-'));
   let uploadedCount = 0;
+  let skippedExistingCount = 0;
   const failures = [];
-  const concurrency = resolveUploadConcurrency();
-  if (pendingUploads.length > 0) {
-    console.log(`待上传 ${pendingUploads.length} 个附件，并发数 ${Math.min(concurrency, pendingUploads.length)}。`);
-  }
-  await runWithConcurrency(pendingUploads, concurrency, async ({ asset, localPath }) => {
-    try {
-      await uploadAttachmentWithRecovery(args, token, release, asset, localPath);
-      uploadedCount += 1;
-      console.log(`  + 已上传 ${asset.name}（${formatMB(asset.size)}）`);
-    } catch (error) {
-      failures.push({ asset, error });
-      console.error(`  ! 上传失败 ${asset.name}：${describeUploadError(error)}`);
+  try {
+    const concurrency = resolveUploadConcurrency();
+    if (uploadable.length > 0) {
+      console.log(`待处理 ${uploadable.length} 个附件，并发数 ${Math.min(concurrency, uploadable.length)}。`);
     }
-  });
-  if (failures.length > 0) {
-    failures.sort((a, b) => a.asset.name.localeCompare(b.asset.name));
-    throw new Error(
-      `仍有 ${failures.length} 个附件上传失败：${failures
-        .map(({ asset, error }) => `${asset.name}（${describeUploadError(error)}）`)
-        .join('；')}`
-    );
+    const downloadHash = (attachment) => hashGiteeAttachment(args, token, release.id, attachment);
+    await runWithConcurrency(uploadable, concurrency, async (asset) => {
+      try {
+        const result = await syncGiteeAsset({
+          asset,
+          attachments,
+          downloadHash,
+          deleteAttachment: (attachment) => deleteGiteeAttachment(args, token, release.id, attachment),
+          resolveSource: (planned) =>
+            resolveVerifiedAssetSource(planned, { downloadDir: tempDir, fetchImpl: fetch, log: logger }),
+          upload: (planned, localPath) =>
+            uploadAttachmentWithRecovery(args, token, release, planned, localPath, downloadHash),
+          log: logger
+        });
+        if (result.status === 'uploaded') {
+          uploadedCount += 1;
+          console.log(`  + 已上传 ${asset.name}（${formatMB(asset.size)}）`);
+        } else {
+          skippedExistingCount += 1;
+        }
+      } catch (error) {
+        failures.push({ asset, error });
+        console.error(`  ! 处理失败 ${asset.name}：${describeUploadError(error)}`);
+      }
+    });
+    if (failures.length > 0) {
+      failures.sort((a, b) => a.asset.name.localeCompare(b.asset.name));
+      throw new Error(
+        `仍有 ${failures.length} 个附件未能同步：${failures
+          .map(({ asset, error }) => `${asset.name}（${describeUploadError(error)}）`)
+          .join('；')}`
+      );
+    }
+  } finally {
+    await fsp.rm(tempDir, { recursive: true, force: true });
   }
 
-  attachments = await listGiteeAttachments(args, token, release.id);
-  for (const asset of uploadable) {
-    const found = attachments.find((attachment) => attachment && attachment.name === asset.name);
-    if (!found) throw new Error(`上传后未在 Gitee 附件列表中找到 ${asset.name}`);
-  }
-  console.log(`同步完成：新上传 ${uploadedCount} 个附件，跳过 ${skippedAssets.length} 个大体积资产。`);
+  const finalAttachments = await listGiteeAttachments(args, token, release.id);
+  const problems = await verifyGiteeAttachmentsAfterUpload({
+    assets: uploadable,
+    attachments: finalAttachments,
+    downloadHash: (attachment) => hashGiteeAttachment(args, token, release.id, attachment),
+    log: logger
+  });
+  if (problems.length > 0) throw new Error(`上传后核对失败：${problems.join('；')}`);
+  console.log(
+    `同步完成：新上传 ${uploadedCount} 个附件，复用已有 ${skippedExistingCount} 个，跳过 ${skippedAssets.length} 个大体积资产。`
+  );
   if (skippedAssets.length > 0) {
     console.log(
       `注意：${skippedAssets.map((asset) => asset.name).join('、')} 超过 Gitee 100 MB 单附件限制，未上传；客户端会自动回退到 GitHub 官方 / 镜像下载这些资产（Windows 完整包通常超限，Linux 完整包、OTA 增量包与 Android APK 在不超过限制时可上传 Gitee）。`
