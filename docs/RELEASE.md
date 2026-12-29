@@ -2,9 +2,9 @@
 
 本说明介绍 LanStock 独立软件的安装、运行、签名与从源码构建发布的方法。独立软件与 Web/PWA 共用同一套界面和本地优先引擎：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接；各端可在本地模式通过专用 Git 私有仓库交换 `lanstock-sync.json`（启用端到端加密时使用 AES-256-GCM），也可以连接团队自己的 LanStock 服务器集中保存库存。
 
-当前源码版本为 **0.2.0-alpha.2**，是 **预发布版本（pre-release）**，也是 0.2.0 系列的第二个 alpha。相较 0.2.0-alpha.1，本版本重点改进立创价格获取与库存导入体验：价格查询主通道切换为立创搜索页的 `query/product` 快速接口（按包装倍数换算数量档位；实测 20 个编号 4 并发约 1.6 秒返回且未触发旧接口限流，结果缓存、并发单飞，异常时回退旧搜索接口）；库存导入不再等待价格，先完整保存库存并立即完成导入，随后由全局后台队列仅为零单价条目补全立创阶梯价；切换页面后后台继续执行，刷新页面后库存已经落库并由启动时的后台补全继续处理，不会因价格未完成而丢失导入数据；已有非 0 单价仍严格不查询、不导入、不覆盖，价格写入仍为可撤销的成本调整流水。本版本同时包含 alpha.1 的立创主图 / 参数自动补全、库存立创信息后台 / 主动补全、零单价保护、全部物料文本字段同步、立创主图空闲缓存与独立图片资产跨设备同步。原有记录、同步仓库与团队服务器库存可原地升级，Android `versionName` 为 `0.2.0-alpha.2`、`versionCode` 为 `7`，继续使用与 0.1.x / 0.2.0-alpha.1 相同的发布签名密钥。详细说明见下方“从源码构建”、[用户指南](USER_GUIDE.md)与[架构说明](ARCHITECTURE.md)。
+当前源码版本为 **0.2.0-alpha.3**，是 **预发布版本（pre-release）**，也是 0.2.0 系列的第三个 alpha。本版本汇总自 0.2.0-alpha.2 以来的累积更新：同步仓库提交使用当前设备名作为提交身份；Windows / Linux / Android 支持应用内自动更新，并新增桌面 Delta/OTA 增量更新；更新渠道合并 GitHub 官方、Gitee 与 GitHub 镜像，下载前测速择优并在失败或校验不通过时自动回退，Gitee 资产缺少摘要时由官方 `SHA256SUMS.txt` 补全；桌面完整包改用高压缩率的 `.7z`（Windows，原生 7z / LZMA2 最高档）与 `.tar.xz`（Linux，LZMA2），桌面完整包内置来自 `7zip-bin` 的 `7za(.exe)` 本机解压组件及相应第三方许可说明（仅本机解压不联网）；Gitee Release 同步支持；Android `versionName` 为 `0.2.0-alpha.3`、`versionCode` 为 `8`，仍沿用现有发布签名密钥。原有记录、同步仓库与团队服务器库存可原地升级；0.2.0-alpha.2 及更早安装包不含应用内自动更新，升级到 0.2.0-alpha.3 需手动下载完整包并安装一次。详细说明见下方“从源码构建”、[用户指南](USER_GUIDE.md)与[架构说明](ARCHITECTURE.md)。
 
-源码与 GitHub Releases 已迁移到公开仓库 [lantiosity/LanStock](https://github.com/lantiosity/LanStock)，Gitee 镜像仓库为 [ytisoitnal/lanstock](https://gitee.com/ytisoitnal/lanstock)。**当前 main 分支还包含尚未包含在已发布 0.2.0-alpha.2 安装包中的更新**：同步仓库提交使用当前设备名作为提交身份；Windows / Linux 桌面版与 Android 应用支持自动更新（并行读取 GitHub / Gitee Releases，对 Gitee、GitHub 官方与 GitHub 镜像测速择优并在失败时自动回退，后台下载、SHA-256 与包内版本校验，确认后桌面重启替换或 Android 打开系统安装程序；Web/PWA 随部署服务器更新）；Gitee 发行版同步支持（当前 `v0.2.0-alpha.2` 的 Gitee 发行版已补建并上传 Android APK、`manifest.json` 与 `SHA256SUMS.txt`，117–165 MB 的桌面安装包因超过 Gitee 单附件 100 MB 上限未上传）。`v0.2.0-alpha.2` 已发布的 GitHub 标签、Release 与安装包保持原样，以上功能将在后续版本重新构建发布。
+源码与 GitHub Releases 位于公开仓库 [lantiosity/LanStock](https://github.com/lantiosity/LanStock)，Gitee 镜像仓库为 [ytisoitnal/lanstock](https://gitee.com/ytisoitnal/lanstock)。**0.2.0-alpha.3 源码已包含自 alpha.2 以来的全部累积更新**：设备名作为同步仓库提交身份；Windows / Linux / Android 应用内自动更新与桌面 Delta/OTA 增量更新；多渠道更新（GitHub 官方、Gitee 与 GitHub 镜像测速择优、失败回退、官方 `SHA256SUMS.txt` 补全摘要）；桌面高压缩率 7z / tar.xz 完整包与 OTA 增量包；Gitee Release 同步支持。Gitee 的发行版说明与附件由 `.github/workflows/sync-gitee-release.yml` 或 `pnpm run release:sync-gitee -- --tag vX.Y.Z` 同步（仓库内置自动同步只覆盖代码与标签），需配置 `GITEE_TOKEN`；同步脚本按 100 MiB（104,857,600 字节）为单个附件上限：Windows 完整包约 109 MiB 超过上限，由 GitHub 官方 / 镜像提供；Linux 完整包实测约 95.45 MiB，OTA 增量包与 Android APK 更小，可由 Gitee 提供（预计可上传，实际同步状态以发布结果为准）。历史 `v0.2.0-alpha.2` 的 Gitee 发行版仅有 Android APK、`manifest.json` 与 `SHA256SUMS.txt`，其安装包不含自动更新，升级到 0.2.0-alpha.3 需手动下载完整包安装一次；`v0.2.0-alpha.3` 发布后将按上述流程同步 Gitee 发行版，预计追加 Linux 完整包与 OTA 增量包（实际附件与同步状态以发布结果为准，Windows 完整包仍由 GitHub 官方 / 镜像提供）。`v0.2.0-alpha.2` 已发布的 GitHub 标签、Release 与安装包保持原样，历史 `.zip` / `.tar.gz` 资产继续保留供旧版本下载，新版本不再发布旧格式完整包。
 
 ## 目录
 
@@ -21,8 +21,8 @@
 
 | 平台 | 架构 | 封装 | 说明 |
 | --- | --- | --- | --- |
-| Windows 桌面 | x64 / arm64 | Electron 便携 ZIP | 自带运行时，解压后运行 `LanStock.exe` |
-| Linux 桌面 | x64 / arm64 / armv7l | Electron 便携 `tar.gz` | 自带运行时，解压后运行 `./LanStock`；armv7l 使用仍提供 32 位 ARM 预编译包的 Electron 40 分支 |
+| Windows 桌面 | x64 / arm64 | Electron 便携 7z | 自带运行时，使用 7-Zip 或支持 7z 的工具解压后运行 `LanStock.exe`（Windows 11 24H2+ 已内置支持） |
+| Linux 桌面 | x64 / arm64 / armv7l | Electron 便携 `tar.xz` | 自带运行时，`tar -xJf` 解压后运行 `./LanStock`；armv7l 使用仍提供 32 位 ARM 预编译包的 Electron 40 分支 |
 | Android | universal（arm64-v8a / armeabi-v7a / x86 / x86_64） | Capacitor 9 / Android WebView | Android 8.0+，安装通用 APK |
 | Web / PWA | 现代浏览器 | Vite 静态资源 + Node/Express 代理 | 需运行 `pnpm start` 或使用 Docker；可启用团队服务器存储 |
 
@@ -30,27 +30,28 @@
 - **Android 端**：WebView 内直接复用服务端的 Git / OAuth / 立创服务逻辑，通过 Capacitor 原生 HTTP 请求访问上游，不依赖 Node 服务或中心代理。正式构建关闭 WebView 调试并禁止明文 HTTP 流量。默认设备名与操作人名称由原生插件读取系统设备名与用户名（读取不到时回退到通用默认值），可在「设置」中修改。
 - **Web/PWA**：与独立软件共用前端代码；生产模式下由 Node 服务托管静态资源并代理外部 API，也提供 Docker 配置。通过本机回环地址访问时自动读取本机计算机名与系统用户名；局域网或远程浏览器无法读取客户端系统账号，回退到浏览器平台名称与“我”。
 - **独立软件与团队服务器**：Windows / Linux / Android 独立软件可在「团队服务器」页连接远程团队服务器（Android 正式版仅支持 HTTPS）；Web 版需由团队服务器自身同时提供页面与存储接口。
+- **桌面分发格式**：完整包为 Windows `LanStock-<version>-windows-<arch>-portable.7z`（原生 7z，LZMA2 最高档，约 109 MiB）与 Linux `LanStock-<version>-linux-<arch>.tar.xz`（LZMA2，约 95 MiB）；每个桌面架构另生成 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz` OTA 增量包，仅包含 `resources/app` 应用代码，不用于首次安装。历史 `.zip` / `.tar.gz` 资产保留，新版本不再发布旧格式完整包。
 
 ## 2. 安装与启动
 
 ### 2.1 Windows（x64 / arm64）
 
 1. 确认系统架构：`设置 → 系统 → 关于` 中的“系统类型”；x64 选择 x64 安装包，Windows on ARM 选择 arm64 安装包。
-2. 解压 ZIP 到任意可写目录（保持整个文件夹完整），双击 `LanStock.exe`。
+2. 使用 7-Zip 或支持 7z 的解压工具（Windows 11 24H2 及以上已内置 7z 支持）解压 `.7z` 完整包到任意可写目录（保持整个文件夹完整），进入解压目录 `LanStock-win32-<arch>` 双击 `LanStock.exe`。
 3. 首次运行可能出现 SmartScreen“Windows 已保护你的电脑”：桌面构建未使用商业代码签名证书，可点击“更多信息 → 仍要运行”，或先核对安装包附带的 SHA-256 校验值。
 4. 数据目录为 `%APPDATA%\LanStock`（包含 IndexedDB、缓存与设置）。删除该目录会丢失当前设备上的库存数据，请定期在“数据中心”导出备份。
 
 ### 2.2 Linux（x64 / arm64 / armv7l）
 
 ```bash
-tar -xzf LanStock-<version>-linux-x64.tar.gz      # arm64 或 armv7l 替换为对应文件
+tar -xJf LanStock-<version>-linux-x64.tar.xz      # arm64 或 armv7l 替换为对应文件
 cd LanStock-linux-<arch>
 ./LanStock
 ```
 
 - 可选桌面集成（当前用户，无需 root）：运行目录内 `./install-desktop.sh`，会把应用复制到 `~/.local/opt/lanstock`，在 `~/.local/bin/lanstock` 建立命令，并写入 `~/.local/share/applications/lanstock.desktop`。
 - 系统需要 GTK3、NSS、libasound2 等常见桌面库；适合带图形会话的 Linux 发行版，无图形界面的服务器可继续使用 Web 服务模式。
-- 归档保留可执行权限：`LanStock` 与 `install-desktop.sh` 为 `755`，`chrome-sandbox` 记录为 `4755`。若解压工具丢失执行位，可执行 `chmod +x LanStock chrome-sandbox chrome_crashpad_handler install-desktop.sh`。
+- 归档保留可执行权限：`LanStock` 与 `install-desktop.sh` 为 `755`，`chrome-sandbox` 记录为 `4755`。若解压工具丢失执行位，可执行 `chmod +x LanStock chrome-sandbox chrome_crashpad_handler install-desktop.sh resources/updater/7za`。
 - 若系统禁用非特权用户命名空间并报 `chrome-sandbox` 权限错误：推荐执行 `sudo chown root:root chrome-sandbox && sudo chmod 4755 chrome-sandbox`；或在可信本机临时使用 `./LanStock --no-sandbox`。
 - 数据目录为 `~/.config/LanStock`。
 
@@ -104,15 +105,15 @@ LANSTOCK_STORAGE_NAME=团队库存服务器            # 成员连接页显示�
 
 ## 5. 从源码构建
 
-### 4.1 工具链
+### 5.1 工具链
 
 - **Node.js**：Web 服务与构建需要 Node.js 22+；Android 构建使用 Capacitor 9 CLI，需要 Node.js 24+。
 - **pnpm**：10+（仓库包含 pnpm 生成的 `pnpm-workspace.yaml`）。
-- **桌面打包**：使用 `@electron/packager`，无额外原生编译工具；打包脚本从镜像下载并校验 Electron ZIP（默认 npmmirror，可用 `ELECTRON_MIRROR` 覆盖），不依赖本机已安装 Electron。
+- **桌面打包**：使用 `@electron/packager`，无额外原生编译工具；构建 devDependency `7zip-bin` 提供 `7za`（用于生成高压缩率的 7z / tar.xz 归档，并将 `7za(.exe)` 作为本机解压组件随桌面应用附带于 `resources/updater/`，供更新器解压更新包，仅用于本机解压、不联网）。随包附带相应第三方许可说明 `resources/updater/7zip-LICENSE.txt`（7za 本体）与 `resources/updater/7zip-bin-LICENSE.txt`（`7zip-bin` 包装层），7za 本体许可为 LGPL-2.1+（含 unRAR 限制），包装层为 MIT，具体以随包文本为准。打包脚本从镜像下载并校验 Electron ZIP（默认 npmmirror，可用 `ELECTRON_MIRROR` 覆盖），不依赖本机已安装 Electron。
 - **Android**：JDK 25、Android SDK Platform 37、Build-Tools 37.0.0、Gradle Wrapper（首次构建时自动下载，需要访问 Google Maven / Maven Central）。
 - 如需运行 `pnpm run desktop:dev`，在新的开发机上首次执行前先运行一次 `pnpm run electron:install`（Electron 45 不再通过 postinstall 自动下载本地开发用可执行文件）。
 
-### 4.2 命令
+### 5.2 命令
 
 ```powershell
 pnpm install
@@ -120,7 +121,7 @@ pnpm install
 # 可选：仅运行 pnpm run desktop:dev 前需要本地 Electron 可执行文件
 pnpm run electron:install
 
-# 桌面全部 5 个架构（首次约需下载 5 个 Electron ZIP，默认缓存于 cache/electron）
+# 桌面全部 5 个架构（首次约需下载 5 个 Electron ZIP，默认缓存于 cache/electron；输出 7z/tar.xz 完整包与 OTA 增量包）
 pnpm run build:desktop
 
 # 只构建指定目标
@@ -135,15 +136,15 @@ pnpm run verify:release
 pnpm run release:organize
 ```
 
-- **构建输出**：桌面与 Android 产物分别写入 `release/<version>/desktop/` 与 `release/<version>/android/`，同时生成 `release/<version>/manifest.json`、`SHA256SUMS.txt`、`README.md` 以及顶层 `release/README.md`、`release/LATEST`。`release/`、`cache/`、`build/` 与 `android/app/build/` 为本地生成目录，不纳入 Git。
-- **Electron 版本**：Windows x64/arm64 与 Linux x64/arm64 使用 Electron 45 系列；Linux armv7l 使用仍提供预编译包的 Electron 40 分支（可用 `LANSTOCK_ARMHF_ELECTRON_VERSION` 覆盖，但需确认目标版本存在 armv7l 资产）。
-- **索引维护**：每次登记产物时，发布脚本会自动重写版本说明、校验汇总和顶层索引；`pnpm run release:organize` 可在不重新构建的情况下校验清单与文件一致性并重新生成索引；`pnpm run verify:release` 进一步校验 SHA-256、大小、PE/ELF 架构、Linux 权限位、APK 正式配置与桥接路由完整性。
+- **构建输出**：桌面与 Android 产物分别写入 `release/<version>/desktop/` 与 `release/<version>/android/`；桌面产物包括 Windows `.7z`、Linux `.tar.xz` 完整包，以及按架构生成的 OTA 增量包 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`。同时生成 `release/<version>/manifest.json`、`SHA256SUMS.txt`、`README.md` 以及顶层 `release/README.md`、`release/LATEST`。`release/`、`cache/`、`build/` 与 `android/app/build/` 为本地生成目录，不纳入 Git。
+- **Electron 版本**：Windows x64 / arm64 与 Linux x64 / arm64 使用 Electron 45.8.2；Linux armv7l 使用 Electron 40.10.6（可用 `LANSTOCK_ARMHF_ELECTRON_VERSION` 覆盖，但需确认目标版本存在 armv7l 资产）。OTA 包文件名携带对应 Electron 版本（`ota-electron45.8.2` / `ota-electron40.10.6`），客户端仅在自身运行时版本匹配时优先选用，否则回退下载完整包。
+- **索引维护**：每次登记产物时，发布脚本会自动重写版本说明、校验汇总和顶层索引；`pnpm run release:organize` 可在不重新构建的情况下校验清单与文件一致性并重新生成索引；`pnpm run verify:release` 进一步校验 SHA-256、大小、完整包的 PE/ELF 架构与 Linux 权限位、随包 `7za` 与许可文件、新归档格式（7z / tar.xz）与 OTA 内容（仅应用代码、版本一致）、APK 正式配置与桥接路由完整性。
 
-### 4.3 Gitee 发行版同步
+### 5.3 Gitee 发行版同步
 
 Gitee 仓库中的「从 GitHub 自动同步」只同步代码与标签，不会同步 GitHub Release 的说明与附件；发行版需要单独同步。发布新版本（tag 已在 Gitee 同步后）可任选以下方式：
 
-1. **GitHub Actions 自动同步**：在 GitHub 仓库 Settings → Secrets and variables → Actions 添加 `GITEE_TOKEN`（Gitee 私人令牌，需有仓库 / 发行版读写权限）。之后每次发布 GitHub Release 会触发 [`.github/workflows/sync-gitee-release.yml`](../.github/workflows/sync-gitee-release.yml)，创建或更新 Gitee 同名发行版、写入发布说明并上传不超过 100 MB 的资产；未配置 Secret 时工作流会跳过并输出提示。也可在 Actions 页手动运行 `Sync release to Gitee` 并填写标签。
+1. **GitHub Actions 自动同步**：在 GitHub 仓库 Settings → Secrets and variables → Actions 添加 `GITEE_TOKEN`（Gitee 私人令牌，需有仓库 / 发行版读写权限）。之后每次发布 GitHub Release 会触发 [`.github/workflows/sync-gitee-release.yml`](../.github/workflows/sync-gitee-release.yml)，创建或更新 Gitee 同名发行版、写入发布说明，并上传 `SHA256SUMS.txt`、`manifest.json`、Android APK、OTA 增量包与 Linux 完整包等不超过脚本 100 MiB 阈值的资产；Windows 完整包（约 109 MiB）超过上限会自动跳过，并在发行版说明中指向 GitHub Releases / 镜像。未配置 Secret 时工作流会跳过并输出提示。也可在 Actions 页手动运行 `Sync release to Gitee` 并填写标签。
 2. **本地手动同步**：
 
 ```powershell
@@ -152,9 +153,9 @@ pnpm run release:sync-gitee -- --tag v0.2.0-alpha.3 --dry-run
 pnpm run release:sync-gitee -- --tag v0.2.0-alpha.3
 ```
 
-脚本使用 `GITEE_TOKEN` 环境变量；未设置时读取本机 `git credential` 中 `gitee.com` 的登录令牌，不打印、不写入令牌。脚本会读取 GitHub Release 的标题 / 说明，创建或更新 Gitee 发行版，按文件名与大小幂等跳过已存在附件，并上传 `SHA256SUMS.txt`、`manifest.json`、Android APK 等 ≤100 MB 的资产。超过 Gitee 单个附件 100 MB（以及仓库附件总量 1 GB）限制的桌面安装包会自动跳过，并在 Gitee 发行版说明中补充 GitHub Releases 下载指引；LanStock 桌面端仍会自动使用 GitHub 官方与镜像更新，Android 端可直接使用 Gitee 来源。Gitee 发行版 API 的附件目前不带 `digest` / `size`，客户端的做法是从两端官方 Release 合并 GitHub 的摘要与大小，或在仅 Gitee 可用时读取 Gitee 发行版中的 `SHA256SUMS.txt`；因此同步时**不要删除 `SHA256SUMS.txt`**。
+脚本使用 `GITEE_TOKEN` 环境变量；未设置时读取本机 `git credential` 中 `gitee.com` 的登录令牌，不打印、不写入令牌。脚本会读取 GitHub Release 的标题 / 说明，创建或更新 Gitee 发行版，按文件名与大小幂等跳过已存在附件，并上传 `SHA256SUMS.txt`、`manifest.json`、Android APK、OTA 增量包与 Linux 完整包等 ≤100 MiB（脚本阈值 104,857,600 字节）的资产；Windows 完整包约 109 MiB 超过阈值（平台单附件 100 MB、仓库附件总量 1 GB 限制），会自动跳过并在 Gitee 发行版说明中补充 GitHub Releases 下载指引；Linux 完整包实测约 95.45 MiB，预计可随该流程上传，实际以发布结果为准。LanStock 桌面端会自动从可用来源（Gitee 上的 Linux 完整包 / OTA，或 GitHub 官方与镜像上的完整包 / OTA）选择下载，Android 端可直接使用 Gitee 来源；历史 `v0.2.0-alpha.2` 的 Gitee 发行版仅包含 APK、`manifest.json` 与 `SHA256SUMS.txt`，`v0.2.0-alpha.3` 同步后预计增加 Linux 完整包与 OTA 增量包（以实际发布为准）。Gitee 发行版 API 的附件目前不带 `digest` / `size`，客户端的做法是从两端官方 Release 合并 GitHub 的摘要与大小，或在仅 Gitee 可用时读取 Gitee 发行版中的 `SHA256SUMS.txt`；因此同步时**不要删除 `SHA256SUMS.txt`**。
 
-### 4.4 联调测试包与跨端自动化
+### 5.4 联调测试包与跨端自动化
 
 ```powershell
 # 1. 构建仅用于自动化的 Android 测试 APK 到 build/android-e2e/lanstock-e2e-debug.apk
@@ -181,11 +182,11 @@ release/
    ├─ README.md              该版本的安装说明与校验命令（发布脚本生成）
    ├─ manifest.json          产物清单（平台、架构、运行时、大小、SHA-256）
    ├─ SHA256SUMS.txt         校验值汇总（sha256sum -c 格式）
-   ├─ desktop/               Windows / Linux 桌面产物
+   ├─ desktop/               Windows / Linux 桌面产物（7z / tar.xz 完整包与 OTA 增量包）
    └─ android/               Android 通用 APK
 ```
 
-在某个版本的发布目录内校验文件：
+在某个版本的发布目录内校验文件。当前版本桌面完整包为 `LanStock-<version>-windows-<arch>-portable.7z` 与 `LanStock-<version>-linux-<arch>.tar.xz`，OTA 增量包为 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`；旧版本目录中的 `.zip` / `.tar.gz` 保留，校验方式相同。`SHA256SUMS.txt` 覆盖版本目录内登记的全部产物（含完整包、OTA 与 APK）：
 
 ```bash
 # Linux / macOS：校验 SHA256SUMS.txt 中列出的全部文件
@@ -193,17 +194,20 @@ sha256sum -c SHA256SUMS.txt
 ```
 
 ```powershell
-# Windows PowerShell：单个文件示例
-Get-FileHash .\desktop\LanStock-<version>-windows-x64-portable.zip -Algorithm SHA256
+# Windows PowerShell：单个完整包示例
+Get-FileHash .\desktop\LanStock-<version>-windows-x64-portable.7z -Algorithm SHA256
+
+# OTA 增量包示例（Linux x64）
+Get-FileHash .\desktop\LanStock-<version>-linux-x64-ota-electron45.8.2.tar.xz -Algorithm SHA256
 ```
 
-版本说明、产物列表与校验值由发布脚本根据 `manifest.json` 生成；下载或分发前请以对应版本目录中的 `README.md` 与 `SHA256SUMS.txt` 为准。
+版本说明、产物列表与校验值由发布脚本根据 `manifest.json` 生成；下载或分发前请以对应版本目录中的 `README.md` 与 `SHA256SUMS.txt` 为准。手动解压 `.7z` 需 7-Zip 或支持 7z 的解压工具（Windows 11 24H2+ 已内置），`.tar.xz` 可用 `tar -xJf`。
 
 ## 7. 已知限制与注意事项
 
 - **平台范围**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面需要常见图形库，并按第 2.2 节处理执行位与 `chrome-sandbox` 权限；Android 最低版本为 8.0。
 - **设备差异**：Android 上的摄像头对焦、文件保存、打印以及不同厂商 WebView 的表现可能随设备与系统版本不同；没有可用摄像头时可通过图片识别、粘贴二维码内容或手动录入完成操作，数据可通过“数据中心”导出备份。
-- **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店。当前源码已内置多渠道自动更新：并行读取公开仓库 `lantiosity/LanStock`（GitHub）与 `ytisoitnal/lanstock`（Gitee）的官方 Releases，合并两端下载来源，对 Gitee、GitHub 官方与 GitHub 镜像测速择优、失败自动回退，下载后校验 SHA-256 与包内版本，安装前再次确认；桌面通过用户数据目录中的自替换脚本重启完成更新（要求程序目录对当前用户可写），Android 通过系统安装程序更新（需允许本应用安装未知应用），不会静默安装。Gitee 单附件上限 100 MB：Android APK 等小体积资产可由 Gitee 提供，桌面安装包由 GitHub 官方 / 镜像提供；Gitee 仓库自动同步不包含 Release 附件，新版本发布后请按第 4.3 节同步。升级 Android 时必须使用同一签名密钥；请勿提交或丢失 `android/keystore/` 与 `android/keystore.properties`。
+- **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店。当前源码（0.2.0-alpha.3）已内置多渠道自动更新：并行读取公开仓库 `lantiosity/LanStock`（GitHub）与 `ytisoitnal/lanstock`（Gitee）的官方 Releases，合并两端下载来源，对 Gitee、GitHub 官方与 GitHub 镜像测速择优、失败自动回退，下载后校验 SHA-256 与包内版本，安装前再次确认；桌面通过用户数据目录中的自替换脚本重启完成更新（要求程序目录对当前用户可写），Android 通过系统安装程序更新（需允许本应用安装未知应用），不会静默安装。桌面完整包为 `.7z` / `.tar.xz`：手动解压 Windows `.7z` 需要 7-Zip 或支持 7z 的解压工具（Windows 11 24H2+ 已内置），Linux 使用 `tar -xJf`；应用内自动更新使用随包附带的 `7za` 等本机解压组件（不联网）。桌面端仅在客户端 Electron 版本匹配时优先使用 OTA 增量包（约几 MB，仅更新 `resources/app` 应用代码，不更新 README、桌面快捷脚本等运行时外文件），版本不匹配时自动回退下载完整包；OTA 不用于首次安装。Gitee 单附件上限 100 MB（同步脚本按 100 MiB 阈值）：Windows 完整包约 109 MiB 超过上限，由 GitHub 官方 / 镜像提供；Linux 完整包（实测约 95.45 MiB）、OTA 增量包与 Android APK 小于阈值，可由 Gitee 提供（以实际发布为准）。Gitee 仓库自动同步不包含 Release 附件，新版本发布后请按第 5.3 节同步（需 `GITEE_TOKEN`）；历史 `v0.2.0-alpha.2` 的 Gitee 发行版仅含 APK、清单与校验文件。0.2.0-alpha.2 及更早安装包不含应用内自动更新，升级到 0.2.0-alpha.3 需手动下载完整包安装一次。升级 Android 时必须使用同一签名密钥（本版本沿用现有密钥，`versionCode` 为 8）；请勿提交或丢失 `android/keystore/` 与 `android/keystore.properties`。
 - **Git 平台与 OAuth**：企业自建 GitLab、Gitee 企业版暂不支持。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 需 17.1+）。发布构建内置公开的 GitHub App / GitLab Client ID，不需要 Client Secret，前端不展示内置值并保留自定义入口；GitHub App 只申请 Contents 读写、Repository creation 读写与 Metadata 只读，仅能访问安装时授权的仓库（新建仓库按 GitHub 规则纳入），过期访问令牌在同步前自动续期；GitLab 的 OAuth `api` 权限覆盖账号可见项目，无法按单个项目收窄，建议仅用于个人或受信账号，或改用按项目授权的 Fine-grained PAT。刷新令牌过期/被撤销或 GitLab 令牌失效后需重新授权。Gitee 使用个人访问令牌。
 - **同步与备份**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定；同步采用并集合并，不会传播删除。本地模式下数据只保存在各端本地，卸载应用、清除应用数据或删除桌面用户数据目录会丢失本地数据；完整备份不包含同步令牌与同步口令。团队服务器模式下本地清除不影响服务器副本，但服务器快照目录需由管理员备份。
 - **团队服务器**：需要自行部署与维护 LanStock 服务及 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 明文保存在服务器快照目录中，不提供端到端加密，安全边界依赖 HTTPS / VPN、访问令牌与服务器磁盘权限。团队模式与 Git 多端同步互斥，并会禁用本地清空、恢复备份与演示数据；本地数据清除后重新连接服务器即可恢复库存，服务器快照目录由管理员备份。
