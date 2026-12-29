@@ -1,5 +1,5 @@
 import type { Item, Movement, Operation } from '@/types';
-import { getReversedOperationIds, isActiveItem, itemStockState } from './inventory';
+import { isActiveItem, itemStockState } from './inventory';
 import { localDateKey, startOfDay } from './format';
 import { roundCost } from './normalize';
 import { categoryFamily, type CategoryFamily } from './category';

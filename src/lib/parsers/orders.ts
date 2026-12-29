@@ -2,7 +2,6 @@ import type { Matrix } from './table';
 import {
   dataRowsAfter,
   detectHeaderRow,
-  looksLikeSummaryRow,
   normalizeAliasMap,
   parseDelimitedText,
   readTableFromBuffer
@@ -10,7 +9,6 @@ import {
 import {
   cleanLine,
   cleanText,
-  extractLcscCode,
   normCode,
   normHeader,
   normMpn,

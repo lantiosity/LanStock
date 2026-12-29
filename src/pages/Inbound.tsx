@@ -8,14 +8,12 @@ import {
   PenLine,
   ScanLine,
   Search,
-  ShieldCheck,
-  Sparkles
+  ShieldCheck
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { PageHeader, SectionHeading } from '@/components/ui/Misc';
 import { Badge } from '@/components/ui/Badge';
 import { buttonClass } from '@/components/ui/Button';
-import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { METHOD_LABELS } from '@/lib/constants';
 import { formatDateTime, formatNumber, relativeTime } from '@/lib/format';
 import { buildOperationViews } from '@/lib/selectors';

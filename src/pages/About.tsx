@@ -86,7 +86,7 @@ const STACK = [
 
 export default function About() {
   const { settings, syncConfig, serverStorage } = useApp();
-  const { preference, resolvedMode, systemPrefersDark } = useTheme();
+  const { preference, systemPrefersDark } = useTheme();
   const palette = getThemePalette(preference.palette);
   const runtime = runtimeLabel();
   const modeLabel =

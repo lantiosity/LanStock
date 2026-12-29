@@ -13,7 +13,7 @@ import {
 import { repo } from '@/db/repository';
 import { useApp } from '@/context/AppContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHeader, InlineAlert } from '@/components/ui/Misc';
+import { PageHeader } from '@/components/ui/Misc';
 import { Button, buttonClass } from '@/components/ui/Button';
 import { Field, Input, Textarea } from '@/components/ui/Field';
 import { Badge } from '@/components/ui/Badge';
@@ -22,7 +22,7 @@ import { StockStatusBadge } from '@/components/ui/StockStatusBadge';
 import { InventoryItemPicker } from '@/components/inventory/ItemPicker';
 import { METHOD_LABELS } from '@/lib/constants';
 import { applyStockCost } from '@/lib/cost';
-import { formatDateTime, formatMoney, formatNumber, formatUnitPrice, relativeTime } from '@/lib/format';
+import { formatMoney, formatNumber, formatUnitPrice, relativeTime } from '@/lib/format';
 import { itemStockState } from '@/lib/inventory';
 import { parseQty } from '@/lib/normalize';
 import { buildOperationViews } from '@/lib/selectors';
@@ -57,7 +57,6 @@ export default function QuickOutbound() {
     [activeItems, selectedId]
   );
   const qty = parseQty(qtyInput);
-  const qtyNumber = qty ?? 0;
   const qtyError = !qtyInput.trim()
     ? '请输入出库数量'
     : qty === null || qty <= 0

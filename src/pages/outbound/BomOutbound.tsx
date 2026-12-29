@@ -31,8 +31,8 @@ import { planOutbound } from '@/lib/inventory';
 import type { PlannedOutboundLine } from '@/types';
 import { downloadTemplateCsv } from '@/lib/exporters';
 import { cn } from '@/lib/cn';
-import { formatMoney, formatNumber, formatUnitPrice } from '@/lib/format';
-import type { Item, OutboundRequirement } from '@/types';
+import { formatMoney, formatNumber } from '@/lib/format';
+import type { OutboundRequirement } from '@/types';
 
 type BomDraftLine = {
   key: string;

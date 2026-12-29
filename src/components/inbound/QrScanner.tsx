@@ -75,6 +75,7 @@ export function QrScanner({ active, onActiveChange, onDetected, busy = false, cl
     }
     let cancelled = false;
     let controls: { stop: () => void } | null = null;
+    let videoEl: HTMLVideoElement | null = null;
     setError('');
     setStarting(true);
     const hints = new Map<DecodeHintType, unknown>();
@@ -91,11 +92,11 @@ export function QrScanner({ active, onActiveChange, onDetected, busy = false, cl
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new DOMException('Insecure context', 'SecurityError');
       }
-      const video = videoRef.current;
-      if (!video) return;
+      videoEl = videoRef.current;
+      if (!videoEl) return;
       controls = await reader.decodeFromConstraints(
         { audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
-        video,
+        videoEl,
         (result) => {
           if (cancelled || !result) return;
           if (busyRef.current) return;
@@ -122,18 +123,16 @@ export function QrScanner({ active, onActiveChange, onDetected, busy = false, cl
       } catch {
         // 忽略停止时的异常
       }
-      const video = videoRef.current;
-      if (video) {
+      if (videoEl) {
         try {
-          video.pause();
+          videoEl.pause();
         } catch {
           // ignore
         }
-        video.srcObject = null;
+        videoEl.srcObject = null;
       }
     };
-    // emit 使用最新 props 通过回调捕获；这里仅在 active 变化时重启摄像头
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // emit 通过 ref 读取最新回调；这里仅在 active 变化时重启摄像头
   }, [active]);
 
   const decodeImage = async (file: File | undefined) => {

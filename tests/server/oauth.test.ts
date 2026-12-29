@@ -25,7 +25,6 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 const GITHUB_CLIENT_ID = 'github-client-id-123456';
 const GITLAB_CLIENT_ID = 'gitlab-client-id-123456';
-const EXISTS = { github: GITHUB_CLIENT_ID, gitlab: GITLAB_CLIENT_ID };
 
 /** 旧用例默认关闭内置值，避免调用真实发布默认；内置默认由独立用例覆盖。 */
 function makeService(options: GitOAuthServiceOptions = {}) {

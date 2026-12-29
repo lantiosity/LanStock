@@ -4,7 +4,7 @@ import { ArrowRight, CheckCircle2, Info, Loader2, PackagePlus, Search, ShieldChe
 import { repo } from '@/db/repository';
 import { useApp } from '@/context/AppContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHeader, InlineAlert } from '@/components/ui/Misc';
+import { PageHeader } from '@/components/ui/Misc';
 import { Button } from '@/components/ui/Button';
 import { Field, Input, Select, Textarea } from '@/components/ui/Field';
 import { Badge } from '@/components/ui/Badge';

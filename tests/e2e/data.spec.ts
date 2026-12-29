@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import fs from 'node:fs/promises';
 import ExcelJS from 'exceljs';
-import { closeDrawer, manualInbound, seedDemo } from './helpers';
+import { closeDrawer, seedDemo } from './helpers';
 
 test.describe('数据中心', () => {
   test('CSV 导入向导：列映射、合并累加、盘点覆盖与 CSV / Excel / JSON 导出', async ({ page }) => {

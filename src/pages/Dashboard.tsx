@@ -12,7 +12,6 @@ import {
   History,
   PackageSearch,
   RefreshCw,
-  RotateCcw,
   ScanLine,
   Server,
   ShieldCheck,
@@ -31,7 +30,6 @@ import {
   formatMoney,
   formatNumber,
   formatShortDateTime,
-  formatUnitPrice,
   greeting,
   relativeTime
 } from '@/lib/format';

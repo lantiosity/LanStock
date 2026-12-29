@@ -28,19 +28,12 @@ import { Badge } from '@/components/ui/Badge';
 import { Field, Input, Select, Textarea } from '@/components/ui/Field';
 import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { QrScanner } from '@/components/inbound/QrScanner';
-import { ITEM_CATEGORIES, METHOD_LABELS } from '@/lib/constants';
+import { ITEM_CATEGORIES } from '@/lib/constants';
 import { lcscCategoryOf, lookupLcsc } from '@/lib/lcsc';
 import { parseQrPayload } from '@/lib/parsers/qr';
 import { getReversedOperationIds, findExistingItem, itemStockState } from '@/lib/inventory';
 import { normCode, normMpn, parseMoney, parseQty } from '@/lib/normalize';
-import {
-  formatDateTime,
-  formatMoney,
-  formatNumber,
-  formatShortDateTime,
-  formatUnitPrice,
-  relativeTime
-} from '@/lib/format';
+import { formatNumber, formatUnitPrice, relativeTime } from '@/lib/format';
 import { uid } from '@/lib/utils';
 
 type ScanSource = 'camera' | 'image' | 'gun';

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -43,7 +43,7 @@ import { useApp } from '@/context/AppContext';
 import { useSync } from '@/context/SyncContext';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHeader, InlineAlert, SectionHeading, EmptyState } from '@/components/ui/Misc';
+import { PageHeader, InlineAlert, SectionHeading } from '@/components/ui/Misc';
 import { Button, buttonClass } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Field, Input } from '@/components/ui/Field';
@@ -52,7 +52,6 @@ import { Modal } from '@/components/ui/Modal';
 import { cn } from '@/lib/cn';
 import { formatDateTime, formatNumber, relativeTime } from '@/lib/format';
 
-const OAUTH_SUPPORTED_PROVIDERS: GitProviderId[] = ['github', 'gitlab'];
 const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
 
 type OAuthFlowState = GitOAuthStartResponse & {
@@ -114,10 +113,6 @@ function ProviderMark({ provider, size = 'md' }: { provider: GitProviderId; size
   );
 }
 
-function ProviderName({ provider }: { provider: GitProviderId }) {
-  return <>{GIT_PROVIDERS.find((x) => x.id === provider)?.name ?? provider}</>;
-}
-
 function SetupWizard() {
   const { refresh } = useApp();
   const { syncNow } = useSync();
@@ -164,32 +159,35 @@ function SetupWizard() {
       : 'https://gitlab.com/-/user_settings/applications';
   const oauthRemaining = oauthFlow ? Math.max(0, Math.ceil((oauthFlow.expiresAt - oauthNow) / 1000)) : 0;
 
-  const verifyGitToken = async (providerId: GitProviderId, rawToken: string, viaOAuth: boolean): Promise<boolean> => {
-    const info = GIT_PROVIDERS.find((p) => p.id === providerId)!;
-    setVerifying(true);
-    setWizardError('');
-    if (!viaOAuth) setOAuthGrant(null);
-    try {
-      const acc = await gitClient.verify(providerId, rawToken);
-      setToken(rawToken);
-      setAccount(acc);
-      setExistingRepo(`${acc.login}/lanstock-sync`);
-      setOAuthFlow(null);
-      setOAuthError('');
-      toast.success(`已登录 ${info.name}`, viaOAuth ? `授权成功，账号：${acc.login}` : `账号：${acc.login}`);
-      return true;
-    } catch (err) {
-      setAccount(null);
-      const message = err instanceof Error ? err.message : '访问令牌验证失败，请检查令牌与网络';
-      if (viaOAuth) {
-        setOAuthGrant(null);
-        setOAuthError(message);
-      } else setWizardError(message);
-      return false;
-    } finally {
-      setVerifying(false);
-    }
-  };
+  const verifyGitToken = useCallback(
+    async (providerId: GitProviderId, rawToken: string, viaOAuth: boolean): Promise<boolean> => {
+      const info = GIT_PROVIDERS.find((p) => p.id === providerId)!;
+      setVerifying(true);
+      setWizardError('');
+      if (!viaOAuth) setOAuthGrant(null);
+      try {
+        const acc = await gitClient.verify(providerId, rawToken);
+        setToken(rawToken);
+        setAccount(acc);
+        setExistingRepo(`${acc.login}/lanstock-sync`);
+        setOAuthFlow(null);
+        setOAuthError('');
+        toast.success(`已登录 ${info.name}`, viaOAuth ? `授权成功，账号：${acc.login}` : `账号：${acc.login}`);
+        return true;
+      } catch (err) {
+        setAccount(null);
+        const message = err instanceof Error ? err.message : '访问令牌验证失败，请检查令牌与网络';
+        if (viaOAuth) {
+          setOAuthGrant(null);
+          setOAuthError(message);
+        } else setWizardError(message);
+        return false;
+      } finally {
+        setVerifying(false);
+      }
+    },
+    [toast]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -218,7 +216,7 @@ function SetupWizard() {
     setOAuthNow(Date.now());
     const id = window.setInterval(() => setOAuthNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [oauthFlow?.deviceCode, oauthFlow?.status]);
+  }, [oauthFlow]);
 
   useEffect(() => {
     const flow = oauthFlow;
@@ -280,7 +278,7 @@ function SetupWizard() {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [oauthFlow?.deviceCode, oauthFlow?.status]);
+  }, [oauthFlow, verifyGitToken]);
 
   const switchProvider = (next: GitProviderId) => {
     setProvider(next);
