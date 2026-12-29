@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { HttpOptions, HttpResponse } from '@capacitor/core';
 import type { LcscProduct } from '@shared/contracts';
-import { createAndroidBridge } from '@/lib/native/android-bridge';
+import { APP_VERSION } from '@shared/version';
+import { createAndroidBridge, downloadApkViaPlugin } from '@/lib/native/android-bridge';
 import { createCapacitorFetch } from '@/lib/native/native-http';
 
 function nativeResponse(
@@ -344,6 +345,9 @@ describe('Android 原生 API 桥接：立创查询', () => {
     expect(calls[0]).toMatchObject({ url: source, method: 'GET', responseType: 'arraybuffer' });
     expect(response?.status).toBe(200);
     expect(response?.headers.get('content-type')).toBe('image/jpeg');
+    // 与桌面 / Web 服务端代理一致：禁止脚本执行（即使上游返回异常类型也不在同源执行脚本）。
+    expect(response?.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect(response?.headers.get('x-content-type-options')).toBe('nosniff');
     expect(Array.from(new Uint8Array(await response!.arrayBuffer()))).toEqual([7, 8, 9]);
 
     const missing = await bridge.handle('https://localhost/api/lcsc/image');
@@ -353,6 +357,22 @@ describe('Android 原生 API 桥接：立创查询', () => {
     );
     expect(invalid?.status).toBe(400);
     expect(calls).toHaveLength(1);
+
+    // 桥接直接复用服务端 fetchLcscImage：可执行脚本的 SVG 即便来自立创白名单主机也会被拒绝。
+    const { http: svgHttp, calls: svgCalls } = makeHttp(() =>
+      nativeResponse(
+        200,
+        Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>').toString('base64'),
+        { 'content-type': 'image/svg+xml' }
+      )
+    );
+    const svgBridge = createAndroidBridge({ http: svgHttp });
+    const svgResponse = await svgBridge.handle(
+      `https://localhost/api/lcsc/image?url=${encodeURIComponent('https://alimg.szlcsc.com/upload/public/product/middle/a.svg')}`
+    );
+    expect(svgCalls).toHaveLength(1);
+    expect(svgResponse?.status).toBe(502);
+    expect(((await svgResponse!.json()) as { error: { code: string } }).error.code).toBe('LCSC_UPSTREAM');
   });
 
   it('校验 q / page / 编号，并映射上游错误码，与桌面路由保持一致', async () => {
@@ -468,6 +488,12 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
       openInstallPermissionSettings: vi.fn(async () => {
         granted = true;
       }),
+      addListener: vi.fn(
+        async (_eventName: string, _listener: (event: { receivedBytes?: number; totalBytes?: number }) => void) => ({
+          remove: vi.fn(async () => {})
+        })
+      ),
+      cancelDownload: vi.fn(async () => ({ cancelled: false })),
       downloadApk: vi.fn(
         async (_options: { urls?: string[]; url?: string; fileName: string; sha256: string }) => ({
           path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk'
@@ -522,6 +548,9 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
     expect(downloadUrls).toContain(releasePayload[0].assets[0].browser_download_url);
     expect(downloadUrls).toHaveLength(5);
     expect(downloadUrls.filter((url) => url.includes('gh-proxy.com') || url.includes('gh-proxy.org') || url.includes('ghproxy.net'))).toHaveLength(3);
+    expect(plugin.addListener).toHaveBeenCalledTimes(1);
+    expect(plugin.addListener.mock.calls[0][0]).toBe('downloadProgress');
+    expect(plugin.cancelDownload).not.toHaveBeenCalled();
 
     // 第一次安装未授权：打开系统设置并保持就绪状态，可再次点击安装
     const blocked = await call('/api/update/install', 'POST');
@@ -558,6 +587,232 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
     expect(body.phase).toBe('error');
     expect(body.error).toContain('请求过于频繁');
     expect(body.error).not.toContain('secret');
+  });
+
+  it('下载期间把原生 downloadProgress 事件转发为控制器进度，完成后移除监听', async () => {
+    let progressListener:
+      | ((event: { receivedBytes?: number; totalBytes?: number; progress?: number }) => void)
+      | undefined;
+    const remove = vi.fn(async () => {});
+    let resolveDownload: ((value: { path: string }) => void) | undefined;
+    const { http } = makeHttp(async (options) => {
+      if (options.url === 'https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30') {
+        return nativeResponse(200, releasePayload);
+      }
+      if (options.url === 'https://gitee.com/api/v5/repos/ytisoitnal/lanstock/releases?page=1&per_page=30') {
+        return nativeResponse(200, giteePayload);
+      }
+      if (options.url.includes('/releases/download/')) {
+        if ((options.method ?? 'GET').toUpperCase() !== 'HEAD') {
+          throw new Error(`完整下载应由原生插件执行，而不是 JS fetch：${options.url}`);
+        }
+        return nativeResponse(200, '', {
+          'content-type': 'application/octet-stream',
+          'content-length': '1234'
+        });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const plugin = {
+      getInstallPermission: vi.fn(async () => ({ granted: true })),
+      openInstallPermissionSettings: vi.fn(async () => {}),
+      addListener: vi.fn(
+        async (
+          eventName: string,
+          listener: (event: { receivedBytes?: number; totalBytes?: number; progress?: number }) => void
+        ) => {
+          expect(eventName).toBe('downloadProgress');
+          progressListener = listener;
+          return { remove };
+        }
+      ),
+      cancelDownload: vi.fn(async () => ({ cancelled: true })),
+      downloadApk: vi.fn(
+        () =>
+          new Promise<{ path: string }>((resolve) => {
+            resolveDownload = resolve;
+          })
+      ),
+      installApk: vi.fn(async () => {})
+    };
+    const bridge = createAndroidBridge({ http, updatePlugin: plugin });
+    const call = (path: string, method = 'GET') => bridge.handle(`https://localhost${path}`, { method });
+    const readStatus = async () =>
+      (await (await call('/api/update/status'))!.json()) as { phase: string; progress?: number };
+
+    await call('/api/update/check', 'POST');
+    const started = await call('/api/update/download', 'POST');
+    expect(await started!.json()).toMatchObject({ phase: 'downloading', progress: 0 });
+    await vi.waitFor(() => {
+      expect(plugin.downloadApk).toHaveBeenCalledTimes(1);
+      expect(typeof progressListener).toBe('function');
+    });
+    expect(plugin.addListener).toHaveBeenCalledTimes(1);
+
+    // 下载过程中即可观察到实时进度（不再从 0% 直接跳到 100%）。
+    progressListener!({ receivedBytes: 25, totalBytes: 100, progress: 25 });
+    expect(await readStatus()).toMatchObject({ phase: 'downloading', progress: 25 });
+    progressListener!({ receivedBytes: 60, totalBytes: 100, progress: 60 });
+    expect(await readStatus()).toMatchObject({ phase: 'downloading', progress: 60 });
+    // 缺少 totalBytes 时使用资产大小（1234）换算进度。
+    progressListener!({ receivedBytes: 617, totalBytes: -1 });
+    expect(await readStatus()).toMatchObject({ phase: 'downloading', progress: 50 });
+
+    resolveDownload!({ path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk' });
+    await vi.waitFor(async () => {
+      expect(await readStatus()).toMatchObject({ phase: 'ready', progress: 100 });
+    });
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(plugin.cancelDownload).not.toHaveBeenCalled();
+  });
+
+  it('downloadApkViaPlugin 在 signal 中止时调用原生 cancelDownload，拒绝完成并停止上报进度', async () => {
+    let listener: ((event: { receivedBytes?: number; totalBytes?: number }) => void) | undefined;
+    const remove = vi.fn(async () => {});
+    let rejectDownload: ((error: Error) => void) | undefined;
+    const plugin = {
+      getInstallPermission: vi.fn(async () => ({ granted: true })),
+      openInstallPermissionSettings: vi.fn(async () => {}),
+      addListener: vi.fn(
+        async (_eventName: string, handler: (event: { receivedBytes?: number; totalBytes?: number }) => void) => {
+          listener = handler;
+          return { remove };
+        }
+      ),
+      cancelDownload: vi.fn(async () => {
+        rejectDownload?.(new Error('更新包下载已取消'));
+        return { cancelled: true };
+      }),
+      downloadApk: vi.fn(
+        () =>
+          new Promise<{ path: string }>((_resolve, reject) => {
+            rejectDownload = reject;
+          })
+      ),
+      installApk: vi.fn(async () => {})
+    };
+    const abort = new AbortController();
+    const onProgress = vi.fn();
+    const pending = downloadApkViaPlugin(
+      plugin,
+      {
+        urls: [
+          'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk'
+        ],
+        fileName: 'LanStock-0.3.0-android-universal.apk',
+        sha256: 'c'.repeat(64),
+        expectedSize: 400
+      },
+      onProgress,
+      abort.signal
+    );
+    await vi.waitFor(() => {
+      expect(plugin.downloadApk).toHaveBeenCalledTimes(1);
+      expect(typeof listener).toBe('function');
+    });
+    expect(plugin.downloadApk).toHaveBeenCalledWith({
+      urls: [
+        'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk'
+      ],
+      fileName: 'LanStock-0.3.0-android-universal.apk',
+      sha256: 'c'.repeat(64)
+    });
+    listener!({ receivedBytes: 100, totalBytes: -1 });
+    expect(onProgress).toHaveBeenLastCalledWith(100, 400);
+    listener!({ receivedBytes: 200, totalBytes: 400 });
+    expect(onProgress).toHaveBeenLastCalledWith(200, 400);
+
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(plugin.cancelDownload).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+    // 取消后到达的进度事件不再上报。
+    listener!({ receivedBytes: 300, totalBytes: 400 });
+    expect(onProgress).toHaveBeenCalledTimes(2);
+  });
+
+  it('downloadApkViaPlugin 中止后即使原生下载迟到成功也拒绝返回路径，并移除监听', async () => {
+    let resolveDownload: ((value: { path: string }) => void) | undefined;
+    const remove = vi.fn(async () => {});
+    const plugin = {
+      getInstallPermission: vi.fn(async () => ({ granted: true })),
+      openInstallPermissionSettings: vi.fn(async () => {}),
+      addListener: vi.fn(async () => ({ remove })),
+      cancelDownload: vi.fn(async () => ({ cancelled: true })),
+      downloadApk: vi.fn(
+        () =>
+          new Promise<{ path: string }>((resolve) => {
+            resolveDownload = resolve;
+          })
+      ),
+      installApk: vi.fn(async () => {})
+    };
+    const abort = new AbortController();
+    const pending = downloadApkViaPlugin(
+      plugin,
+      {
+        urls: [
+          'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk'
+        ],
+        fileName: 'LanStock-0.3.0-android-universal.apk',
+        sha256: 'c'.repeat(64),
+        expectedSize: 400
+      },
+      vi.fn(),
+      abort.signal
+    );
+    await vi.waitFor(() => expect(plugin.downloadApk).toHaveBeenCalledTimes(1));
+    abort.abort();
+    resolveDownload?.({ path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk' });
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(plugin.cancelDownload).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('downloadApkViaPlugin 对已中止的 signal 直接拒绝，兼容没有进度/取消方法的旧版插件', async () => {
+    const legacyPlugin = {
+      getInstallPermission: vi.fn(async () => ({ granted: true })),
+      openInstallPermissionSettings: vi.fn(async () => {}),
+      downloadApk: vi.fn(async () => ({
+        path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk'
+      })),
+      installApk: vi.fn(async () => {})
+    };
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      downloadApkViaPlugin(
+        legacyPlugin,
+        {
+          urls: [
+            'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk'
+          ],
+          fileName: 'LanStock-0.3.0-android-universal.apk',
+          sha256: 'c'.repeat(64)
+        },
+        vi.fn(),
+        preAborted.signal
+      )
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(legacyPlugin.downloadApk).not.toHaveBeenCalled();
+
+    const onProgress = vi.fn();
+    await expect(
+      downloadApkViaPlugin(
+        legacyPlugin,
+        {
+          urls: [
+            'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk'
+          ],
+          fileName: 'LanStock-0.3.0-android-universal.apk',
+          sha256: 'c'.repeat(64),
+          expectedSize: 2048
+        },
+        onProgress,
+        new AbortController().signal
+      )
+    ).resolves.toBe('/data/cache/updates/LanStock-0.3.0-android-universal.apk');
+    expect(onProgress).toHaveBeenLastCalledWith(2048, 2048);
   });
 });
 
@@ -605,7 +860,7 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://api.github.com/user');
     expect(calls[0].headers?.Authorization).toBe('Bearer ghp_e2e_valid_token_123456');
-    expect(calls[0].headers?.['User-Agent']).toBe('LanStock/0.2.0-alpha.3');
+    expect(calls[0].headers?.['User-Agent']).toBe(`LanStock/${APP_VERSION}`);
   });
 
   it('读取私有仓库同步文件：路径编码、Base64 UTF-8 解码（含中文与换行）与 sha 版本', async () => {
@@ -683,7 +938,7 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
 
     const health = await bridge.handle('https://localhost/api/health');
     expect(health?.status).toBe(200);
-    await expect(health!.json()).resolves.toMatchObject({ ok: true, version: '0.2.0-alpha.3' });
+    await expect(health!.json()).resolves.toMatchObject({ ok: true, version: APP_VERSION });
   });
 });
 

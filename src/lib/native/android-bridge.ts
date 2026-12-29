@@ -26,10 +26,14 @@ import type {
   LcscSearchResponse,
   SystemIdentityResponse
 } from '@shared/contracts';
-import { registerPlugin } from '@capacitor/core';
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { createGitService, GitServiceError, type GitFetchLike, type GitService } from '../../../server/git';
 import { createGitOAuthService, type GitOAuthService } from '../../../server/oauth';
-import { createUpdateController, type UpdateController } from '../../../server/update';
+import {
+  createUpdateController,
+  type UpdateController,
+  type UpdateProgressCallback
+} from '../../../server/update';
 import {
   createLcscService,
   fetchLcscImage,
@@ -43,6 +47,8 @@ import { APP_VERSION } from '@shared/version';
 import { createCapacitorFetch, type NativeHttpClient } from './native-http';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8' };
+/** 立创主图代理响应禁止脚本执行与跨源加载（与桌面 / Web 服务端代理保持一致）。 */
+const IMAGE_RESPONSE_CSP = "default-src 'none'; sandbox";
 
 type JsonObject = Record<string, unknown>;
 type LcscRouteService = Pick<
@@ -54,7 +60,14 @@ interface NativeSystemIdentityPlugin {
   getIdentity(): Promise<{ deviceName?: string; username?: string }>;
 }
 
-interface AppUpdaterPluginHandle {
+export interface AppUpdaterDownloadProgressEvent {
+  fileName?: string;
+  receivedBytes?: number;
+  totalBytes?: number;
+  progress?: number;
+}
+
+export interface AppUpdaterPluginHandle {
   getInstallPermission(): Promise<{ granted?: boolean }>;
   openInstallPermissionSettings(): Promise<void>;
   downloadApk(options: {
@@ -66,6 +79,13 @@ interface AppUpdaterPluginHandle {
     sha256: string;
   }): Promise<{ path?: string; sourceUrl?: string }>;
   installApk(options: { path: string }): Promise<void>;
+  /** 新版原生插件在下载线程中按节流频率触发 downloadProgress；旧版插件可没有该方法。 */
+  addListener?(
+    eventName: 'downloadProgress',
+    listener: (event: AppUpdaterDownloadProgressEvent) => void
+  ): Promise<PluginListenerHandle> | PluginListenerHandle;
+  /** 取消进行中的原生下载；旧版插件可没有该方法。 */
+  cancelDownload?(): Promise<{ cancelled?: boolean } | void>;
 }
 
 const nativeSystemIdentity = registerPlugin<NativeSystemIdentityPlugin>('SystemIdentity');
@@ -97,6 +117,108 @@ export interface AndroidBridgeDeps {
 export interface AndroidApiBridge {
   /** 处理一个 /api 请求；非 /api 请求返回 null。 */
   handle(input: RequestInfo | URL, init?: RequestInit): Promise<Response | null>;
+}
+
+export interface NativeApkDownloadRequest {
+  /** 按测速结果排序的候选下载源；原生插件会逐个尝试并在本地校验 SHA-256。 */
+  urls: string[];
+  fileName: string;
+  sha256: string;
+  /** 服务端声明的安装包大小，用于没有 Content-Length 的响应换算进度。 */
+  expectedSize?: number;
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') return new DOMException('更新包下载已取消', 'AbortError');
+  const error = new Error('更新包下载已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function requestNativeCancel(plugin: AppUpdaterPluginHandle): void {
+  if (typeof plugin.cancelDownload !== 'function') return;
+  try {
+    void Promise.resolve(plugin.cancelDownload()).catch(() => {
+      // 取消失败不阻断前端：插件仍会在线程检查点自行停止，且不会把未完成文件移动到成品路径。
+    });
+  } catch {
+    // 同上：忽略同步抛出的取消异常。
+  }
+}
+
+/**
+ * 通过原生 AppUpdater 插件下载 APK：把 downloadProgress 事件转发给控制器进度回调，
+ * 并在 signal 中止时调用原生 cancelDownload。取消/竞态时抛出 AbortError 且不返回文件路径，
+ * 控制器不会进入 ready 或把未完成的文件交给安装流程。
+ */
+export async function downloadApkViaPlugin(
+  plugin: AppUpdaterPluginHandle,
+  request: NativeApkDownloadRequest,
+  onProgress: UpdateProgressCallback,
+  signal: AbortSignal
+): Promise<string> {
+  if (signal.aborted) throw createAbortError();
+  let listener: PluginListenerHandle | void = undefined;
+  let active = true;
+  let inFlight = false;
+  let reportedProgress = false;
+  const onAbort = () => {
+    active = false;
+    if (inFlight) requestNativeCancel(plugin);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    if (typeof plugin.addListener === 'function') {
+      try {
+        listener = await plugin.addListener('downloadProgress', (event) => {
+          if (!active || signal.aborted) return;
+          const received = Number(event?.receivedBytes);
+          if (!Number.isFinite(received) || received < 0) return;
+          const reportedTotal = Number(event?.totalBytes);
+          const total =
+            Number.isFinite(reportedTotal) && reportedTotal > 0 ? reportedTotal : request.expectedSize ?? 0;
+          reportedProgress = true;
+          onProgress(received, total);
+        });
+      } catch {
+        // 旧版插件或测试替身不提供进度事件时仍继续下载。
+        listener = undefined;
+      }
+    }
+    if (signal.aborted) throw createAbortError();
+    inFlight = true;
+    let result: { path?: string; sourceUrl?: string } | undefined;
+    try {
+      result = await plugin.downloadApk({
+        urls: request.urls,
+        fileName: request.fileName,
+        sha256: request.sha256
+      });
+    } catch (error) {
+      if (signal.aborted) throw createAbortError();
+      throw error;
+    } finally {
+      inFlight = false;
+    }
+    if (signal.aborted) throw createAbortError();
+    const path = typeof result?.path === 'string' ? result.path : '';
+    if (!path) throw new Error('更新包下载完成但未返回文件路径');
+    if (!reportedProgress && (request.expectedSize ?? 0) > 0) {
+      const size = request.expectedSize ?? 0;
+      onProgress(size, size);
+    }
+    return path;
+  } finally {
+    active = false;
+    signal.removeEventListener('abort', onAbort);
+    if (listener && typeof listener.remove === 'function') {
+      try {
+        await listener.remove();
+      } catch {
+        // 监听句柄清理失败不影响下载结果。
+      }
+    }
+  }
 }
 
 function json(status: number, payload: unknown): Response {
@@ -197,7 +319,7 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
       fetchImpl: nativeFetch,
       adapter: {
         installSupported: true,
-        async download(asset, _release, _onProgress, signal) {
+        async download(asset, _release, onProgress, signal) {
           const sources = getUpdateAssetSources(asset);
           if (sources.length === 0) throw new Error('更新包地址不受信任');
           const ordered = await probeUpdateSources(sources, nativeFetch, {
@@ -206,15 +328,18 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
             // 原生 HTTP 适配会缓冲完整响应；用 HEAD 测延迟，避免探测时下载完整 APK（Gitee 附件也不支持 Range）。
             method: 'HEAD'
           });
-          if (signal.aborted) throw new Error('更新包下载已取消');
-          const result = await updatePlugin.downloadApk({
-            urls: ordered.map((source) => source.url),
-            fileName: asset.name,
-            sha256: asset.sha256
-          });
-          const path = typeof result?.path === 'string' ? result.path : '';
-          if (!path) throw new Error('更新包下载完成但未返回文件路径');
-          downloadedApkPath = path;
+          if (signal.aborted) throw createAbortError();
+          downloadedApkPath = await downloadApkViaPlugin(
+            updatePlugin,
+            {
+              urls: ordered.map((source) => source.url),
+              fileName: asset.name,
+              sha256: asset.sha256,
+              expectedSize: asset.size
+            },
+            onProgress,
+            signal
+          );
         },
         async install() {
           let granted = false;
@@ -252,6 +377,8 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
         status: 200,
         headers: {
           'Content-Type': image.contentType,
+          'Content-Security-Policy': IMAGE_RESPONSE_CSP,
+          'X-Content-Type-Options': 'nosniff',
           'Cache-Control': 'private, max-age=86400'
         }
       });

@@ -1,5 +1,5 @@
 /**
- * 跨端真实同步演练：Windows 桌面应用（Electron） ↔ Android 模拟器（签名 APK）。
+ * 跨端真实同步演练：Windows 桌面应用（Electron） ↔ Android 模拟器（独立 E2E 包名的测试 APK）。
  *
  * 使用 scripts/fake-git-server.mjs 在本机启动一个 GitHub REST 兼容上游，并通过
  * 测试构建的 Git 基址覆盖，让 Windows 端与 Android 端像访问真实 GitHub 一样完成：
@@ -9,8 +9,13 @@
  * 前置条件：
  *   - Android 模拟器已启动（adb 设备在线）；
  *   - build/android-e2e/lanstock-e2e-debug.apk 已按联调配置构建（Git 基址 http://127.0.0.1:19555、
- *     cleartext 允许、WebView 调试开启）；
+ *     cleartext 允许、WebView 调试开启，applicationId 为 cn.lanstock.app.e2e）；
  *   - Electron 开发构建（dist-electron + dist-desktop/main.cjs）为最新。
+ *
+ * 安全隔离：
+ *   - 联调 APK 的包名为 cn.lanstock.app.e2e，与正式包 cn.lanstock.app 不同；
+ *     脚本只对 cn.lanstock.app.e2e 执行安装、pm clear 与启动，不会覆盖或清除正式版 LanStock 的数据。
+ *   - 若 adb 目标不是模拟器，需显式设置 LANSTOCK_E2E_ALLOW_PHYSICAL=1 才继续。
  * 用法：node scripts/e2e-cross-device.mjs
  */
 import { _electron as electron, chromium, expect as baseExpect } from '@playwright/test';
@@ -20,6 +25,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createFakeGitServer } from './fake-git-server.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -38,6 +44,16 @@ const sdkAdb = androidSdk
 const ADB = process.env.ADB_PATH || (sdkAdb && fs.existsSync(sdkAdb) ? sdkAdb : 'adb');
 const REMOTE = `http://127.0.0.1:${GIT_PORT}`;
 const TOKEN = 'ghp_e2e_cross_device_token_2026';
+/** 联调测试包的独立 applicationId（与正式包 cn.lanstock.app 隔离）。 */
+export const E2E_PACKAGE = 'cn.lanstock.app.e2e';
+export const RELEASE_PACKAGE = 'cn.lanstock.app';
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = fileURLToPath(import.meta.url);
+  return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
 
 function adb(args, options = {}) {
   const result = spawnSync(ADB, args, { encoding: 'utf8', timeout: 60000, ...options });
@@ -45,6 +61,81 @@ function adb(args, options = {}) {
     throw new Error(`adb ${args.join(' ')} 失败（${result.status}）：${result.stderr || result.stdout}`);
   }
   return (result.stdout ?? '').trim();
+}
+
+/** 使用 build-tools 的 aapt2 读取 APK applicationId；找不到工具或解析失败返回 null。 */
+function readApkPackageName(apkPath) {
+  const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
+  if (!sdk) return null;
+  const buildTools = path.join(sdk, 'build-tools');
+  if (!fs.existsSync(buildTools)) return null;
+  const versions = fs.readdirSync(buildTools).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  for (const version of versions) {
+    const candidate = path.join(buildTools, version, process.platform === 'win32' ? 'aapt2.exe' : 'aapt2');
+    if (!fs.existsSync(candidate)) continue;
+    const result = spawnSync(candidate, ['dump', 'badging', apkPath], { encoding: 'utf8', timeout: 60000 });
+    if (result.status !== 0) continue;
+    const match = /package: name='([^']+)'/.exec(result.stdout ?? '');
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/**
+ * 安装前校验 APK 的 applicationId：必须是独立联调包。
+ * aapt2 不可用时无法读取包名，返回 false 并告警（安装后仍会通过 adb 确认联调包存在）。
+ */
+export function assertE2eApkPackage(apkPackage, warn = console.warn) {
+  if (apkPackage === null || apkPackage === undefined) {
+    warn('未找到 aapt2，安装前无法校验联调 APK 的 applicationId；安装后将通过 adb 校验目标包。');
+    return false;
+  }
+  if (apkPackage !== E2E_PACKAGE) {
+    throw new Error(
+      `联调 APK 的包名应为 ${E2E_PACKAGE}，实际为 ${apkPackage}；请重新运行 pnpm run build:android:e2e。`
+    );
+  }
+  return true;
+}
+
+/** 目标必须是模拟器；物理机只有显式设置 LANSTOCK_E2E_ALLOW_PHYSICAL=1 才允许继续。 */
+export function assertE2eDeviceTarget(qemu, bootQemu, env = process.env) {
+  const isEmulator = qemu === '1' || bootQemu === '1';
+  if (isEmulator) return true;
+  if (env?.LANSTOCK_E2E_ALLOW_PHYSICAL !== '1') {
+    throw new Error(
+      `当前 adb 目标不是 Android 模拟器（ro.kernel.qemu=${qemu || '空'}, ro.boot.qemu=${bootQemu || '空'}）。` +
+        `本脚本只会对联调包 ${E2E_PACKAGE} 执行安装 / pm clear / 启动，不会影响正式包 ${RELEASE_PACKAGE} 的数据；` +
+        '但为避免在真机上误装测试包，请连接专用模拟器，或设置 LANSTOCK_E2E_ALLOW_PHYSICAL=1 后重试。'
+    );
+  }
+  return false;
+}
+
+/** 仅允许对联调包本身执行操作，正式包及任何其他包名一律拒绝。 */
+export function assertE2ePackage(packageName) {
+  if (packageName !== E2E_PACKAGE) {
+    throw new Error(
+      `拒绝对非联调包执行操作：${packageName || '空'}；本脚本只允许操作独立联调包 ${E2E_PACKAGE}，不会触碰正式包 ${RELEASE_PACKAGE}。`
+    );
+  }
+  return packageName;
+}
+
+/** 构造 pm clear 参数：只允许清理独立联调包的数据，绝不指向正式包。 */
+export function pmClearArgs(packageName) {
+  return ['shell', 'pm', 'clear', assertE2ePackage(packageName)];
+}
+
+/**
+ * 在任何安装 / 清理动作之前确认：APK 是 E2E 包、目标设备是模拟器（或用户显式允许真机）。
+ * 即使目标包名写错，后续所有破坏性命令也只针对 E2E_PACKAGE，绝不触碰 RELEASE_PACKAGE。
+ */
+function assertE2eTargetAndApk() {
+  assertE2eApkPackage(readApkPackageName(E2E_APK));
+  const qemu = adb(['shell', 'getprop', 'ro.kernel.qemu']);
+  const bootQemu = adb(['shell', 'getprop', 'ro.boot.qemu']);
+  assertE2eDeviceTarget(qemu, bootQemu, process.env);
 }
 
 async function openRoute(page, route) {
@@ -136,7 +227,7 @@ async function connectAndroidWebView() {
   adb(['reverse', 'tcp:19555', 'tcp:19555']);
   for (const attempt of [0, 1]) {
     try {
-      const pid = adb(['shell', 'pidof', 'cn.lanstock.app']);
+      const pid = adb(['shell', 'pidof', E2E_PACKAGE]);
       adb(['forward', '--remove-all']);
       adb(['forward', 'tcp:9222', `localabstract:webview_devtools_remote_${pid}`]);
       await new Promise((resolve) => setTimeout(resolve, 600));
@@ -162,11 +253,11 @@ async function connectAndroidWebView() {
 }
 
 async function launchAndroid() {
-  adb(['shell', 'am', 'force-stop', 'cn.lanstock.app']);
-  adb(['shell', 'monkey', '-p', 'cn.lanstock.app', '-c', 'android.intent.category.LAUNCHER', '1']);
+  adb(['shell', 'am', 'force-stop', E2E_PACKAGE]);
+  adb(['shell', 'monkey', '-p', E2E_PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1']);
   for (let i = 0; i < 40; i++) {
     await new Promise((resolve) => setTimeout(resolve, 700));
-    const pid = spawnSync(ADB, ['shell', 'pidof', 'cn.lanstock.app'], { encoding: 'utf8' }).stdout.trim();
+    const pid = spawnSync(ADB, ['shell', 'pidof', E2E_PACKAGE], { encoding: 'utf8' }).stdout.trim();
     const unix = spawnSync(ADB, ['shell', 'cat', '/proc/net/unix'], { encoding: 'utf8' }).stdout;
     if (pid && unix.includes(`webview_devtools_remote_${pid}`)) break;
   }
@@ -199,6 +290,7 @@ async function launchAndroid() {
 
 async function main() {
   if (!fs.existsSync(E2E_APK)) throw new Error(`缺少联调 APK：${E2E_APK}`);
+  assertE2eTargetAndApk();
   await fsp.mkdir(RESULTS_DIR, { recursive: true });
   await fsp.mkdir(SHOTS_DIR, { recursive: true });
 
@@ -226,8 +318,13 @@ async function main() {
     console.log(`fake GitHub listening at ${REMOTE}`);
 
     // 准备 Windows 桌面端与全新 Android 设备
+    // 只安装 / 清理独立 E2E 包 cn.lanstock.app.e2e；正式包 cn.lanstock.app 不受影响。
     adb(['install', '-r', E2E_APK], { timeout: 240000 });
-    adb(['shell', 'pm', 'clear', 'cn.lanstock.app']);
+    const installedPath = adb(['shell', 'pm', 'path', E2E_PACKAGE]);
+    if (!installedPath.includes('package:')) {
+      throw new Error(`安装后未找到联调包 ${E2E_PACKAGE}（pm path 输出为空），已停止以免清理错误的包。`);
+    }
+    adb(pmClearArgs(E2E_PACKAGE));
     adb(['reverse', 'tcp:19555', 'tcp:19555']);
     electronApp = await electron.launch({
       args: ['.'],
@@ -253,6 +350,7 @@ async function main() {
     pageB.on('pageerror', (error) => console.log('ANDROID PAGEERROR', error.message));
     await waitForDemoOrEmpty(pageB);
     summary.android = {
+      package: E2E_PACKAGE,
       model: adb(['shell', 'getprop', 'ro.product.model']),
       release: adb(['shell', 'getprop', 'ro.build.version.release']),
       abi: adb(['shell', 'getprop', 'ro.product.cpu.abi'])
@@ -395,7 +493,7 @@ async function main() {
       await fsp.writeFile(path.join(RESULTS_DIR, 'cross-sync-summary.json'), JSON.stringify(summary, null, 2));
       await pageB.locator('.inventory-filters .filter-search input').fill('');
       await androidSession.browser.close().catch(() => {});
-      adb(['shell', 'am', 'force-stop', 'cn.lanstock.app']);
+      adb(['shell', 'am', 'force-stop', E2E_PACKAGE]);
       await new Promise((resolve) => setTimeout(resolve, 1200));
       androidSession = await launchAndroid();
       pageB = androidSession.page;
@@ -445,4 +543,4 @@ async function main() {
   }
 }
 
-await main();
+if (isMainModule()) await main();

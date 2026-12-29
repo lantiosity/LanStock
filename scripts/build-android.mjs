@@ -3,19 +3,26 @@
  *
  * 正式模式（默认）：
  *   node scripts/build-android.mjs
- *   生成 dist-android → cap sync → Gradle assembleRelease（R8 + 发布签名）
+ *   生成 dist-android → cap sync → Gradle assembleRelease（R8 + 发布签名，applicationId cn.lanstock.app）
  *   → release/<version>/android/LanStock-<version>-android-universal.apk + 清单与索引。
+ *   首次构建生成发布密钥时，随机口令仅通过环境变量交给 keytool（-storepass:env / -keypass:env），
+ *   不出现在命令行参数、日志或异常信息中。
+ *   `.env.android.local` 可保留 OAuth Client ID 覆盖（VITE_GITHUB_OAUTH_CLIENT_ID /
+ *   VITE_GITLAB_OAUTH_CLIENT_ID）；包含联调测试覆盖键（如 VITE_GIT_API_BASE_*）时拒绝正式构建。
  *
  * 跨端联调模式（仅用于自动化测试，产物不进入 release/）：
  *   node scripts/build-android.mjs --e2e
  *   临时开启 WebView 调试、允许本地明文 HTTP（adb reverse 19555）、把 Git 上游指向本机模拟服务，
- *   构建后把 APK 放到 build/android-e2e/lanstock-e2e-debug.apk，并恢复所有临时修改。
+ *   并使用独立 applicationId（cn.lanstock.app.e2e，Gradle 属性 -PlanstockE2e=true），
+ *   不会覆盖或清除已安装的正式版 LanStock；构建后把 APK 放到
+ *   build/android-e2e/lanstock-e2e-debug.apk，并恢复所有临时修改（含原有的 .env.android.local）。
  */
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PACKAGE_VERSION, RELEASE_DIR, registerReleaseArtifact } from './lib/release.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -27,20 +34,66 @@ const CAP_CLI = path.join(ROOT, 'node_modules', '@capacitor', 'cli', 'bin', 'cap
 const VITE_CLI = path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
 const PROPERTIES_FILE = path.join(ANDROID_DIR, 'keystore.properties');
 const KEYSTORE_DIR = path.join(ANDROID_DIR, 'keystore');
+const RELEASE_APPLICATION_ID = 'cn.lanstock.app';
+const E2E_APPLICATION_ID = 'cn.lanstock.app.e2e';
+const E2E_GRADLE_PROPERTY = 'lanstockE2e';
+/** 正式构建的 .env.android.local 仅允许这些 OAuth 公开 Client ID 覆盖键。 */
+const SAFE_LOCAL_ANDROID_ENV_KEYS = new Set(['VITE_GITHUB_OAUTH_CLIENT_ID', 'VITE_GITLAB_OAUTH_CLIENT_ID']);
+// keytool 支持 storepass/keypass 以及 importkeystore 的 src*/dest* 变体；
+// 这些参数的值可能是明文口令、口令文件路径或环境变量名，日志中都只显示 ***。
+const SECRET_FLAG_PATTERN = /^--?(?:(?:src|dest)?(?:store|key)pass)(?::(?:env|file|value))?$/i;
+const SECRET_INLINE_PATTERN = /^--?(?:(?:src|dest)?(?:store|key)pass)(?::(?:env|file|value))?=/i;
 
-const args = new Set(process.argv.slice(2));
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = fileURLToPath(import.meta.url);
+  return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
+const args = new Set(isMainModule() ? process.argv.slice(2) : []);
 const isE2e = args.has('--e2e');
 const skipWeb = args.has('--skip-web');
 const skipGradle = args.has('--skip-gradle');
-if (args.has('--help') || args.has('-h')) {
+if (isMainModule() && (args.has('--help') || args.has('-h'))) {
   console.log('用法: node scripts/build-android.mjs [--e2e] [--skip-web] [--skip-gradle]');
   process.exit(0);
 }
 
-function run(command, commandArgs, options = {}) {
-  console.log(`$ ${command} ${commandArgs.join(' ')}`);
+/** 对命令行参数做兜底脱敏：任何口令型参数在打印与异常信息中都只显示 ***。 */
+export function redactCommandArgs(commandArgs) {
+  const redacted = [];
+  let maskNext = false;
+  for (const rawArg of commandArgs) {
+    const arg = String(rawArg);
+    if (maskNext) {
+      redacted.push('***');
+      maskNext = false;
+      continue;
+    }
+    if (SECRET_FLAG_PATTERN.test(arg)) {
+      redacted.push(arg);
+      maskNext = true;
+      continue;
+    }
+    if (SECRET_INLINE_PATTERN.test(arg)) {
+      redacted.push(`${arg.slice(0, arg.indexOf('=') + 1)}***`);
+      continue;
+    }
+    redacted.push(arg);
+  }
+  return redacted;
+}
+
+/** 执行外部命令：日志与异常信息只输出经 redactCommandArgs 脱敏后的参数。 */
+export function run(command, commandArgs, options = {}) {
+  const printableArgs = redactCommandArgs(commandArgs);
+  console.log(`$ ${command} ${printableArgs.join(' ')}`);
   const result = spawnSync(command, commandArgs, { cwd: ROOT, stdio: 'inherit', ...options });
-  if (result.status !== 0) throw new Error(`命令失败（${result.status}）：${command} ${commandArgs.join(' ')}`);
+  if (result.error) {
+    throw new Error(`命令无法启动：${command} ${printableArgs.join(' ')}（${result.error.code ?? result.error.name}）`);
+  }
+  if (result.status !== 0) throw new Error(`命令失败（${result.status}）：${command} ${printableArgs.join(' ')}`);
 }
 
 function runBatOrExe(command, commandArgs, options = {}) {
@@ -53,10 +106,13 @@ function runBatOrExe(command, commandArgs, options = {}) {
 }
 
 function runGradle() {
+  const extraArgs = isE2e ? [`-P${E2E_GRADLE_PROPERTY}=true`] : [];
   if (process.platform === 'win32') {
-    run('cmd.exe', ['/d', '/s', '/c', 'gradlew.bat assembleRelease --console=plain'], { cwd: ANDROID_DIR });
+    run('cmd.exe', ['/d', '/s', '/c', ['gradlew.bat', 'assembleRelease', '--console=plain', ...extraArgs].join(' ')], {
+      cwd: ANDROID_DIR
+    });
   } else {
-    run('./gradlew', ['assembleRelease', '--console=plain'], { cwd: ANDROID_DIR });
+    run('./gradlew', ['assembleRelease', '--console=plain', ...extraArgs], { cwd: ANDROID_DIR });
   }
 }
 
@@ -74,72 +130,156 @@ function findTool(name) {
   return null;
 }
 
-function ensureKeystore() {
-  if (fs.existsSync(PROPERTIES_FILE)) {
-    const text = fs.readFileSync(PROPERTIES_FILE, 'utf8');
+/** 读取 APK 的 applicationId（使用 build-tools 的 aapt2；找不到工具时返回 null）。 */
+function readApkApplicationId(apkPath) {
+  const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
+  if (!sdk) return null;
+  const buildTools = path.join(sdk, 'build-tools');
+  if (!fs.existsSync(buildTools)) return null;
+  const versions = fs.readdirSync(buildTools).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  for (const version of versions) {
+    const candidate = path.join(buildTools, version, process.platform === 'win32' ? 'aapt2.exe' : 'aapt2');
+    if (!fs.existsSync(candidate)) continue;
+    const result = spawnSync(candidate, ['dump', 'badging', apkPath], { encoding: 'utf8', timeout: 60_000 });
+    if (result.status !== 0) continue;
+    const match = /package: name='([^']+)'/.exec(result.stdout ?? '');
+    if (match) return match[1];
+  }
+  return null;
+}
+
+function resolveKeytool() {
+  if (process.env.JAVA_HOME) {
+    const candidate = path.join(
+      process.env.JAVA_HOME,
+      'bin',
+      process.platform === 'win32' ? 'keytool.exe' : 'keytool'
+    );
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return 'keytool';
+}
+
+/**
+ * 校验 .env.android.local 的键是否允许用于正式构建：仅允许 OAuth Client ID 覆盖。
+ * 返回的问题列表只包含键名或行号，不包含配置值，避免日志泄露。
+ */
+export function validateLocalAndroidEnv(text) {
+  const problems = [];
+  const lines = String(text ?? '').split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const trimmed = lines[index].trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(trimmed);
+    if (!match) {
+      problems.push(`第 ${index + 1} 行不是有效的 KEY=VALUE 配置`);
+      continue;
+    }
+    const key = match[1];
+    if (!SAFE_LOCAL_ANDROID_ENV_KEYS.has(key)) problems.push(key);
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+export function assertSafeLocalAndroidEnv(envFile = ENV_LOCAL) {
+  if (!fs.existsSync(envFile)) return;
+  const { ok, problems } = validateLocalAndroidEnv(fs.readFileSync(envFile, 'utf8'));
+  if (!ok) {
+    throw new Error(
+      `.env.android.local 仅允许正式构建的 OAuth 覆盖键（${[...SAFE_LOCAL_ANDROID_ENV_KEYS].join(' / ')}）；` +
+        `检测到不允许的配置：${problems.join('、')}。联调测试上游地址等覆盖请使用 pnpm run build:android:e2e（自动临时覆盖并在结束后恢复）。`
+    );
+  }
+}
+
+export function ensureKeystore(options = {}) {
+  const androidDir = options.androidDir ?? ANDROID_DIR;
+  const propertiesFile = options.propertiesFile ?? path.join(androidDir, 'keystore.properties');
+  const keystoreDir = options.keystoreDir ?? path.join(androidDir, 'keystore');
+  const runCommand = options.runCommand ?? run;
+  const keytool = options.keytool ?? resolveKeytool();
+  if (fs.existsSync(propertiesFile)) {
+    const text = fs.readFileSync(propertiesFile, 'utf8');
     const storeMatch = text.match(/^storeFile=(.+)$/m);
-    if (!storeMatch || !fs.existsSync(path.join(ANDROID_DIR, storeMatch[1].trim()))) {
+    if (!storeMatch || !fs.existsSync(path.join(androidDir, storeMatch[1].trim()))) {
       throw new Error('android/keystore.properties 存在但密钥文件缺失，请恢复密钥或删除该文件后重新生成。');
     }
     return;
   }
-  fs.mkdirSync(KEYSTORE_DIR, { recursive: true });
+  fs.mkdirSync(keystoreDir, { recursive: true });
   const password = crypto.randomBytes(18).toString('hex');
-  const keytool =
-    process.platform === 'win32' && process.env.JAVA_HOME
-      ? path.join(process.env.JAVA_HOME, 'bin', 'keytool.exe')
-      : 'keytool';
-  const keystorePath = path.join(KEYSTORE_DIR, 'lanstock-release.jks');
-  run(keytool, [
-    '-genkeypair',
-    '-keystore',
-    keystorePath,
-    '-storetype',
-    'PKCS12',
-    '-alias',
-    'lanstock',
-    '-keyalg',
-    'RSA',
-    '-keysize',
-    '2048',
-    '-validity',
-    '10000',
-    '-storepass',
-    password,
-    '-keypass',
-    password,
-    '-dname',
-    'CN=LanStock, OU=LanStock, O=LanStock, L=Local, ST=Local, C=CN'
-  ]);
-  fs.writeFileSync(
-    PROPERTIES_FILE,
-    `storeFile=keystore/lanstock-release.jks\nstorePassword=${password}\nkeyAlias=lanstock\nkeyPassword=${password}\n`,
-    'ascii'
+  const keystorePath = path.join(keystoreDir, 'lanstock-release.jks');
+  // 口令仅通过子进程环境变量传递：不出现在命令行参数中，因此不会进入 run() 的日志或异常。
+  const env = {
+    ...process.env,
+    LANSTOCK_KS_PASS: password,
+    LANSTOCK_KEY_PASS: password
+  };
+  runCommand(
+    keytool,
+    [
+      '-genkeypair',
+      '-keystore',
+      keystorePath,
+      '-storetype',
+      'PKCS12',
+      '-alias',
+      'lanstock',
+      '-keyalg',
+      'RSA',
+      '-keysize',
+      '2048',
+      '-validity',
+      '10000',
+      '-storepass:env',
+      'LANSTOCK_KS_PASS',
+      '-keypass:env',
+      'LANSTOCK_KEY_PASS',
+      '-dname',
+      'CN=LanStock, OU=LanStock, O=LanStock, L=Local, ST=Local, C=CN'
+    ],
+    { env }
   );
+  fs.writeFileSync(
+    propertiesFile,
+    `storeFile=keystore/lanstock-release.jks\nstorePassword=${password}\nkeyAlias=lanstock\nkeyPassword=${password}\n`,
+    { encoding: 'ascii', mode: 0o600 }
+  );
+  try {
+    // Windows 的 chmod 只映射只读位，尽力而为；类 Unix 上限制为仅当前用户可读写。
+    fs.chmodSync(propertiesFile, 0o600);
+  } catch {
+    // 忽略不支持 chmod 的平台错误。
+  }
   console.log('已生成 Android 发布签名密钥：android/keystore/lanstock-release.jks（请备份，勿公开）');
 }
 
-function assertReleaseHardening() {
-  const config = JSON.parse(fs.readFileSync(CAP_CONFIG, 'utf8'));
+export function assertReleaseHardening(options = {}) {
+  const capConfig = options.capConfig ?? CAP_CONFIG;
+  const manifestPath = options.manifest ?? MANIFEST;
+  const envLocal = options.envLocal ?? ENV_LOCAL;
+  const checkLocalEnv = options.checkLocalEnv ?? true;
+  const config = JSON.parse(fs.readFileSync(capConfig, 'utf8'));
   if (config.android?.webContentsDebuggingEnabled === true) {
     throw new Error('capacitor.config.json 仍开启 WebView 调试，不能构建正式发布包。');
   }
-  const manifest = fs.readFileSync(MANIFEST, 'utf8');
+  const manifest = fs.readFileSync(manifestPath, 'utf8');
   if (/android:usesCleartextTraffic="true"/.test(manifest)) {
     throw new Error('AndroidManifest.xml 仍允许明文流量（usesCleartextTraffic=true），不能构建正式发布包。');
   }
-  if (fs.existsSync(ENV_LOCAL)) {
-    throw new Error('.env.android.local 仍存在（可能指向本地测试上游），请移除后再构建正式发布包。');
-  }
+  if (checkLocalEnv) assertSafeLocalAndroidEnv(envLocal);
 }
 
 async function main() {
   if (!fs.existsSync(ANDROID_DIR)) throw new Error('缺少 android/ 工程，请先运行 pnpm exec cap add android。');
-  assertReleaseHardening();
+  assertReleaseHardening({ checkLocalEnv: !isE2e });
   ensureKeystore();
 
   const originalConfig = await fsp.readFile(CAP_CONFIG, 'utf8');
   const originalManifest = await fsp.readFile(MANIFEST, 'utf8');
+  // 联调构建可能覆盖 .env.android.local；若原本存在（例如用户配置了 OAuth Client ID），结束后恢复原内容。
+  const originalEnvLocal = isE2e && fs.existsSync(ENV_LOCAL) ? await fsp.readFile(ENV_LOCAL, 'utf8') : null;
+  let restoreFailure = null;
   try {
     if (isE2e) {
       const config = JSON.parse(originalConfig);
@@ -159,8 +299,8 @@ async function main() {
           'utf8'
         );
       }
-      await fsp.writeFile(ENV_LOCAL, 'VITE_GIT_API_BASE_GITHUB=http://127.0.0.1:19555\n', 'ascii');
-      console.log('已应用联调测试配置（WebView 调试、明文 localhost、本地模拟 Git 上游）。');
+      await fsp.writeFile(ENV_LOCAL, 'VITE_GIT_API_BASE_GITHUB=http://127.0.0.1:19555\n', 'utf8');
+      console.log('已应用联调测试配置（WebView 调试、明文 localhost、本地模拟 Git 上游、独立 applicationId）。');
     }
 
     if (!skipWeb) {
@@ -173,12 +313,22 @@ async function main() {
     const builtApk = path.join(ANDROID_DIR, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
     if (!fs.existsSync(builtApk)) throw new Error(`Gradle 未生成 APK：${builtApk}`);
 
+    const expectedApplicationId = isE2e ? E2E_APPLICATION_ID : RELEASE_APPLICATION_ID;
+    const actualApplicationId = readApkApplicationId(builtApk);
+    if (actualApplicationId === null) {
+      console.warn(`未找到 aapt2，跳过 APK applicationId 校验（预期 ${expectedApplicationId}）。`);
+    } else if (actualApplicationId !== expectedApplicationId) {
+      throw new Error(`APK applicationId 异常：预期 ${expectedApplicationId}，实际 ${actualApplicationId}`);
+    } else {
+      console.log(`APK applicationId 校验通过：${actualApplicationId}`);
+    }
+
     if (isE2e) {
       const outDir = path.join(ROOT, 'build', 'android-e2e');
       await fsp.mkdir(outDir, { recursive: true });
       const target = path.join(outDir, 'lanstock-e2e-debug.apk');
       await fsp.copyFile(builtApk, target);
-      console.log(`联调测试 APK 已生成：${target}（非发布版本，不要分发）`);
+      console.log(`联调测试 APK 已生成：${target}（非发布版本，不要分发；applicationId=${E2E_APPLICATION_ID}）`);
     } else {
       await fsp.mkdir(path.join(RELEASE_DIR, 'android'), { recursive: true });
       const target = path.join(RELEASE_DIR, 'android', `LanStock-${PACKAGE_VERSION}-android-universal.apk`);
@@ -208,11 +358,23 @@ async function main() {
       }
     }
   } finally {
-    await fsp.writeFile(CAP_CONFIG, originalConfig, 'utf8');
-    await fsp.writeFile(MANIFEST, originalManifest, 'utf8');
-    if (isE2e) await fsp.rm(ENV_LOCAL, { force: true });
+    const restores = [
+      fsp.writeFile(CAP_CONFIG, originalConfig, 'utf8'),
+      fsp.writeFile(MANIFEST, originalManifest, 'utf8')
+    ];
+    if (isE2e) {
+      restores.push(
+        originalEnvLocal !== null
+          ? fsp.writeFile(ENV_LOCAL, originalEnvLocal, 'utf8')
+          : fsp.rm(ENV_LOCAL, { force: true })
+      );
+    }
+    const results = await Promise.allSettled(restores);
+    // 原文件恢复失败先记录，在 finally 之外抛出，避免覆盖 try 中的原始构建错误。
+    restoreFailure = results.find((result) => result.status === 'rejected') ?? null;
   }
+  if (restoreFailure) throw restoreFailure.reason;
   console.log(isE2e ? 'Android 联调测试包构建完成。' : 'Android 正式发布包构建完成。');
 }
 
-await main();
+if (isMainModule()) await main();

@@ -12,13 +12,19 @@ def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
 def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+// 联调测试包使用独立 applicationId（cn.lanstock.app.e2e），与正式包隔离，
+// 避免联调脚本的 pm clear / 覆盖安装影响已安装的正式版 LanStock 数据。
+// 通过 Gradle 属性 -P lanstockE2e=true 启用；正式构建默认仍为 cn.lanstock.app。
+def lanstockE2eBuild = (project.findProperty("lanstockE2e") ?: "false").toString().toBoolean()
+def lanstockApplicationId = lanstockE2eBuild ? "cn.lanstock.app.e2e" : "cn.lanstock.app"
 
 android {
     namespace = "cn.lanstock.app"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "cn.lanstock.app"
+        applicationId lanstockApplicationId
         minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 8
         versionName "0.2.0-alpha.3"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
