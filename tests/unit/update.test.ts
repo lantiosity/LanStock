@@ -8,7 +8,10 @@ import {
   compareUpdateVersions,
   findUpdateChecksumSources,
   getUpdateAssetSources,
+  isTrustedGiteeAssetUrl,
+  isTrustedGithubAssetUrl,
   isPrereleaseVersion,
+  isTrustedUpdateSourceUrl,
   normalizeElectronVersion,
   parseSha256Sums,
   parseUpdateVersion,
@@ -526,7 +529,7 @@ describe('下载源测速', () => {
     return { id, label: id, url, kind };
   }
 
-  it('并发 Range 测速，按耗时排序并保留失败 / 被中止来源作为回退', async () => {
+  it('并发 Range 测速，按耗时排序；宽限期未返回来源排在确认失败之前并保留为回退', async () => {
     const sources = [
       source('slow', 'https://slow.example/file'),
       source('fast', 'https://fast.example/file', 'github'),
@@ -547,7 +550,8 @@ describe('下载源测速', () => {
           );
         });
       }
-      const delay = url.includes('fast') ? 5 : 30;
+      // 拉开快慢源差距，避免并行测试负载下 5ms / 30ms 的调度抖动导致排序翻转。
+      const delay = url.includes('fast') ? 5 : 80;
       await new Promise((resolve) => setTimeout(resolve, delay));
       return new Response(new Uint8Array(1024), { status: 206 });
     });
@@ -556,7 +560,8 @@ describe('下载源测速', () => {
       sampleBytes: 1024,
       timeoutMs: 1000
     });
-    expect(ordered.map((item) => item.id)).toEqual(['fast', 'slow', 'bad', 'hung']);
+    // fast / slow 已确认可达；hung 只是宽限期结束时尚未返回（仍值得先尝试）；bad 已确认失败（排最后兜底）。
+    expect(ordered.map((item) => item.id)).toEqual(['fast', 'slow', 'hung', 'bad']);
     expect(calls.map((call) => call.range)).toEqual([
       'bytes=0-1023',
       'bytes=0-1023',
@@ -578,7 +583,8 @@ describe('下载源测速', () => {
     const fetchImpl: UpdateFetchLike = vi.fn(async (url, init) => {
       const headers = new Headers(init?.headers);
       calls.push({ method: init?.method, range: headers.get('range') ?? undefined });
-      await new Promise((resolve) => setTimeout(resolve, url.includes('fast') ? 5 : 20));
+      // HEAD 测速断言同样需要稳定的快慢差距，避免 CI 并行负载导致 5ms / 20ms 翻转。
+      await new Promise((resolve) => setTimeout(resolve, url.includes('fast') ? 5 : 100));
       return new Response(null, { status: 200, headers: { 'content-length': '11854601' } });
     });
     const ordered = await probeUpdateSources(sources, fetchImpl, {
@@ -591,6 +597,172 @@ describe('下载源测速', () => {
       { method: 'HEAD', range: undefined },
       { method: 'HEAD', range: undefined }
     ]);
+  });
+});
+
+describe('更新源地址与发布链接校验', () => {
+  const name = 'LanStock-0.3.0-android-universal.apk';
+  const githubAsset = `https://github.com/lantiosity/LanStock/releases/download/v0.3.0/${name}`;
+  const giteeAsset = `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/${name}`;
+  const mirrorPrefix = UPDATE_GITHUB_MIRROR_PREFIXES[0];
+
+  it('合法 GitHub / Gitee / 镜像地址继续通过校验', () => {
+    expect(isTrustedGithubAssetUrl(githubAsset)).toBe(true);
+    expect(isTrustedGiteeAssetUrl(giteeAsset)).toBe(true);
+    expect(isTrustedUpdateSourceUrl(githubAsset)).toBe(true);
+    expect(isTrustedUpdateSourceUrl(giteeAsset)).toBe(true);
+    for (const prefix of UPDATE_GITHUB_MIRROR_PREFIXES) {
+      expect(isTrustedUpdateSourceUrl(`${prefix}${githubAsset}`)).toBe(true);
+    }
+    // Gitee 附件地址（attach_files）仍被接受。
+    expect(isTrustedGiteeAssetUrl('https://gitee.com/ytisoitnal/lanstock/attach_files/123/download/a.apk')).toBe(true);
+  });
+
+  it('拒绝路径穿越、编码绕过与反斜杠（官方资产与镜像内嵌官方地址）', () => {
+    const githubTraversal = [
+      'https://github.com/lantiosity/LanStock/releases/download/../../evil/releases/download/v0.3.0/a.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/%2e%2e/%2e%2e/evil/a.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/%2E%2E/%2E%2E/evil/a.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/%252e%252e/%252e%252e/evil/a.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/..%2f..%2fevil.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/v0.3.0%5c..%5c..%5cevil.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/%2e/file.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/../v0.3.0/evil.apk',
+      'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/..\\..\\evil.apk'
+    ];
+    for (const url of githubTraversal) {
+      expect(isTrustedGithubAssetUrl(url), url).toBe(false);
+      expect(isTrustedUpdateSourceUrl(url), url).toBe(false);
+      expect(isTrustedUpdateSourceUrl(`${mirrorPrefix}${url}`), `mirror:${url}`).toBe(false);
+    }
+
+    const giteeTraversal = [
+      'https://gitee.com/ytisoitnal/lanstock/releases/download/../../evil/a.apk',
+      'https://gitee.com/ytisoitnal/lanstock/releases/download/%2e%2e/%2e%2e/evil/a.apk',
+      'https://gitee.com/ytisoitnal/lanstock/releases/download/%252e%252e/evil/a.apk',
+      'https://gitee.com/ytisoitnal/lanstock/attach_files/%2e%2e/%2e%2e/evil/a.apk',
+      'https://gitee.com/ytisoitnal/lanstock/attach_files/..%5c..%5cevil.apk',
+      'https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/..\\..\\evil.apk'
+    ];
+    for (const url of giteeTraversal) {
+      expect(isTrustedGiteeAssetUrl(url), url).toBe(false);
+      expect(isTrustedUpdateSourceUrl(url), url).toBe(false);
+    }
+  });
+
+  it('拒绝非官方主机、非 https 协议、伪装镜像主机与缺少资产路径的地址', () => {
+    const rejected = [
+      `http://github.com/lantiosity/LanStock/releases/download/v0.3.0/${name}`,
+      `https://evil.example/lantiosity/LanStock/releases/download/v0.3.0/${name}`,
+      `https://github.com.evil.example/lantiosity/LanStock/releases/download/v0.3.0/${name}`,
+      `https://github.com/other/repo/releases/download/v0.3.0/${name}`,
+      `https://github.com/lantiosity/LanStock/releases/download/`,
+      `https://gitee.com/other/repo/releases/download/v0.3.0/${name}`,
+      `${mirrorPrefix}https://github.com/other/repo/releases/download/v0.3.0/${name}`,
+      `${mirrorPrefix}https://github.com.evil.example/lantiosity/LanStock/releases/download/v0.3.0/${name}`,
+      `https://gh-proxy.com.evil.example/${githubAsset}`,
+      `https://gh-proxy.com@evil.example/${githubAsset}`,
+      `javascript:alert(1)`
+    ];
+    for (const url of rejected) {
+      expect(isTrustedUpdateSourceUrl(url), url).toBe(false);
+    }
+  });
+
+  it('恶意 browser_download_url 资产不会被选中，sources 中的穿越地址被过滤', () => {
+    const evilAssets = [
+      {
+        name,
+        size: 100,
+        browser_download_url:
+          'https://github.com/lantiosity/LanStock/releases/download/../../evil/releases/download/v0.3.0/a.apk',
+        digest: `sha256:${'c'.repeat(64)}`
+      },
+      {
+        name,
+        size: 100,
+        browser_download_url: 'https://github.com/lantiosity/LanStock/releases/download/%2e%2e/%2e%2e/evil/a.apk'
+      }
+    ];
+    expect(
+      selectUpdateRelease([releaseFor('0.3.0', { assets: evilAssets })], '0.2.0-alpha.2', 'android', 'universal')
+    ).toBeNull();
+
+    const mixed: AppUpdateAsset = {
+      name,
+      url: githubAsset,
+      size: 100,
+      sha256: 'a'.repeat(64),
+      sources: [
+        {
+          id: 'traversal',
+          label: 'Traversal',
+          url: 'https://github.com/lantiosity/LanStock/releases/download/%2e%2e/%2e%2e/evil/a.apk',
+          kind: 'github'
+        },
+        {
+          id: 'mirror-traversal',
+          label: 'Mirror traversal',
+          url: `${mirrorPrefix}https://github.com/lantiosity/LanStock/releases/download/../../evil/a.apk`,
+          kind: 'github-mirror'
+        },
+        { id: 'gitee', label: 'Gitee', url: giteeAsset, kind: 'gitee' }
+      ]
+    };
+    expect(getUpdateAssetSources(mixed)).toEqual([{ id: 'gitee', label: 'Gitee', url: giteeAsset, kind: 'gitee' }]);
+    expect(
+      getUpdateAssetSources({ name, url: mixed.sources![0]!.url, size: 100, sha256: 'a'.repeat(64), sources: [] })
+    ).toEqual([]);
+  });
+
+  it('发布链接 html_url 仅保留本仓库官方 GitHub / Gitee 地址，其余回退到本仓库 tag 地址', () => {
+    const githubTag = 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0';
+    const giteeTag = 'https://gitee.com/ytisoitnal/lanstock/releases/tag/v0.3.0';
+    const githubHtml = (html_url: unknown): string | undefined => {
+      const payload = releaseFor('0.3.0');
+      payload.html_url = html_url;
+      return selectUpdateRelease([payload], '0.2.0-alpha.2', 'android', 'universal')?.htmlUrl;
+    };
+
+    expect(githubHtml(githubTag)).toBe(githubTag);
+    expect(githubHtml(` ${githubTag} `)).toBe(githubTag);
+    for (const evil of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'https://evil.example/lantiosity/LanStock/releases/tag/v0.3.0',
+      'https://github.com.evil.example/lantiosity/LanStock/releases/tag/v0.3.0',
+      'https://github.com/other/repo/releases/tag/v0.3.0',
+      'http://github.com/lantiosity/LanStock/releases/tag/v0.3.0',
+      'https://gitee.com/ytisoitnal/lanstock/releases/tag/v0.3.0',
+      '//github.com/lantiosity/LanStock/releases/tag/v0.3.0',
+      undefined,
+      null,
+      42
+    ]) {
+      expect(githubHtml(evil), String(evil)).toBe(githubTag);
+    }
+
+    const giteeHtml = (html_url: unknown): string | undefined => {
+      const payload = giteeReleaseFor('0.3.0');
+      payload.html_url = html_url;
+      return selectUpdateReleaseFromChannels(
+        { gitee: [payload] },
+        '0.2.0-alpha.2',
+        'android',
+        'universal'
+      )?.htmlUrl;
+    };
+    expect(giteeHtml(giteeTag)).toBe(giteeTag);
+    for (const evil of [
+      'javascript:alert(1)',
+      'https://evil.example/ytisoitnal/lanstock/releases/tag/v0.3.0',
+      githubTag,
+      'https://gitee.com/other/repo/releases/tag/v0.3.0',
+      'http://gitee.com/ytisoitnal/lanstock/releases/tag/v0.3.0',
+      ''
+    ]) {
+      expect(giteeHtml(evil), String(evil)).toBe(giteeTag);
+    }
   });
 });
 
@@ -728,6 +900,85 @@ describe('自动更新控制器', () => {
       progress: 0,
       error: '更新包校验失败（SHA-256 不匹配），已删除下载文件'
     });
+  });
+
+  it('下载失败进入 error 后可直接重试下载，无需重新检查更新；重试会生成新的中止信号', async () => {
+    const attempts: AbortSignal[] = [];
+    let call = 0;
+    const download = vi.fn(
+      async (
+        _asset: AppUpdateAsset,
+        _release: AppUpdateRelease,
+        onProgress: (received: number, total: number) => void,
+        signal: AbortSignal
+      ) => {
+        call += 1;
+        attempts.push(signal);
+        if (call === 1) throw new Error('网络中断，下载失败');
+        onProgress(50, 100);
+        onProgress(100, 100);
+      }
+    );
+    const install = vi.fn(async () => ({ message: '已打开系统安装程序，请按提示确认安装。' }));
+    const adapter: UpdateAdapter = { installSupported: true, download, install };
+    const controller = makeController(adapter);
+
+    await controller.check();
+    expect((await controller.download()).phase).toBe('downloading');
+    await tick();
+    expect(controller.getStatus()).toMatchObject({
+      phase: 'error',
+      progress: 0,
+      message: '更新包下载失败',
+      error: '网络中断，下载失败'
+    });
+    // error 状态仍保留 update / asset，可直接重试（check 调用次数保持为 1）。
+    expect(controller.getStatus().update?.asset?.sha256).toBe('a'.repeat(64));
+
+    const retry = await controller.download();
+    expect(retry.phase).toBe('downloading');
+    expect(retry.error).toBe('');
+    expect(retry.message).toContain('正在下载 v0.2.0');
+    await tick();
+    expect(controller.getStatus()).toMatchObject({ phase: 'ready', progress: 100, error: '' });
+    expect(download).toHaveBeenCalledTimes(2);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).not.toBe(attempts[1]);
+    expect(attempts[0]!.aborted).toBe(true);
+    expect(attempts[1]!.aborted).toBe(false);
+
+    // 已就绪状态下再次 download 不会重新开始下载（ready 守卫保留）。
+    expect((await controller.download()).phase).toBe('ready');
+    expect(download).toHaveBeenCalledTimes(2);
+  });
+
+  it('error 状态下没有可用 update / 校验值时不会启动下载', async () => {
+    const download = vi.fn(async () => undefined);
+    const adapter: UpdateAdapter = { installSupported: true, download, install: vi.fn() };
+    // 检查失败（无 update）后 download 保持 error，不触发适配器。
+    const noUpdate = makeController(adapter, async () => new Response('forbidden', { status: 403 }));
+    await noUpdate.check();
+    expect((await noUpdate.download()).phase).toBe('error');
+    expect(download).not.toHaveBeenCalled();
+
+    // 缺少 SHA-256 时即使处于 error 也仍拒绝下载。
+    const payload = releaseFor('0.2.1', {
+      assets: [
+        {
+          name: 'LanStock-0.2.1-android-universal.apk',
+          size: 100,
+          browser_download_url:
+            'https://github.com/lantiosity/LanStock/releases/download/v0.2.1/LanStock-0.2.1-android-universal.apk'
+        }
+      ]
+    });
+    const noDigest = makeController(adapter, async () => new Response(JSON.stringify([payload]), { status: 200 }));
+    await noDigest.check();
+    expect((await noDigest.download()).error).toContain('缺少 SHA-256 校验值');
+    const afterFailure = await noDigest.download();
+    expect(afterFailure.phase).toBe('error');
+    expect(afterFailure.error).toContain('缺少 SHA-256 校验值');
+    expect(download).not.toHaveBeenCalled();
   });
 
   it('无更新、HTTP 错误、网络异常与缺少校验值均给出明确状态', async () => {

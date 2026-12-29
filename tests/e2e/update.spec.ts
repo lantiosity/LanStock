@@ -64,14 +64,25 @@ function statusBody(
   };
 }
 
-async function mockDesktopUpdate(page: Page) {
+type UpdateMockOptions = {
+  platform?: 'windows' | 'android';
+  /** 设置后安装接口返回服务端真实失败形态：phase 保持 ready，仅设置 error 字段。 */
+  installFailure?: string;
+  /** 前若干次下载请求返回失败（phase=error，update 保留），用于验证直接重试下载。 */
+  failDownloads?: number;
+};
+
+async function mockDesktopUpdate(page: Page, options: UpdateMockOptions = {}) {
+  const platform = options.platform ?? 'windows';
   let phase = 'idle';
   let progress = 0;
   let pollCount = 0;
   let checkCalls = 0;
   let downloadCalls = 0;
   let installCalls = 0;
-  const current = () => statusBody(phase, { progress });
+  let failuresRemaining = options.failDownloads ?? 0;
+  const current = (overrides: Record<string, unknown> = {}) =>
+    statusBody(phase, { platform, progress, ...overrides });
   await page.route('**/api/update/status', (route) => {
     if (phase === 'downloading') {
       pollCount += 1;
@@ -87,10 +98,24 @@ async function mockDesktopUpdate(page: Page) {
   await page.route('**/api/update/check', (route) => {
     checkCalls += 1;
     phase = 'available';
+    progress = 0;
     return fulfillJson(route, current());
   });
   await page.route('**/api/update/download', (route) => {
     downloadCalls += 1;
+    if (failuresRemaining > 0) {
+      failuresRemaining -= 1;
+      phase = 'error';
+      progress = 0;
+      return fulfillJson(
+        route,
+        current({
+          update: UPDATE,
+          message: '更新包下载失败',
+          error: '模拟网络中断，请稍后重试'
+        })
+      );
+    }
     phase = 'downloading';
     progress = 35;
     pollCount = 0;
@@ -99,7 +124,19 @@ async function mockDesktopUpdate(page: Page) {
   await page.route('**/api/update/install', (route) => {
     installCalls += 1;
     phase = 'ready';
-    return fulfillJson(route, statusBody('ready', { message: '正在退出并应用 v0.3.0 更新…' }));
+    progress = 100;
+    if (options.installFailure) {
+      // 与服务端 install() 失败分支一致：保持 ready 便于重试，通过 error 字段标明失败。
+      return fulfillJson(
+        route,
+        current({
+          update: UPDATE,
+          message: '安装更新失败，请重试',
+          error: options.installFailure
+        })
+      );
+    }
+    return fulfillJson(route, current({ message: '正在退出并应用 v0.3.0 更新…' }));
   });
   return {
     counts: () => ({ checkCalls, downloadCalls, installCalls })
@@ -182,5 +219,61 @@ test.describe('软件自动更新', () => {
     await card.getByRole('switch', { name: '自动检查并下载更新' }).click();
     await expect(card.getByRole('switch', { name: '自动检查并下载更新' })).toHaveAttribute('aria-checked', 'true');
     expect(await page.evaluate(() => localStorage.getItem('lanstock.update.auto.v1'))).toBe('1');
+  });
+
+  test('Android 安装失败时提示错误，不误报系统安装程序已启动', async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('lanstock.update.auto.v1', '0');
+    });
+    const mock = await mockDesktopUpdate(page, {
+      platform: 'android',
+      installFailure: '无法打开系统安装程序，请检查安装权限后重试'
+    });
+    await page.goto('/settings');
+    const card = page.locator('#software-update');
+    await expect(card).toContainText('Android 应用');
+    await expect(card.getByRole('button', { name: '检查更新' })).toBeVisible();
+
+    await card.getByRole('button', { name: '检查更新' }).click();
+    await expect(card).toContainText('发现新版本 v0.3.0');
+    await card.getByRole('button', { name: '下载更新' }).click();
+    await expect(card).toContainText('已就绪', { timeout: 15_000 });
+    await expect(card.getByRole('button', { name: '打开安装程序' })).toBeVisible();
+
+    await card.getByRole('button', { name: '打开安装程序' }).click();
+    const modal = page.locator('.modal-content');
+    await expect(modal).toContainText('安装 LanStock 0.3.0？');
+    await modal.getByRole('button', { name: '打开安装程序' }).click();
+    await expect.poll(() => mock.counts().installCalls).toBe(1);
+
+    await expect(page.locator('.toast-title', { hasText: '安装更新失败' })).toBeVisible();
+    await expect(page.locator('.toast-title', { hasText: '系统安装程序已启动' })).toHaveCount(0);
+    await expect(card).toContainText('无法打开系统安装程序，请检查安装权限后重试');
+    await expect(card).toContainText('安装更新失败，请重试');
+    // 服务端保持 ready，用户可在修正权限 / 锁定问题后再次点击安装。
+    await expect(card.getByRole('button', { name: '打开安装程序' })).toBeVisible();
+  });
+
+  test('下载失败进入错误状态后可直接重试下载，无需重新检查更新', async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('lanstock.update.auto.v1', '0');
+    });
+    const mock = await mockDesktopUpdate(page, { failDownloads: 1 });
+    await page.goto('/settings');
+    const card = page.locator('#software-update');
+    await expect(card.getByRole('button', { name: '检查更新' })).toBeVisible();
+
+    await card.getByRole('button', { name: '检查更新' }).click();
+    await expect(card).toContainText('发现新版本 v0.3.0');
+    await card.getByRole('button', { name: '下载更新' }).click();
+    await expect(page.locator('.toast-title', { hasText: '下载更新失败' })).toBeVisible();
+    await expect(card).toContainText('模拟网络中断，请稍后重试');
+    await expect(card.getByRole('button', { name: '重试下载' })).toBeVisible();
+    expect(mock.counts()).toEqual({ checkCalls: 1, downloadCalls: 1, installCalls: 0 });
+
+    await card.getByRole('button', { name: '重试下载' }).click();
+    await expect(card).toContainText('已就绪', { timeout: 15_000 });
+    await expect(card.getByRole('button', { name: '重启并更新' })).toBeVisible();
+    expect(mock.counts()).toEqual({ checkCalls: 1, downloadCalls: 2, installCalls: 0 });
   });
 });

@@ -145,25 +145,95 @@ function archiveSuffixes(
   return matchers;
 }
 
+function isTrustedHttpsOrigin(url: URL, hostname: string): boolean {
+  return (
+    url.protocol === 'https:' &&
+    url.hostname.toLowerCase() === hostname &&
+    !url.username &&
+    !url.password &&
+    !url.port
+  );
+}
+
+/**
+ * 提取 URL 中未经 WHATWG URL 规范化的原始 path（不含 query / fragment）。
+ * `new URL()` 会折叠 `.` / `..` 与 `%2e%2e` 片段，仅检查规范化后的 pathname 会丢失原始穿越信息，
+ * 因此安全校验必须回到原始字符串。
+ */
+function rawUrlPathOf(value: string): string {
+  const schemeEnd = value.indexOf('://');
+  if (schemeEnd < 0) return '';
+  const rest = value.slice(schemeEnd + 3);
+  const start = rest.search(/[/?#]/);
+  if (start < 0 || rest[start] !== '/') return '';
+  const pathPart = rest.slice(start);
+  const end = pathPart.search(/[?#]/);
+  return end < 0 ? pathPart : pathPart.slice(0, end);
+}
+
+/**
+ * 判断 URL 是否包含路径穿越或编码绕过：
+ * - 反斜杠（WHATWG URL 会把 https URL 中的 `\` 当作 `/`）；
+ * - 原始 `.` / `..` 片段；
+ * - 百分号编码（含多层编码）后的 `.` / `..`、`/`、`\`；
+ * - 无法完整解码的百分号序列按不可信处理。
+ */
+function hasUnsafeUrlPath(value: string): boolean {
+  if (value.includes('\\')) return true;
+  let current = rawUrlPathOf(value);
+  if (!current) return false;
+  for (let round = 0; round < 4; round += 1) {
+    for (const segment of current.split('/')) {
+      if (!segment) continue;
+      if (segment === '.' || segment === '..') return true;
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        return true;
+      }
+      if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) return true;
+    }
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return true;
+    }
+    if (next === current) return false;
+    current = next;
+  }
+  // 经过多层编码仍未稳定，按可疑地址拒绝。
+  return true;
+}
+
+/** 仅接受 GitHub 官方仓库 Release 资产地址（规范化 path 必须位于 releases/download 下）。 */
 export function isTrustedGithubAssetUrl(value: string): boolean {
-  if (typeof value !== 'string' || !value.startsWith(UPDATE_DOWNLOAD_PREFIX)) return false;
+  if (typeof value !== 'string' || !value || value.includes('\\')) return false;
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && url.hostname.toLowerCase() === 'github.com' && !url.username && !url.password;
+    if (!isTrustedHttpsOrigin(url, 'github.com') || hasUnsafeUrlPath(value)) return false;
+    const prefix = `/${UPDATE_REPOSITORY}/releases/download/`.toLowerCase();
+    const pathname = url.pathname.toLowerCase();
+    return pathname.startsWith(prefix) && pathname.length > prefix.length;
   } catch {
     return false;
   }
 }
 
+/** 仅接受 Gitee 官方仓库 Release 下载或附件地址。 */
 export function isTrustedGiteeAssetUrl(value: string): boolean {
-  if (typeof value !== 'string' || !value.startsWith('https://gitee.com/')) return false;
+  if (typeof value !== 'string' || !value || value.includes('\\')) return false;
   try {
     const url = new URL(value);
-    if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'gitee.com' || url.username || url.password) return false;
-    const path = url.pathname.toLowerCase();
+    if (!isTrustedHttpsOrigin(url, 'gitee.com') || hasUnsafeUrlPath(value)) return false;
+    const base = `/${UPDATE_GITEE_REPOSITORY}/`.toLowerCase();
+    const download = `${base}releases/download/`;
+    const attach = `${base}attach_files/`;
+    const pathname = url.pathname.toLowerCase();
     return (
-      path.startsWith(`/${UPDATE_GITEE_REPOSITORY}/releases/download/`) ||
-      path.startsWith(`/${UPDATE_GITEE_REPOSITORY}/attach_files/`)
+      (pathname.startsWith(download) && pathname.length > download.length) ||
+      (pathname.startsWith(attach) && pathname.length > attach.length)
     );
   } catch {
     return false;
@@ -178,8 +248,39 @@ function mirrorHostOf(prefix: string): string {
   }
 }
 
+/**
+ * 返回匹配的镜像前缀；镜像地址中内嵌的官方 GitHub 地址按与官方地址相同的规则校验
+ * （含路径穿越 / 编码绕过），并复核镜像主机与协议。
+ */
+function trustedMirrorPrefixOf(value: string): string | null {
+  if (typeof value !== 'string' || !value || value.includes('\\')) return null;
+  for (const prefix of UPDATE_GITHUB_MIRROR_PREFIXES) {
+    if (!value.startsWith(prefix)) continue;
+    const embeddedOfficialUrl = value.slice(prefix.length);
+    if (!isTrustedGithubAssetUrl(embeddedOfficialUrl)) continue;
+    try {
+      const url = new URL(value);
+      const base = new URL(prefix);
+      if (
+        url.protocol !== 'https:' ||
+        url.hostname.toLowerCase() !== base.hostname.toLowerCase() ||
+        url.username ||
+        url.password ||
+        url.port ||
+        hasUnsafeUrlPath(value)
+      ) {
+        continue;
+      }
+      return prefix;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 function isTrustedMirrorAssetUrl(value: string): boolean {
-  return UPDATE_GITHUB_MIRROR_PREFIXES.some((prefix) => value.startsWith(`${prefix}${UPDATE_DOWNLOAD_PREFIX}`));
+  return trustedMirrorPrefixOf(value) !== null;
 }
 
 /** 仅允许官方 GitHub / Gitee 资产地址，或内置镜像代理的 GitHub 官方资产地址。 */
@@ -207,7 +308,7 @@ function sourceForLegacyUrl(url: string): AppUpdateSource | null {
   if (isTrustedGiteeAssetUrl(url)) {
     return { id: 'gitee', label: 'Gitee', url, kind: 'gitee' };
   }
-  const mirrorPrefix = UPDATE_GITHUB_MIRROR_PREFIXES.find((prefix) => url.startsWith(`${prefix}${UPDATE_DOWNLOAD_PREFIX}`));
+  const mirrorPrefix = trustedMirrorPrefixOf(url);
   if (mirrorPrefix) {
     const host = mirrorHostOf(mirrorPrefix);
     return { id: `mirror:${host}`, label: `${host} 镜像`, url, kind: 'github-mirror' };
@@ -294,6 +395,45 @@ export type UpdateChannelPayloads = {
   gitee?: unknown;
 };
 
+/**
+ * 发布说明链接只接受本仓库在 GitHub / Gitee 官方域名下的地址；
+ * 其余（`javascript:`、任意域、非 https 等）回退到本仓库的 tag 地址，避免上游元数据注入不安全链接。
+ */
+function trustedReleaseHtmlUrl(value: unknown, channel: Channel, tagName: string): string {
+  const fallback =
+    channel === 'gitee'
+      ? `https://gitee.com/${UPDATE_GITEE_REPOSITORY}/releases/tag/${encodeURIComponent(tagName)}`
+      : `https://github.com/${UPDATE_REPOSITORY}/releases/tag/${encodeURIComponent(tagName)}`;
+  if (typeof value !== 'string') return fallback;
+  const candidate = value.trim();
+  if (!candidate || candidate.includes('\\')) return fallback;
+  try {
+    const url = new URL(candidate);
+    if (
+      url.protocol !== 'https:' ||
+      url.username ||
+      url.password ||
+      url.port ||
+      hasUnsafeUrlPath(candidate)
+    ) {
+      return fallback;
+    }
+    const pathname = url.pathname.toLowerCase();
+    if (channel === 'gitee') {
+      return url.hostname.toLowerCase() === 'gitee.com' &&
+        pathname.startsWith(`/${UPDATE_GITEE_REPOSITORY}/`.toLowerCase())
+        ? candidate
+        : fallback;
+    }
+    return url.hostname.toLowerCase() === 'github.com' &&
+      pathname.startsWith(`/${UPDATE_REPOSITORY}/`.toLowerCase())
+      ? candidate
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function normalizeChannelRelease(raw: unknown, channel: Channel): ChannelRelease | null {
   if (!raw || typeof raw !== 'object') return null;
   const record = raw as Record<string, unknown>;
@@ -323,12 +463,7 @@ function normalizeChannelRelease(raw: unknown, channel: Channel): ChannelRelease
     if (name === UPDATE_CHECKSUM_MANIFEST_NAME) checksumAssets.push(asset);
     assets.push(asset);
   }
-  const htmlUrl =
-    typeof record.html_url === 'string' && record.html_url
-      ? record.html_url
-      : channel === 'gitee'
-        ? `https://gitee.com/${UPDATE_GITEE_REPOSITORY}/releases/tag/${encodeURIComponent(tagName)}`
-        : `https://github.com/${UPDATE_REPOSITORY}/releases/tag/${encodeURIComponent(tagName)}`;
+  const htmlUrl = trustedReleaseHtmlUrl(record.html_url, channel, tagName);
   return {
     channel,
     version,
@@ -723,7 +858,9 @@ export async function probeUpdateSources(
       .map((item) => item.index);
     const seen = new Set([...okOrder, ...failOrder]);
     const missingOrder = sources.map((_, index) => index).filter((index) => !seen.has(index));
-    return [...okOrder, ...failOrder, ...missingOrder].map((index) => sources[index]);
+    // 已确认失败的来源排在宽限期结束仍未返回的来源之后：
+    // 后者只是“尚未证实可达”，仍值得在完整下载时优先尝试；确认失败的来源用于最后兜底。
+    return [...okOrder, ...missingOrder, ...failOrder].map((index) => sources[index]);
   } finally {
     finished = true;
     if (graceTimer) clearTimeout(graceTimer);

@@ -438,7 +438,12 @@ export function createUpdateController(options: UpdateControllerOptions): Update
     async download() {
       if (!adapter || status.phase === 'downloading') return cloneStatus(status);
       const release = status.update;
-      if (status.phase !== 'available' || !release || !release.asset) return cloneStatus(status);
+      // 下载失败会进入 error 并保留 update / asset：允许直接重试下载，无需重新检查更新。
+      // ready（已校验的安装包）、installing、checking 等状态仍保持原有守卫。
+      const retryingFailedDownload = status.phase === 'error';
+      if ((status.phase !== 'available' && !retryingFailedDownload) || !release || !release.asset) {
+        return cloneStatus(status);
+      }
       if (!installSupported) {
         setError('无法下载更新', '当前运行形态不支持应用内安装更新');
         return cloneStatus(status);
@@ -448,6 +453,8 @@ export function createUpdateController(options: UpdateControllerOptions): Update
         return cloneStatus(status);
       }
       const seq = ++downloadSeq;
+      // 重新开始下载时中止上一次残留的下载信号，并生成全新的 AbortController。
+      abortController?.abort();
       abortController = new AbortController();
       const signal = abortController.signal;
       status.phase = 'downloading';

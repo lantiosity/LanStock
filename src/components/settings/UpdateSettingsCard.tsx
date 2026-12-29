@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, type MouseEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -16,6 +16,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Button, buttonClass } from '@/components/ui/Button';
 import { InlineAlert } from '@/components/ui/Misc';
 import { cn } from '@/lib/cn';
+import { openExternalPage } from '@/lib/external-browser';
 import { formatShortDateTime } from '@/lib/format';
 import {
   checkForUpdates,
@@ -76,6 +77,14 @@ export function UpdateSettingsCard() {
   const update = status?.update ?? null;
   const downloadSources = update?.asset ? getUpdateAssetSources(update.asset) : [];
   const canManualUpdate = installSupported && !isDownloading && !isInstalling;
+  const canRetryDownload = phase === 'error' && installSupported && Boolean(update?.asset?.sha256);
+
+  const handleOpenExternalLink = (event: MouseEvent<HTMLAnchorElement>, url: string) => {
+    event.preventDefault();
+    void openExternalPage(url).catch(() => {
+      toast.error('无法打开系统浏览器', '请复制链接后在浏览器中手动打开');
+    });
+  };
 
   const handleCheck = async () => {
     const result = await checkForUpdates();
@@ -132,7 +141,9 @@ export function UpdateSettingsCard() {
     });
     if (!ok) return;
     const result = await installUpdate();
-    if (result?.phase === 'error') {
+    // 服务端安装失败会保留 phase='ready' 并设置 error 字段，因此以 error 为准；
+    // 兼容旧服务端返回 phase='error' 的情况。Android 失败时不得再弹“系统安装程序已启动”。
+    if (result?.error || result?.phase === 'error') {
       toast.error('安装更新失败', result.error || '请稍后重试');
     } else if (isAndroid && result?.message) {
       toast.info('系统安装程序已启动', result.message);
@@ -227,7 +238,13 @@ export function UpdateSettingsCard() {
             </div>
           )}
           {update.htmlUrl && (
-            <a className="update-release-link" href={update.htmlUrl} target="_blank" rel="noreferrer">
+            <a
+              className="update-release-link"
+              href={update.htmlUrl}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(event) => handleOpenExternalLink(event, update.htmlUrl)}
+            >
               查看完整发布说明 <ExternalLink size={13} />
             </a>
           )}
@@ -246,7 +263,13 @@ export function UpdateSettingsCard() {
               <strong>发布页面</strong>
               <span>可在 GitHub 发布页手动查看并下载适合当前平台的最新安装包。</span>
             </div>
-            <a className={buttonClass('secondary', 'sm')} href={RELEASES_PAGE_URL} target="_blank" rel="noreferrer">
+            <a
+              className={buttonClass('secondary', 'sm')}
+              href={RELEASES_PAGE_URL}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(event) => handleOpenExternalLink(event, RELEASES_PAGE_URL)}
+            >
               打开发布页 <ExternalLink size={13} />
             </a>
           </div>
@@ -311,6 +334,18 @@ export function UpdateSettingsCard() {
                   onClick={() => void handleDownload()}
                 >
                   下载更新
+                </Button>
+              )}
+              {canRetryDownload && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<Download size={15} />}
+                  loading={busy === 'download'}
+                  disabled={busy !== null}
+                  onClick={() => void handleDownload()}
+                >
+                  重试下载
                 </Button>
               )}
               {isReady && installSupported && (
