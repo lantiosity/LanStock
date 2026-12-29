@@ -114,11 +114,17 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     currentVersion: APP_VERSION,
     platform: process.platform === 'win32' ? 'windows' : 'linux',
     arch: process.arch,
+    electronVersion: process.versions.electron,
     adapter: createDesktopUpdateAdapter({
       userDataDir: app.getPath('userData'),
       exePath: app.getPath('exe'),
       isPackaged: app.isPackaged,
       platform: process.platform,
+      sevenZipPath: path.join(
+        process.resourcesPath,
+        'updater',
+        process.platform === 'win32' ? '7za.exe' : '7za'
+      ),
       quit: () => app.quit()
     })
   });
