@@ -355,6 +355,22 @@ function assertSevenZipAvailable() {
   if (typeof HOST_7ZA !== 'string' || !fs.existsSync(HOST_7ZA)) {
     throw new Error(`7zip-bin 未提供当前宿主平台可用的 7za：${String(HOST_7ZA)}`);
   }
+  if (process.platform !== 'win32') {
+    try {
+      fs.accessSync(HOST_7ZA, fs.constants.X_OK);
+    } catch {
+      try {
+        // pnpm 的某些 Linux 安装不保留包内可执行位；与单元测试一致，在构建前补上。
+        fs.chmodSync(HOST_7ZA, 0o755);
+      } catch (chmodError) {
+        throw new Error(
+          `7zip-bin 提供的 7za 不可执行且无法修复权限（${HOST_7ZA}）：${chmodError instanceof Error ? chmodError.message : String(chmodError)}`,
+          { cause: chmodError }
+        );
+      }
+      // access 失败原因仅是缺少执行位时已修复；若仍不可用，后续 spawn 会给出明确错误。
+    }
+  }
   if (!fs.existsSync(SEVEN_ZIP_LICENSE)) {
     throw new Error(`缺少 7zip-bin 许可证文件：${SEVEN_ZIP_LICENSE}`);
   }

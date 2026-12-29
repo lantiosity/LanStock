@@ -38,6 +38,17 @@ const yazl = require('yazl') as { ZipFile: new () => any };
 const sevenZipPath = (require('7zip-bin') as { path7za: string }).path7za;
 const tempDirs: string[] = [];
 
+// pnpm 在某些 Linux 环境（例如 GitHub Actions 的干净安装）不会保留 7zip-bin 包内二进制的
+// 可执行位，导致所有通过 7za 生成夹具/解压的用例以 EACCES 失败。宿主机不是 Windows 时
+// 先确认可执行；缺少执行位则补上。Windows 不检查也不修改权限。
+if (process.platform !== 'win32') {
+  try {
+    fs.accessSync(sevenZipPath, fs.constants.X_OK);
+  } catch {
+    fs.chmodSync(sevenZipPath, 0o755);
+  }
+}
+
 async function tempDir(label: string): Promise<string> {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), `lanstock-${label}-`));
   tempDirs.push(dir);
@@ -952,7 +963,8 @@ describe('tar.xz 与 7z 安全解压', () => {
       process.execPath,
       [
         '-e',
-        "process.stderr.write('A'.repeat(256 * 1024)); process.stderr.write('STDERR-TAIL-END'); process.exit(0);"
+        // 不调用 process.exit：在 Linux 管道上强退可能丢弃尚未刷出的尾部写入。
+        "process.stderr.write('A'.repeat(256 * 1024)); process.stderr.write('STDERR-TAIL-END');"
       ],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
     );
