@@ -813,8 +813,8 @@ describe('应用自动更新路由 /api/update/*', () => {
           publishedAt: '2026-12-31T00:00:00Z',
           prerelease: false,
           asset: {
-            name: 'LanStock-0.3.0-windows-x64-portable.zip',
-            url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
+            name: 'LanStock-0.3.0-windows-x64-portable.7z',
+            url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.7z',
             size: 123,
             sha256: 'a'.repeat(64)
           }

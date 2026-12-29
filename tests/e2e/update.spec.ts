@@ -10,21 +10,21 @@ const UPDATE = {
   publishedAt: '2026-12-30T00:00:00Z',
   prerelease: false,
   asset: {
-    name: 'LanStock-0.3.0-windows-x64-portable.zip',
-    url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
+    name: 'LanStock-0.3.0-windows-x64-portable.7z',
+    url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.7z',
     size: 12_345_678,
     sha256: 'a'.repeat(64),
     sources: [
       {
         id: 'github',
         label: 'GitHub 官方',
-        url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
+        url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.7z',
         kind: 'github'
       },
       {
         id: 'mirror:gh-proxy.com',
         label: 'gh-proxy.com 镜像',
-        url: 'https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
+        url: 'https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.7z',
         kind: 'github-mirror'
       }
     ]
