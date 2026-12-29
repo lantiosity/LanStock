@@ -1,6 +1,6 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 import fs from 'node:fs/promises';
-import { manualInbound } from './helpers';
+import { expandOperationCard, manualInbound } from './helpers';
 
 const DETAIL_IMAGE_URL = 'https://assets.lanstock.test/ne555-detail.svg';
 const SEARCH_IMAGE_URL = 'https://assets.lanstock.test/ne555-search.svg';
@@ -169,7 +169,7 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await expectLoadedImage(drawer.locator('.item-drawer-hero .item-glyph img'));
   });
 
-  test('库存导入勾选“从立创商城导入价格”时按数量匹配阶梯价，其余行保留原价', async ({ page }) => {
+  test('库存导入勾选“从立创商城导入价格”时仅为零单价行按数量匹配阶梯价，已有非 0 价格保留原价', async ({ page }) => {
     // 模拟真实生产路径：详情接口不含人民币阶梯价，价格需另查搜索接口。
     await mockLcscProduct(page, makeProduct(), 300, { ...makeProduct(), price: 0, priceTiers: [] });
     const csvPath = test.info().outputPath('inventory-price.csv');
@@ -177,47 +177,51 @@ test.describe('立创主图、参数补全与图标偏好', () => {
       csvPath,
       [
         '立创编号,型号,库存数量,库存单价(¥),库位',
-        'C7593,NE555DR,10,9.99,P-01',
-        'C7593,NE555DR,3,9.99,P-02',
-        'C0001,UNKNOWN-1,5,2.5,P-03',
-        ',NO-CODE,7,1.23,P-04'
+        'C7593,NE555DR,10,0,P-01',
+        'C7593,NE555DR,3,0,P-02',
+        'C7593,NE555DR,4,5.55,P-03',
+        'C0001,UNKNOWN-1,5,0,P-04',
+        ',NO-CODE,7,1.23,P-05'
       ].join('\n'),
       'utf8'
     );
 
     await page.goto('/data');
     await page.locator('.import-card .file-drop input[type=file]').setInputFiles(csvPath);
-    await expect(page.locator('.import-preview-table tbody tr')).toHaveCount(4);
+    await expect(page.locator('.import-preview-table tbody tr')).toHaveCount(5);
     const priceCheckbox = page.locator('#import-lcsc-price');
     await expect(priceCheckbox).not.toBeChecked();
     await priceCheckbox.check();
     await expect(page.locator('.import-lcsc-option')).toHaveClass(/is-checked/);
 
-    await page.getByRole('button', { name: /确认合并累加库存（4 行）/ }).click();
+    await page.getByRole('button', { name: /确认合并累加库存（5 行）/ }).click();
     const modal = page.locator('.modal-content');
     await expect(modal).toContainText('已勾选“从立创商城导入价格”');
-    await expect(modal).toContainText('按每行导入数量匹配立创阶梯价写入单价');
+    await expect(modal).toContainText('仅对库存单价为 0 的行按导入数量匹配立创阶梯价写入库存单价');
+    await expect(modal).toContainText('已有非 0 单价');
     await modal.locator('.modal-foot .btn-primary').click();
     await expect(page.locator('.import-enrich-progress')).toContainText('正在从立创商城补全主图与参数');
     await expect(page.locator('.import-confirm-actions .btn-primary')).toContainText('补全立创资料');
     await expect(modal).toBeHidden({ timeout: 20_000 });
 
     const success = page.locator('.inline-alert.tone-success');
-    await expect(success).toContainText('立创资料：补全 2 行（1/2 个编号）');
-    await expect(success).toContainText('按立创阶梯价写入 2 行单价，1 行保留原价');
+    await expect(success).toContainText('立创资料：补全 3 行（1/2 个编号）');
+    await expect(success).toContainText('按立创阶梯价写入 2 行单价，2 行保留原价');
 
     await page.goto('/inventory');
     const search = page.locator('.inventory-filters .filter-search input');
     await search.fill('C7593');
     const rows = page.locator('.inventory-row');
-    await expect(rows).toHaveCount(2);
+    await expect(rows).toHaveCount(3);
     await expect(rows.filter({ hasText: 'P-01' })).toContainText('¥0.38');
     await expect(rows.filter({ hasText: 'P-02' })).toContainText('¥0.50');
+    await expect(rows.filter({ hasText: 'P-03' })).toContainText('¥5.55');
     await expect(rows.filter({ hasText: 'P-01' }).locator('.item-glyph img')).toHaveAttribute('src', DETAIL_IMAGE_URL);
+    await expect(rows.filter({ hasText: 'P-03' }).locator('.item-glyph img')).toHaveAttribute('src', DETAIL_IMAGE_URL);
 
     await search.fill('C0001');
     await expect(page.locator('.inventory-row')).toHaveCount(1);
-    await expect(page.locator('.inventory-row')).toContainText('¥2.50');
+    await expect(page.locator('.inventory-row')).toContainText('¥0.00');
     await expect(page.locator('.inventory-row .item-glyph img')).toHaveCount(0);
     await expect(page.locator('.inventory-row .item-glyph svg')).toHaveCount(1);
     await expect(page.locator('.inventory-row .cell-category')).toHaveText('其他');
@@ -245,7 +249,7 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     const csvPath = test.info().outputPath('inventory-price-skip.csv');
     await fs.writeFile(
       csvPath,
-      ['立创编号,型号,库存数量,库存单价(¥),库位', 'C7593,NE555DR,10,9.99,SKIP-01'].join('\n'),
+      ['立创编号,型号,库存数量,库存单价(¥),库位', 'C7593,NE555DR,10,0,SKIP-01'].join('\n'),
       'utf8'
     );
 
@@ -272,7 +276,7 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await page.locator('.inventory-filters .filter-search input').fill('C7593');
     const row = page.locator('.inventory-row');
     await expect(row).toHaveCount(1);
-    await expect(row).toContainText('¥9.99');
+    await expect(row).toContainText('¥0.00');
     await expect(row.locator('.item-glyph img')).toHaveAttribute('src', DETAIL_IMAGE_URL);
   });
 
@@ -405,5 +409,319 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await expect(row.locator('.item-glyph img')).toHaveCount(0);
     await expect(row.locator('.item-glyph svg')).toHaveCount(1);
     await expect(row.locator('.cell-category')).toHaveText('555定时器/计时器');
+  });
+
+  test('后台空闲自动补全缺失的立创资料，并只为零价格条目补全阶梯价', async ({ page }) => {
+    test.setTimeout(60_000);
+    const product7593 = makeProduct();
+    const product8734 = makeProduct({
+      lcscCode: 'C8734',
+      mpn: 'STM32F103C8T6',
+      brand: 'ST(意法半导体)',
+      pkg: 'LQFP-48',
+      category: '微控制器(MCU)',
+      description: '主流增强型 ARM Cortex-M3 MCU',
+      imageUrl: 'https://assets.lanstock.test/stm32-detail.svg',
+      productUrl: 'https://item.szlcsc.com/7454.html',
+      datasheetUrl: 'https://datasheet.example/stm32.pdf',
+      params: { 工作电压: '2.0V~3.6V', 内核: 'Cortex-M3' },
+      price: 8.2,
+      priceTiers: [
+        { start: 1, end: 9, price: 9.5 },
+        { start: 10, end: 99, price: 8.2 },
+        { start: 100, end: -1, price: 7.8 }
+      ]
+    });
+    const byCode: Record<string, unknown> = { C7593: product7593, C8734: product8734 };
+    await mockImages(page);
+    let phase: 'import' | 'background' = 'import';
+    let detailCalls = 0;
+    const priceCalls: string[] = [];
+    await page.route(/\/api\/lcsc\/(product|detail|item)\//, async (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const code = decodeURIComponent(pathname.split('/').pop() || '').toUpperCase();
+      if (pathname.startsWith('/api/lcsc/detail/')) {
+        detailCalls += 1;
+        if (phase === 'import') {
+          return route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城暂时不可用' } })
+          });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return fulfillJson(route, { item: byCode[code] ?? null });
+      }
+      if (pathname.startsWith('/api/lcsc/product/')) {
+        if (phase === 'import') {
+          return route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城暂时不可用' } })
+          });
+        }
+        priceCalls.push(code);
+        return fulfillJson(route, { item: byCode[code] ?? null });
+      }
+      return fulfillJson(route, { item: byCode[code] ?? null });
+    });
+
+    const csvPath = test.info().outputPath('inventory-background-enrich.csv');
+    await fs.writeFile(
+      csvPath,
+      [
+        '立创编号,型号,库存数量,库存单价(¥),库位',
+        'C7593,NE555DR,10,0,BG-01',
+        'C8734,STM32F103C8T6,50,5.55,BG-02'
+      ].join('\n'),
+      'utf8'
+    );
+    await page.goto('/data');
+    await page.locator('.import-card .file-drop input[type=file]').setInputFiles(csvPath);
+    await expect(page.locator('.import-preview-table tbody tr')).toHaveCount(2);
+    await page.getByRole('button', { name: /确认合并累加库存（2 行）/ }).click();
+    const modal = page.locator('.modal-content');
+    await modal.locator('.modal-foot .btn-primary').click();
+    await expect(modal).toBeHidden({ timeout: 20_000 });
+    await expect(page.locator('.inline-alert.tone-success')).toContainText(
+      '立创资料：补全 0 行（0/2 个编号），2 个编号未查到或查询失败'
+    );
+    phase = 'background';
+
+    // 导入阶段详情失败后，应用空闲时会自动重试并补全资料；无需前往库存页手动触发。
+    await page.goto('/inventory');
+    const search = page.locator('.inventory-filters .filter-search input');
+    await search.fill('C7593');
+    const ne555Row = page.locator('.inventory-row');
+    await expect(ne555Row).toHaveCount(1);
+    await expect(ne555Row.locator('.item-glyph img')).toHaveAttribute('src', DETAIL_IMAGE_URL, { timeout: 20_000 });
+    await expect(ne555Row).toContainText('¥0.38', { timeout: 20_000 });
+    await expect(ne555Row.locator('.cell-category')).toHaveText('555定时器/计时器');
+
+    await search.fill('C8734');
+    const stmRow = page.locator('.inventory-row');
+    await expect(stmRow).toHaveCount(1);
+    await expect(stmRow.locator('.item-glyph img')).toHaveAttribute(
+      'src',
+      'https://assets.lanstock.test/stm32-detail.svg',
+      { timeout: 20_000 }
+    );
+    await expect(stmRow).toContainText('¥5.55');
+    await expect(stmRow.locator('.cell-category')).toHaveText('微控制器(MCU)');
+    await expect
+      .poll(() => priceCalls.slice().sort(), { timeout: 15_000 })
+      .toEqual(['C7593']);
+    expect(detailCalls).toBeGreaterThanOrEqual(4);
+    expect((await page.locator('.inline-alert').count())).toBe(0);
+
+    await page.goto('/history');
+    const card = await expandOperationCard(page, '立创价格补全');
+    await expect(card).toContainText('操作人 后台补全');
+    await expect(card.locator('.history-lines')).toContainText('调价');
+    await expect(card.locator('.history-lines')).toContainText('¥0.38');
+    await expect(card.locator('.history-lines')).toContainText('原 ¥0.00');
+  });
+
+  test('库存页主动补全：显示进度、可跳过剩余价格，已有非 0 价格不导入且成本调整可撤销', async ({ page }) => {
+    test.setTimeout(90_000);
+    const product7593 = makeProduct();
+    const product8734 = makeProduct({
+      lcscCode: 'C8734',
+      mpn: 'STM32F103C8T6',
+      brand: 'ST(意法半导体)',
+      pkg: 'LQFP-48',
+      category: '微控制器(MCU)',
+      description: '主流增强型 ARM Cortex-M3 MCU',
+      imageUrl: 'https://assets.lanstock.test/stm32-detail.svg',
+      productUrl: 'https://item.szlcsc.com/7454.html',
+      datasheetUrl: 'https://datasheet.example/stm32.pdf',
+      params: { 工作电压: '2.0V~3.6V', 内核: 'Cortex-M3' },
+      price: 8.2,
+      priceTiers: [
+        { start: 1, end: 9, price: 9.5 },
+        { start: 10, end: 99, price: 8.2 },
+        { start: 100, end: -1, price: 7.8 }
+      ]
+    });
+    const product1001 = makeProduct({
+      lcscCode: 'C1001',
+      mpn: 'UNKNOWN-1',
+      brand: '示例品牌',
+      pkg: 'SOP-8',
+      description: '已有单价的示例物料',
+      imageUrl: 'https://assets.lanstock.test/keep-detail.svg',
+      productUrl: 'https://item.szlcsc.com/1001.html',
+      datasheetUrl: 'https://datasheet.example/1001.pdf',
+      params: { 封装形式: 'SOP-8' }
+    });
+    const byCode: Record<string, unknown> = { C7593: product7593, C8734: product8734, C1001: product1001 };
+    await mockImages(page);
+    let phase: 'setup' | 'active' = 'setup';
+    let setupDetailCalls = 0;
+    const setupPriceCalls: string[] = [];
+    const activeDetailCalls: string[] = [];
+    const activePriceCalls: string[] = [];
+    await page.route(/\/api\/lcsc\/(product|detail|item)\//, async (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const code = decodeURIComponent(pathname.split('/').pop() || '').toUpperCase();
+      const failure = () =>
+        route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城返回异常响应（HTTP 418），请稍后重试' } })
+        });
+      if (pathname.startsWith('/api/lcsc/detail/')) {
+        if (phase === 'setup') {
+          setupDetailCalls += 1;
+          return route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城暂时不可用' } })
+          });
+        }
+        activeDetailCalls.push(code);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        return fulfillJson(route, { item: byCode[code] ?? null });
+      }
+      if (pathname.startsWith('/api/lcsc/product/')) {
+        if (phase === 'setup') {
+          setupPriceCalls.push(code);
+          return route.fulfill({
+            status: 502,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城暂时不可用' } })
+          });
+        }
+        activePriceCalls.push(code);
+        if (code === 'C8734') return failure();
+        return fulfillJson(route, { item: byCode[code] ?? null });
+      }
+      return fulfillJson(route, { item: byCode[code] ?? null });
+    });
+
+    const csvPath = test.info().outputPath('inventory-active-enrich.csv');
+    await fs.writeFile(
+      csvPath,
+      [
+        '立创编号,型号,库存数量,库存单价(¥),库位',
+        'C7593,NE555DR,10,0,ACT-01',
+        'C8734,STM32F103C8T6,50,0,ACT-02',
+        'C1001,UNKNOWN-1,5,4.5,ACT-03'
+      ].join('\n'),
+      'utf8'
+    );
+    await page.goto('/data');
+    await page.locator('.import-card .file-drop input[type=file]').setInputFiles(csvPath);
+    await expect(page.locator('.import-preview-table tbody tr')).toHaveCount(3);
+    await page.getByRole('button', { name: /确认合并累加库存（3 行）/ }).click();
+    const modal = page.locator('.modal-content');
+    await modal.locator('.modal-foot .btn-primary').click();
+    await expect(modal).toBeHidden({ timeout: 20_000 });
+    await expect(page.locator('.inline-alert.tone-success')).toContainText(
+      '立创资料：补全 0 行（0/3 个编号），3 个编号未查到或查询失败'
+    );
+
+    // 等待后台空闲任务尝试一次并失败（本次会话不再重试这些条目），再切到主动补全。
+    await expect
+      .poll(() => setupPriceCalls.slice().sort(), { timeout: 20_000 })
+      .toEqual([
+        'C1001',
+        'C1001',
+        'C7593',
+        'C7593',
+        'C7593',
+        'C8734',
+        'C8734',
+        'C8734'
+      ]);
+    expect(setupDetailCalls).toBe(6);
+    await page.waitForTimeout(400);
+    phase = 'active';
+
+    await page.goto('/inventory');
+    const enrichButton = page.locator('.toolbar-actions').getByRole('button', { name: '补全立创信息' });
+    await expect(enrichButton).toBeEnabled();
+    await enrichButton.click();
+    const confirmModal = page.locator('.modal-content');
+    await expect(confirmModal).toContainText('主动补全库存立创信息？');
+    await expect(confirmModal).toContainText('3 个条目缺少主图、参数、类目、品牌、封装、描述或链接');
+    await expect(confirmModal).toContainText('2 个库存单价为 0 的条目');
+    await expect(confirmModal).toContainText('1 个已有非 0 单价的条目不会导入或覆盖立创价格');
+    await confirmModal.locator('.modal-foot .btn-primary').click();
+
+    const banner = page.locator('.inventory-page .inline-alert');
+    await expect(banner).toContainText('正在补全库存立创信息');
+    await expect(banner).toContainText(/正在处理 \d+\/3 个立创编号/);
+    await expect(banner).toContainText('等待立创价格接口限流', { timeout: 15_000 });
+    await expect(page.locator('.toolbar-actions').getByRole('button', { name: /等待立创价格/ })).toBeVisible();
+    await banner.getByRole('button', { name: '跳过剩余价格' }).click();
+    await expect(banner).toBeHidden({ timeout: 15_000 });
+
+    const stoppedToast = page.locator('.toast', { hasText: '已停止立创信息补全' });
+    await expect(stoppedToast.locator('.toast-desc')).toContainText('补全资料 3 条');
+    await expect(stoppedToast.locator('.toast-desc')).toContainText('写入立创价 1 条');
+    await expect(stoppedToast.locator('.toast-desc')).toContainText('1 条未获取到立创价');
+    await expect(stoppedToast.locator('.toast-desc')).toContainText('1 条已有非 0 价格未改动');
+    expect(activeDetailCalls.slice().sort()).toEqual(['C1001', 'C7593', 'C8734']);
+    expect(activePriceCalls.slice().sort()).toEqual(['C7593', 'C8734']);
+
+    const search = page.locator('.inventory-filters .filter-search input');
+    await search.fill('C7593');
+    const ne555Row = page.locator('.inventory-row');
+    await expect(ne555Row).toHaveCount(1);
+    await expect(ne555Row).toContainText('¥0.38');
+    await expect(ne555Row.locator('.item-glyph img')).toHaveAttribute('src', DETAIL_IMAGE_URL);
+    await expect(ne555Row.locator('.cell-category')).toHaveText('555定时器/计时器');
+
+    await search.fill('C8734');
+    const stmRow = page.locator('.inventory-row');
+    await expect(stmRow).toHaveCount(1);
+    await expect(stmRow).toContainText('¥0.00');
+    await expect(stmRow.locator('.item-glyph img')).toHaveAttribute(
+      'src',
+      'https://assets.lanstock.test/stm32-detail.svg'
+    );
+    await expect(stmRow.locator('.cell-category')).toHaveText('微控制器(MCU)');
+    await stmRow.locator('.item-mpn-btn').click();
+    const drawer = page.locator('.drawer-panel');
+    await expect(drawer).toContainText('ST(意法半导体)');
+    await expect(drawer.locator('.param-grid')).toContainText('内核');
+    await expect(drawer.locator('.param-grid')).toContainText('Cortex-M3');
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+
+    await search.fill('C1001');
+    const keptRow = page.locator('.inventory-row');
+    await expect(keptRow).toHaveCount(1);
+    await expect(keptRow).toContainText('¥4.50');
+    await expect(keptRow.locator('.item-glyph img')).toHaveAttribute(
+      'src',
+      'https://assets.lanstock.test/keep-detail.svg'
+    );
+    await expect(keptRow.locator('.cell-category')).toHaveText('555定时器/计时器');
+
+    // 成本调整单显示为“调价”，可在流水撤销并恢复原移动均价。
+    await page.goto('/history');
+    const card = await expandOperationCard(page, '立创价格补全');
+    const line = card.locator('.history-lines tbody tr');
+    await expect(line).toContainText('调价');
+    await expect(line).toContainText('¥0.38');
+    await expect(line).toContainText('原 ¥0.00');
+    await expect(line.locator('.history-delta')).toHaveText('—');
+    await card.getByRole('button', { name: '撤销此单' }).click();
+    const undoModal = page.locator('.modal-content');
+    await expect(undoModal).toContainText('撤销这张成本调整单？');
+    await expect(undoModal).toContainText('只会恢复调整前的移动均价，不会改变库存数量');
+    await undoModal.getByRole('button', { name: '确认撤销并生成冲正单' }).click();
+    await expect(
+      page.locator('.toast', { hasText: '已撤销并生成冲正单' }).locator('.toast-desc')
+    ).toContainText('移动均价已恢复为调整前数值', { timeout: 15_000 });
+
+    await page.goto('/inventory');
+    const restoredSearch = page.locator('.inventory-filters .filter-search input');
+    await restoredSearch.fill('C7593');
+    await expect(page.locator('.inventory-row')).toContainText('¥0.00');
+    await restoredSearch.fill('C1001');
+    await expect(page.locator('.inventory-row')).toContainText('¥4.50');
   });
 });

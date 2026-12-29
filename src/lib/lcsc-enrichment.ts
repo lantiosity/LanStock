@@ -95,7 +95,7 @@ export type InventoryEnrichmentStats = {
   enrichedRows: number;
   /** 按立创阶梯价写入单价的行数。 */
   priceRows: number;
-  /** 未获取到有效立创价格、保留原单价的行数。 */
+  /** 未采用立创价格、保留原单价的行数（未查到、被跳过或已有非 0 单价）。 */
   priceMissingRows: number;
 };
 
@@ -117,6 +117,8 @@ export type InventoryEnrichmentOptions = {
   priceMaxBlockedRounds?: number;
   priceSleep?: (ms: number) => Promise<void>;
   priceNow?: () => number;
+  /** 与 rows 对齐：匹配到的现有库存条目移动均价；非 0 时不导入立创价格。 */
+  existingUnitCosts?: number[];
   timeoutMs?: number;
   failureLimit?: number;
 };
@@ -319,6 +321,7 @@ async function lookupMetadataTasks(
     concurrency: number;
     onProgress?: (done: number, total: number) => void;
     failureLimit: number;
+    shouldStop?: () => boolean;
   }
 ): Promise<{
   products: Map<string, LcscProduct>;
@@ -339,7 +342,7 @@ async function lookupMetadataTasks(
   const report = () => options.onProgress?.(done, total);
 
   const worker = async () => {
-    while (!circuitOpen) {
+    while (!circuitOpen && !options.shouldStop?.()) {
       const index = nextIndex++;
       if (index >= total) return;
       const task = tasks[index];
@@ -384,6 +387,7 @@ export async function lookupLcscMetadata(
     concurrency?: number;
     onProgress?: (done: number, total: number) => void;
     failureLimit?: number;
+    shouldStop?: () => boolean;
   } = {}
 ): Promise<{
   products: Array<LcscProduct | null>;
@@ -420,7 +424,8 @@ export async function lookupLcscMetadata(
   const metadata = await lookupMetadataTasks(Array.from(taskMap.values()), detailLookup, {
     concurrency: options.concurrency ?? 6,
     onProgress: options.onProgress,
-    failureLimit: options.failureLimit ?? 8
+    failureLimit: options.failureLimit ?? 8,
+    shouldStop: options.shouldStop
   });
   return {
     products: keys.map((key) => (key ? metadata.products.get(key) ?? null : null)),
@@ -582,6 +587,9 @@ export async function enrichInventoryRows(
     for (let i = 0; i < rows.length; i += 1) {
       const product = productsByRow[i];
       if (!product || hasLcscPrice(product)) continue;
+      const existingCost = options.existingUnitCosts?.[i] ?? 0;
+      // 已有非 0 单价（导入行原价或匹配到的现有库存成本）不导入立创价格。
+      if (rows[i].unitCost > 0 || existingCost > 0) continue;
       const code = normCode(product.lcscCode) || normCode(rows[i].lcscCode);
       if (code && !seen.has(code)) {
         seen.add(code);
@@ -607,6 +615,11 @@ export async function enrichInventoryRows(
     enriched = enriched.map((row, index) => {
       const identifier = Boolean(normCode(row.lcscCode)) || Boolean(lcscItemIdFromUrl(row.productUrl || ''));
       if (!identifier) return row;
+      const existingCost = options.existingUnitCosts?.[index] ?? 0;
+      if (row.unitCost > 0 || existingCost > 0) {
+        priceMissingRows += 1;
+        return row;
+      }
       const metaProduct = productsByRow[index];
       const directPrice = metaProduct && hasLcscPrice(metaProduct) ? metaProduct : null;
       const code = normCode(metaProduct?.lcscCode) || normCode(row.lcscCode);

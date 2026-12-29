@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Archive,
@@ -22,7 +22,7 @@ import { seedDemoData } from '@/db/demo';
 import { useApp } from '@/context/AppContext';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
-import { PageHeader, EmptyState } from '@/components/ui/Misc';
+import { PageHeader, EmptyState, InlineAlert } from '@/components/ui/Misc';
 import { Button, buttonClass } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Input, Select } from '@/components/ui/Field';
@@ -43,6 +43,12 @@ import { itemStockState } from '@/lib/inventory';
 import { inventoryTotals, restockItemsOf } from '@/lib/selectors';
 import { exportInventory, type InventoryExportFormat } from '@/lib/exporters';
 import { printItemLabels } from '@/lib/labels';
+import {
+  enrichInventoryLcscInfo,
+  summarizeLcscEnrichment,
+  type InventoryLcscEnrichmentProgress
+} from '@/lib/lcsc-inventory-enrichment';
+import { beginLcscEnrichment, preemptForForeground } from '@/lib/lcsc-enrichment-runtime';
 
 type StatusFilter = 'all' | 'restock' | 'ok' | 'archived';
 type SortKey = 'smart' | 'updated' | 'stock-asc' | 'stock-desc' | 'value-desc' | 'name';
@@ -141,6 +147,9 @@ export default function Inventory() {
   const [exporting, setExporting] = useState<InventoryExportFormat | null>(null);
   const [printing, setPrinting] = useState(false);
   const [seeding, setSeeding] = useState(false);
+  const [lcscProgress, setLcscProgress] = useState<InventoryLcscEnrichmentProgress | null>(null);
+  const [lcscStopping, setLcscStopping] = useState(false);
+  const lcscCancelRef = useRef<(() => void) | null>(null);
 
   const statusParam = searchParams.get('status') ?? 'all';
   const status: StatusFilter = ['all', 'restock', 'ok', 'archived'].includes(statusParam) ? (statusParam as StatusFilter) : 'all';
@@ -151,6 +160,7 @@ export default function Inventory() {
   const drawerId = searchParams.get('item');
 
   const totals = useMemo(() => inventoryTotals(items), [items]);
+  const lcscSummary = useMemo(() => summarizeLcscEnrichment(items), [items]);
   const restock = useMemo(() => restockItemsOf(items), [items]);
   const categories = useMemo(
     () => Array.from(new Set(items.map((i) => i.category).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN')),
@@ -363,6 +373,96 @@ export default function Inventory() {
     }
   };
 
+  const handleStopLcsc = () => {
+    if (!lcscCancelRef.current) return;
+    setLcscStopping(true);
+    lcscCancelRef.current();
+  };
+
+  const handleEnrichLcsc = async () => {
+    if (lcscProgress) return;
+    const summary = summarizeLcscEnrichment(items);
+    if (summary.toComplete === 0 && summary.zeroPrice === 0) {
+      toast.info(
+        '没有需要补全的立创信息',
+        summary.codeItems === 0
+          ? '当前没有含立创编号的库存条目。'
+          : `含立创编号的条目资料已完整；${summary.nonzeroPrice} 个已有非 0 单价的条目不会导入立创价格。`
+      );
+      return;
+    }
+    const ok = await confirm({
+      title: '主动补全库存立创信息？',
+      description: (
+        <span>
+          将检查 <strong>{summary.codeItems}</strong> 个含立创编号的库存条目。
+          <br />
+          资料补全：<strong>{summary.toComplete}</strong> 个条目缺少主图、参数、类目、品牌、封装、描述或链接，将只补全缺失字段，已有参数与备注优先保留。
+          <br />
+          立创价格：<strong>{summary.zeroPrice}</strong> 个库存单价为 0 的条目会按当前库存数量匹配立创阶梯价补全；<strong>{summary.nonzeroPrice}</strong> 个已有非 0 单价的条目<strong>不会导入或覆盖立创价格</strong>。
+          <br />
+          <span className="confirm-sub">
+            补全不会改变库存数量；价格补全会生成“立创价格补全”调整单并写入成本调整流水，可在流水中撤销。价格查询较多时立创接口限流会自动等待，可随时取消或跳过剩余价格。
+          </span>
+        </span>
+      ),
+      confirmText: '开始补全',
+      tone: 'primary'
+    });
+    if (!ok) return;
+    const foregroundReady = await preemptForForeground('active');
+    if (!foregroundReady) {
+      toast.info('已有立创任务正在运行', '请等待当前立创信息补全或数据导入完成后再试。');
+      return;
+    }
+    const run = beginLcscEnrichment('active');
+    if (!run) {
+      toast.info('已有立创任务正在运行', '请稍后重试。');
+      return;
+    }
+    lcscCancelRef.current = () => run.cancel();
+    setLcscStopping(false);
+    setLcscProgress({
+      phase: 'metadata',
+      done: 0,
+      total: summary.toComplete,
+      metadataDone: 0,
+      metadataTotal: summary.toComplete,
+      priceDone: 0,
+      priceTotal: 0
+    });
+    try {
+      const freshItems = (await repo.loadAll()).items;
+      const result = await enrichInventoryLcscInfo({
+        repository: repo,
+        items: freshItems,
+        importPrice: true,
+        actor: settings.actorName,
+        shouldStop: run.shouldStop,
+        onProgress: (progress) => {
+          if (!run.shouldStop()) setLcscProgress(progress);
+        }
+      });
+      await refresh();
+      const parts: string[] = [];
+      if (result.metadataUpdated > 0) parts.push(`补全资料 ${result.metadataUpdated} 条`);
+      if (result.metadataMissing > 0) parts.push(`${result.metadataMissing} 条未查到或未补全资料`);
+      if (result.priceUpdated > 0) parts.push(`写入立创价 ${result.priceUpdated} 条`);
+      if (result.priceMissing > 0) parts.push(`${result.priceMissing} 条未获取到立创价`);
+      if (result.priceSkippedExisting > 0) parts.push(`${result.priceSkippedExisting} 条已有非 0 价格未改动`);
+      const description = parts.length > 0 ? `${parts.join('；')}。` : '没有需要更新的立创信息。';
+      if (result.stopped) toast.info('已停止立创信息补全', description);
+      else toast.success('立创信息补全完成', description);
+    } catch (err) {
+      toast.error('补全立创信息失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      lcscCancelRef.current = null;
+      run.finish();
+      setLcscProgress(null);
+      setLcscStopping(false);
+    }
+  };
+
   const statusTabs: Array<{ id: StatusFilter; label: string; count: number }> = [
     { id: 'all', label: '全部在库', count: totals.skuCount },
     { id: 'restock', label: '待补货', count: totals.restockCount },
@@ -389,6 +489,37 @@ export default function Inventory() {
           </>
         }
       />
+
+      {lcscProgress && (
+        <InlineAlert
+          tone="info"
+          icon={<Sparkles size={18} />}
+          title={
+            lcscProgress.phase === 'metadata'
+              ? '正在补全库存立创信息'
+              : lcscProgress.waitSeconds
+                ? '等待立创价格接口限流'
+                : '正在补全零价格条目的立创阶梯价'
+          }
+          actions={
+            <Button variant="secondary" size="sm" loading={lcscStopping} onClick={handleStopLcsc}>
+              {lcscProgress.phase === 'metadata'
+                ? lcscStopping
+                  ? '正在取消…'
+                  : '取消'
+                : lcscStopping
+                  ? '正在跳过…'
+                  : '跳过剩余价格'}
+            </Button>
+          }
+        >
+          {lcscProgress.phase === 'metadata'
+            ? `正在处理 ${lcscProgress.metadataDone}/${lcscProgress.metadataTotal} 个立创编号：补全缺失的主图、规格参数、类目、品牌、封装、描述与链接；已有参数优先保留。`
+            : lcscProgress.waitSeconds
+              ? `立创价格接口限流，等待约 ${lcscProgress.waitSeconds} 秒后继续（${lcscProgress.priceDone}/${lcscProgress.priceTotal} 个编号）…`
+              : `正在按当前库存数量匹配立创阶梯价 ${lcscProgress.priceDone}/${lcscProgress.priceTotal} 个编号；已有非 0 单价的条目不会导入。`}
+        </InlineAlert>
+      )}
 
       <div className="inventory-summary">
         <div><span>在库条目</span><strong>{totals.skuCount}<small> 条</small></strong></div>
@@ -418,6 +549,27 @@ export default function Inventory() {
           ))}
         </div>
         <div className="toolbar-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<Sparkles size={15} />}
+            loading={Boolean(lcscProgress)}
+            disabled={Boolean(lcscProgress) || (lcscSummary.toComplete === 0 && lcscSummary.zeroPrice === 0)}
+            onClick={() => void handleEnrichLcsc()}
+            title={
+              lcscSummary.toComplete === 0 && lcscSummary.zeroPrice === 0
+                ? '当前没有需要补全的立创信息'
+                : '主动补全库存物料的立创资料；已有非 0 单价不导入立创价格'
+            }
+          >
+            {lcscProgress
+              ? lcscProgress.phase === 'metadata'
+                ? `补全立创信息 ${lcscProgress.metadataDone}/${lcscProgress.metadataTotal}`
+                : lcscProgress.waitSeconds
+                  ? `等待立创价格 ${lcscProgress.waitSeconds}s`
+                  : `获取立创价格 ${lcscProgress.priceDone}/${lcscProgress.priceTotal}`
+              : '补全立创信息'}
+          </Button>
           <Button
             variant="secondary"
             size="sm"

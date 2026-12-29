@@ -114,6 +114,9 @@ export function replayStockCost(movements: Movement[]): { stock: number; unitCos
         cost = Math.max(0, (stock * cost - qty * m.unitCost) / next);
       }
       stock = next;
+    } else if (m.delta === 0) {
+      // 零数量的成本补全流水：只调整移动均价（如立创价格补全），不改变库存。
+      if (Number.isFinite(m.unitCost) && m.unitCost >= 0) cost = m.unitCost;
     }
   }
   return { stock, unitCost: roundCost(Math.max(0, cost)), hasMovements: sorted.length > 0 };

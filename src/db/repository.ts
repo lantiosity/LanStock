@@ -133,6 +133,40 @@ export type UpdateItemPatch = Partial<
   >
 >;
 
+/** 批量补全立创资料时允许更新的非标识元数据字段（不修改数量、单价、库位与批次）。 */
+export type MetadataBatchPatch = Partial<
+  Pick<
+    Item,
+    | 'brand'
+    | 'pkg'
+    | 'category'
+    | 'description'
+    | 'params'
+    | 'datasheetUrl'
+    | 'productUrl'
+    | 'imageUrl'
+    | 'supplier'
+    | 'notes'
+  >
+>;
+
+export type MetadataBatchUpdate = {
+  itemId: string;
+  patch: MetadataBatchPatch;
+};
+
+export type CostBasisUpdate = {
+  itemId: string;
+  unitCost: number;
+};
+
+export type CostBasisBatchResult = {
+  updated: number;
+  skipped: number;
+  operation: Operation | null;
+  movements: Movement[];
+};
+
 export type ImportMode = 'merge' | 'stocktake' | 'metadata';
 
 export type ImportOptions = {
@@ -967,6 +1001,169 @@ export class InventoryRepository {
     return result;
   }
 
+  /**
+   * 批量补全物料元数据（立创信息补全专用）：
+   * 仅更新描述性字段与参数，不修改标识字段、库位、批次、库存数量或单价；
+   * 全部变更在同一事务内落库并只触发一次刷新 / 自动同步。
+   */
+  async updateItemMetadataBatch(
+    updates: MetadataBatchUpdate[],
+    opts: { createdAt?: string } = {}
+  ): Promise<{ updated: number; unchanged: number; items: Item[] }> {
+    if (updates.length === 0) return { updated: 0, unchanged: 0, items: [] };
+    const result = await this.runExclusive(async () => {
+      const clock = await this.loadClock();
+      const { iso: nowIso, ms: nowMs } = parseIsoOrNow(opts.createdAt);
+      return this.db.transaction('rw', this.db.items, this.db.meta, async () => {
+        const all = await this.db.items.toArray();
+        const byId = new Map(all.map((item) => [item.id, item]));
+        const touched = new Map<string, Item>();
+        let updated = 0;
+        let unchanged = 0;
+        let clockTouched = false;
+        const tick = (): string => {
+          clockTouched = true;
+          return clock.tick(nowMs);
+        };
+        for (const update of updates) {
+          const existing = byId.get(update.itemId);
+          if (!existing || existing.deletedAt) {
+            unchanged += 1;
+            continue;
+          }
+          const patch = update.patch;
+          const candidate: Item = { ...existing };
+          if (patch.brand !== undefined) candidate.brand = clampText(patch.brand, 80);
+          if (patch.pkg !== undefined) candidate.pkg = clampText(patch.pkg, 80);
+          if (patch.category !== undefined) candidate.category = normalizeCategory(patch.category);
+          if (patch.description !== undefined) candidate.description = clampText(patch.description, 500);
+          if (patch.params !== undefined) candidate.params = cleanParams(patch.params);
+          if (patch.datasheetUrl !== undefined) {
+            if (cleanLine(patch.datasheetUrl) && !safeUrl(patch.datasheetUrl)) {
+              throw new Error('数据手册链接需以 http:// 或 https:// 开头');
+            }
+            candidate.datasheetUrl = safeUrl(patch.datasheetUrl);
+          }
+          if (patch.productUrl !== undefined) {
+            if (cleanLine(patch.productUrl) && !safeUrl(patch.productUrl)) {
+              throw new Error('商品链接需以 http:// 或 https:// 开头');
+            }
+            candidate.productUrl = safeUrl(patch.productUrl);
+          }
+          if (patch.imageUrl !== undefined) {
+            if (cleanLine(patch.imageUrl) && !safeUrl(patch.imageUrl)) {
+              throw new Error('图片链接需以 http:// 或 https:// 开头');
+            }
+            candidate.imageUrl = safeUrl(patch.imageUrl);
+          }
+          if (patch.supplier !== undefined) candidate.supplier = clampText(patch.supplier, 60);
+          if (patch.notes !== undefined) candidate.notes = clampText(patch.notes, 2000, true);
+          if (!candidate.category) {
+            candidate.category = inferCategory({
+              description: candidate.description,
+              mpn: candidate.mpn,
+              pkg: candidate.pkg
+            });
+          }
+          if (metadataEquals(existing, candidate)) {
+            unchanged += 1;
+            continue;
+          }
+          candidate.lww = tick();
+          candidate.updatedAt = nowIso;
+          byId.set(candidate.id, candidate);
+          touched.set(candidate.id, candidate);
+          updated += 1;
+        }
+        if (touched.size > 0) await this.db.items.bulkPut(Array.from(touched.values()));
+        if (clockTouched) {
+          await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
+        }
+        return { updated, unchanged, items: Array.from(touched.values()) };
+      });
+    });
+    if (result.updated > 0) this.emitChange();
+    return result;
+  }
+
+  /**
+   * 按立创阶梯价补全“零价格”物料的移动均价。
+   * - 已有非 0 单价（含并发后变为非 0）的条目一律跳过，不覆盖；
+   * - 以 delta = 0 的成本调整流水记录，不改变库存数量；同步时由流水重放得到一致成本；
+   * - 同一批变更汇总为一张可撤销的调整单，撤销后恢复补全前成本。
+   */
+  async applyCostBasisUpdates(
+    updates: CostBasisUpdate[],
+    opts: { actor: string; note?: string; createdAt?: string }
+  ): Promise<CostBasisBatchResult> {
+    if (updates.length === 0) return { updated: 0, skipped: 0, operation: null, movements: [] };
+    const result = await this.runExclusive(async () => {
+      const { iso: nowIso } = parseIsoOrNow(opts.createdAt);
+      const actor = clampText(opts.actor, 30) || '我';
+      return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, async () => {
+        const all = await this.db.items.toArray();
+        const byId = new Map(all.map((item) => [item.id, item]));
+        const touched = new Map<string, Item>();
+        const movements: Movement[] = [];
+        const opId = uid('op');
+        let skipped = 0;
+        for (const update of updates) {
+          const existing = byId.get(update.itemId);
+          if (!existing || existing.deletedAt) {
+            skipped += 1;
+            continue;
+          }
+          const rounded = Number.isFinite(update.unitCost) ? roundCost(update.unitCost) : 0;
+          if (rounded <= 0 || existing.unitCost !== 0) {
+            skipped += 1;
+            continue;
+          }
+          const changed: Item = { ...existing, unitCost: rounded };
+          byId.set(changed.id, changed);
+          touched.set(changed.id, changed);
+          movements.push({
+            id: uid('mv'),
+            operationId: opId,
+            itemId: changed.id,
+            itemLabel: itemLabel(changed),
+            itemMeta: itemMeta(changed),
+            type: 'adjust',
+            delta: 0,
+            unitCost: rounded,
+            costBefore: existing.unitCost,
+            project: '',
+            createdAt: nowIso,
+            actor,
+            note: `补全立创阶梯价：原移动均价 ¥${existing.unitCost.toFixed(4)} → ¥${rounded.toFixed(4)}`,
+            source: 'import'
+          });
+        }
+        let operation: Operation | null = null;
+        if (movements.length > 0) {
+          operation = {
+            id: opId,
+            kind: 'adjust',
+            method: 'import',
+            title: '立创价格补全',
+            ref: '',
+            project: '',
+            actor,
+            note:
+              clampText(opts.note, 1000, true) ||
+              `为 ${movements.length} 个零价格条目补全立创阶梯价；已有非 0 单价未修改`,
+            createdAt: nowIso
+          };
+          await this.db.items.bulkPut(Array.from(touched.values()));
+          await this.db.movements.bulkAdd(movements);
+          await this.db.operations.add(operation);
+        }
+        return { updated: movements.length, skipped, operation, movements };
+      });
+    });
+    if (result.updated > 0) this.emitChange();
+    return result;
+  }
+
   async archiveItem(itemId: string): Promise<Item> {
     const result = await this.runExclusive(async () => {
       const clock = await this.loadClock();
@@ -1055,6 +1252,35 @@ export class InventoryRepository {
 
         for (const m of origMovements) {
           const current = working.get(m.itemId)!;
+          if (m.delta === 0) {
+            // 成本补全流水不涉及库存数量，冲正时恢复补全前的移动均价。
+            const restoreCost =
+              typeof m.costBefore === 'number' && Number.isFinite(m.costBefore)
+                ? Math.max(0, m.costBefore)
+                : current.unitCost;
+            const restored: Item = { ...current, unitCost: restoreCost };
+            working.set(m.itemId, restored);
+            reverseMovements.push({
+              id: uid('mv'),
+              operationId: newOpId,
+              itemId: m.itemId,
+              itemLabel: itemLabel(restored),
+              itemMeta: itemMeta(restored),
+              type: 'adjust',
+              delta: 0,
+              unitCost: restoreCost,
+              costBefore: current.unitCost,
+              project: original.project,
+              createdAt: nowIso,
+              actor,
+              note: `冲正：${original.title}`,
+              source: 'system',
+              isReversal: true,
+              reversesOperationId: original.id,
+              ...(original.isDemo || m.isDemo ? { isDemo: true } : {})
+            });
+            continue;
+          }
           const revDelta = -m.delta;
           if (current.stock + revDelta < 0) {
             throw new Error(

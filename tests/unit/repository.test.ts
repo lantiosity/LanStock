@@ -3,7 +3,8 @@ import { createDb, type LanStockDB } from '@/db/db';
 import { createRepository, type InventoryRepository } from '@/db/repository';
 import { AsyncMutex } from '@/lib/lock';
 import { STORAGE_KEYS } from '@/lib/constants';
-import type { InboundInput } from '@/types';
+import { mergeSyncData, replayStockCost } from '@/lib/sync/merge';
+import type { InboundInput, SyncData } from '@/types';
 import type { ParsedInventoryRow } from '@/lib/parsers/inventory-import';
 
 let seq = 0;
@@ -629,5 +630,202 @@ describe('仓储：盘点、编辑、归档与导入', () => {
     expect(auto.iconMode).toBe('auto');
     item = (await repo.db.items.toArray()).find((i) => i.id === id)!;
     expect(item.iconMode).toBe('auto');
+  });
+});
+
+describe('仓储：立创资料批量补全', () => {
+  it('批量补齐缺失资料且保留备注、库存、成本、库位与批次，跳过归档和不存在条目', async () => {
+    const repo = setup();
+    await repo.init();
+    const inbound = await repo.inbound(
+      [
+        baseInput({
+          lcscCode: 'C1001',
+          mpn: 'META-FILL-1',
+          imageUrl: '',
+          params: { 工作电压: '4.5V' },
+          notes: '重点备注不可覆盖',
+          location: 'M-01',
+          batch: 'BATCH-M1',
+          unitCost: 3.21
+        }),
+        baseInput({
+          lcscCode: 'C1002',
+          mpn: 'META-ARCHIVED',
+          location: 'M-02',
+          unitCost: 1.5
+        })
+      ],
+      { method: 'manual', actor: '测试员', createdAt: '2026-12-29T01:00:00.000Z' }
+    );
+    const target = inbound.results[0].item;
+    const toArchive = inbound.results[1].item;
+    const beforeLww = target.lww;
+
+    await repo.adjustStock(toArchive.id, 0, { actor: '测试员' });
+    await repo.archiveItem(toArchive.id);
+
+    const result = await repo.updateItemMetadataBatch(
+      [
+        {
+          itemId: target.id,
+          patch: {
+            imageUrl: 'https://alimg.szlcsc.com/upload/public/product/middle/meta-fill.jpg',
+            params: { 工作电压: '4.5V', 输出电流: '200mA' },
+            category: '555定时器/计时器',
+            brand: 'TI(德州仪器)',
+            pkg: 'SOIC-8',
+            description: '精密定时器',
+            datasheetUrl: 'https://datasheet.example/meta-fill.pdf',
+            productUrl: 'https://item.szlcsc.com/8070.html',
+            supplier: '立创商城'
+          }
+        },
+        { itemId: 'item-missing', patch: { brand: '不存在' } },
+        { itemId: toArchive.id, patch: { brand: '已归档不应更新' } }
+      ],
+      { createdAt: '2026-12-29T02:00:00.000Z' }
+    );
+
+    expect(result.updated).toBe(1);
+    expect(result.unchanged).toBe(2);
+    const updated = (await repo.db.items.get(target.id))!;
+    expect(updated).toMatchObject({
+      imageUrl: 'https://alimg.szlcsc.com/upload/public/product/middle/meta-fill.jpg',
+      params: { 工作电压: '4.5V', 输出电流: '200mA' },
+      category: '555定时器/计时器',
+      brand: 'TI(德州仪器)',
+      pkg: 'SOIC-8',
+      description: '精密定时器',
+      datasheetUrl: 'https://datasheet.example/meta-fill.pdf',
+      productUrl: 'https://item.szlcsc.com/8070.html',
+      supplier: '立创商城',
+      notes: '重点备注不可覆盖',
+      stock: 10,
+      unitCost: 3.21,
+      location: 'M-01',
+      batch: 'BATCH-M1',
+      lcscCode: 'C1001',
+      mpn: 'META-FILL-1',
+      updatedAt: '2026-12-29T02:00:00.000Z'
+    });
+    expect(updated.lww > beforeLww).toBe(true);
+
+    const archived = (await repo.db.items.get(toArchive.id))!;
+    expect(archived.brand).toBe('ST(意法半导体)');
+    expect(archived.deletedAt).toBeTruthy();
+
+    // 重复提交相同内容不会推进 HLC
+    const again = await repo.updateItemMetadataBatch(
+      [{ itemId: target.id, patch: { brand: 'TI(德州仪器)' } }],
+      { createdAt: '2026-12-29T03:00:00.000Z' }
+    );
+    expect(again.updated).toBe(0);
+    expect(again.unchanged).toBe(1);
+    expect((await repo.db.items.get(target.id))!.lww).toBe(updated.lww);
+  });
+});
+
+describe('仓储：零价格立创成本补全', () => {
+  it('只为零单价条目写成本调整流水，重放、同步合并与撤销后成本一致', async () => {
+    const repo = setup();
+    await repo.init();
+    const inbound = await repo.inbound(
+      [
+        baseInput({ lcscCode: 'C2001', mpn: 'ZERO-COST', qty: 10, unitCost: 0, location: 'Z-01' }),
+        baseInput({ lcscCode: 'C2002', mpn: 'KEEP-COST', qty: 5, unitCost: 4.5, location: 'Z-02' })
+      ],
+      { method: 'import', actor: '测试员', title: '库存导入', createdAt: '2026-12-29T01:00:00.000Z' }
+    );
+    const zero = inbound.results[0].item;
+    const keep = inbound.results[1].item;
+    expect(zero.unitCost).toBe(0);
+
+    const applied = await repo.applyCostBasisUpdates(
+      [
+        { itemId: zero.id, unitCost: 2.34 },
+        { itemId: keep.id, unitCost: 0.01 },
+        { itemId: 'item-missing', unitCost: 1 }
+      ],
+      { actor: '测试员', note: '测试立创价格补全', createdAt: '2026-12-29T02:00:00.000Z' }
+    );
+
+    expect(applied.updated).toBe(1);
+    expect(applied.skipped).toBe(2);
+    expect(applied.movements).toHaveLength(1);
+    expect(applied.movements[0]).toMatchObject({
+      itemId: zero.id,
+      type: 'adjust',
+      delta: 0,
+      unitCost: 2.34,
+      costBefore: 0,
+      source: 'import'
+    });
+    expect(applied.operation).toMatchObject({
+      kind: 'adjust',
+      method: 'import',
+      title: '立创价格补全',
+      actor: '测试员'
+    });
+
+    const zeroAfter = (await repo.db.items.get(zero.id))!;
+    const keepAfter = (await repo.db.items.get(keep.id))!;
+    expect(zeroAfter).toMatchObject({ stock: 10, unitCost: 2.34 });
+    expect(zeroAfter.lww).toBe(zero.lww);
+    expect(keepAfter).toMatchObject({ stock: 5, unitCost: 4.5 });
+
+    const allAfter = await repo.db.movements.toArray();
+    const replayZero = replayStockCost(allAfter.filter((m) => m.itemId === zero.id));
+    expect(replayZero).toEqual({ stock: 10, unitCost: 2.34, hasMovements: true });
+
+    // 两端分别持有补全前 / 补全后的数据，同步合并后成本都按流水重放为一致结果。
+    const inboundOp = inbound.operation!;
+    const inboundMovements = allAfter.filter((m) => m.operationId === inboundOp.id);
+    const beforeSync: SyncData = {
+      schemaVersion: 1,
+      generatedAt: '2026-12-29T03:00:00.000Z',
+      items: [{ ...zero, stock: 10, unitCost: 0 }, keep],
+      movements: inboundMovements,
+      operations: [inboundOp],
+      devices: []
+    };
+    const afterSync: SyncData = {
+      ...beforeSync,
+      generatedAt: '2026-12-29T02:30:00.000Z',
+      items: [zeroAfter, keepAfter],
+      movements: allAfter,
+      operations: [inboundOp, applied.operation!]
+    };
+    for (const [left, right] of [
+      [beforeSync, afterSync],
+      [afterSync, beforeSync]
+    ] as const) {
+      const { merged } = mergeSyncData(left, right);
+      const mergedZero = merged.items.find((i) => i.id === zero.id)!;
+      const mergedKeep = merged.items.find((i) => i.id === keep.id)!;
+      expect(mergedZero).toMatchObject({ stock: 10, unitCost: 2.34 });
+      expect(mergedKeep).toMatchObject({ stock: 5, unitCost: 4.5 });
+    }
+
+    await repo.undoOperation(applied.operation!.id, {
+      actor: '测试员',
+      createdAt: '2026-12-29T04:00:00.000Z'
+    });
+    const restored = (await repo.db.items.get(zero.id))!;
+    expect(restored).toMatchObject({ stock: 10, unitCost: 0 });
+    const afterUndo = await repo.db.movements.toArray();
+    const reversal = afterUndo.find((m) => m.isReversal && m.itemId === zero.id)!;
+    expect(reversal).toMatchObject({
+      delta: 0,
+      type: 'adjust',
+      unitCost: 0,
+      costBefore: 2.34,
+      reversesOperationId: applied.operation!.id
+    });
+    expect(replayStockCost(afterUndo.filter((m) => m.itemId === zero.id))).toEqual({
+      stock: 10,
+      unitCost: 0,
+      hasMovements: true
+    });
   });
 });

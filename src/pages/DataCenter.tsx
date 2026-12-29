@@ -41,6 +41,8 @@ import {
 import { repo } from '@/db/repository';
 import type { ImportMode, ImportSummary } from '@/db/repository';
 import { enrichInventoryRows, type InventoryEnrichmentStats } from '@/lib/lcsc-enrichment';
+import { beginLcscEnrichment, preemptForForeground } from '@/lib/lcsc-enrichment-runtime';
+import { findExistingItem } from '@/lib/inventory';
 import { useApp } from '@/context/AppContext';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
@@ -256,7 +258,7 @@ export default function DataCenter() {
             <br />
             含立创编号的行会自动补全立创主图、参数与类目（查询失败不影响导入）。
             {importLcscPrice
-              ? '已勾选“从立创商城导入价格”：按每行导入数量匹配立创阶梯价写入单价，未查到价格时保留表格原价。'
+              ? '已勾选“从立创商城导入价格”：仅对库存单价为 0 的行按导入数量匹配立创阶梯价写入库存单价；已有非 0 单价（导入行或匹配到的现有库存条目）不导入立创价格，未查到价格时保留原价。'
               : '未勾选“从立创商城导入价格”：单价沿用表格内容。'}
             {importLcscPrice && lcscCodeCount > 20
               ? '本次编号较多，价格查询会按立创接口限流自动等待（约每 20 个编号等待 1 分钟），导入中可点击“跳过剩余价格”。'
@@ -268,6 +270,16 @@ export default function DataCenter() {
       tone: mode === 'stocktake' ? 'accent' : 'primary'
     });
     if (!ok) return;
+    const foregroundReady = await preemptForForeground('import');
+    if (!foregroundReady) {
+      toast.warning('正在补全立创信息', '请等待当前立创信息补全完成后再导入。');
+      return;
+    }
+    const runHandle = beginLcscEnrichment('import');
+    if (!runHandle) {
+      toast.warning('立创任务正在进行', '请稍后重试导入。');
+      return;
+    }
     const priceRequested = importLcscPrice;
     skipPriceRef.current = false;
     setSkippingPrice(false);
@@ -277,15 +289,26 @@ export default function DataCenter() {
     try {
       const estimatedCodes = new Set(result.rows.map((row) => row.lcscCode).filter(Boolean)).size;
       setEnrichProgress(estimatedCodes > 0 ? { done: 0, total: estimatedCodes } : null);
+      const freshItems = (await repo.loadAll()).items;
+      const existingUnitCosts = result.rows.map((row) => {
+        const existing = findExistingItem(freshItems, {
+          lcscCode: row.lcscCode,
+          mpn: row.mpn,
+          location: row.location,
+          batch: row.batch
+        });
+        return existing?.unitCost ?? 0;
+      });
       const enriched = await enrichInventoryRows(result.rows, {
         importPrice: priceRequested,
+        existingUnitCosts,
         onProgress: (done, total) => setEnrichProgress({ done, total }),
         onPriceProgress: (done, total) => {
           setPriceProgress({ done, total });
           setPriceWaitSeconds(null);
         },
         onPriceWait: (info) => setPriceWaitSeconds(Math.max(1, Math.ceil(info.waitMs / 1000))),
-        shouldStopPrice: () => skipPriceRef.current
+        shouldStopPrice: () => skipPriceRef.current || runHandle.shouldStop()
       });
       setEnrichProgress(null);
       setPriceProgress(null);
@@ -315,7 +338,7 @@ export default function DataCenter() {
           ? `，按立创阶梯价写入 ${stats.priceRows} 行单价${
               stats.priceMissingRows > 0 ? `（${stats.priceMissingRows} 行保留原价）` : ''
             }`
-          : '，未获取到可用立创价格（保留原单价）'
+          : '，未写入立创价格（保留原单价）'
         : '';
       toast.success(
         `${label}完成`,
@@ -330,6 +353,7 @@ export default function DataCenter() {
       setPriceWaitSeconds(null);
       setSkippingPrice(false);
       skipPriceRef.current = false;
+      runHandle.finish();
     }
   };
 
@@ -630,7 +654,7 @@ export default function DataCenter() {
                       <span>
                         <strong>从立创商城导入价格</strong>
                         <small>
-                          可选：按每行导入数量匹配立创阶梯价写入库存单价，未查到价格时保留表格原价。
+                          可选：仅对库存单价为 0 的行按导入数量匹配立创阶梯价写入库存单价；已有非 0 单价（导入行或匹配到的现有库存条目）不导入立创价格，未查到价格时保留表格原价。
                           {mode === 'merge'
                             ? '新条目直接采用该价格；已有条目按该价格作为本次入库成本重算移动加权均价。'
                             : mode === 'stocktake'
@@ -642,7 +666,7 @@ export default function DataCenter() {
                     {importLcscPrice && lcscCodeCount > 20 && (
                       <p className="import-lcsc-ratehint">
                         本次含 {lcscCodeCount} 个立创编号：主图与参数可快速补全；立创价格接口约每 20 个编号触发限流并需等待约
-                        1 分钟，全部价格预计约 {Math.ceil(lcscCodeCount / 20)} 分钟。可在导入中点击「跳过剩余价格」，或取消勾选价格先快速导入。
+                        1 分钟，价格获取最多预计约 {Math.ceil(lcscCodeCount / 20)} 分钟（仅零单价行会查询）。可在导入中点击「跳过剩余价格」，或取消勾选价格先快速导入。
                       </p>
                     )}
                   </div>

@@ -76,6 +76,11 @@ export type Movement = {
   type: MovementType;
   delta: number;
   unitCost: number;
+  /**
+   * 仅 delta === 0 的“成本补全”调整流水使用：
+   * 记录调整前的移动均价，撤销时用于恢复原成本。
+   */
+  costBefore?: number;
   project: string;
   createdAt: string;
   actor: string;

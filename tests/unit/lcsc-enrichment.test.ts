@@ -230,11 +230,12 @@ describe('立创主图 / 参数补全', () => {
 
   it('库存导入开启价格选项时按数量匹配阶梯价，未查到价格的行保留原价', async () => {
     const rows = [
-      makeRow({ rowNo: 2, lcscCode: 'C7593', qty: 10, unitCost: 9.99 }),
-      makeRow({ rowNo: 3, lcscCode: 'c7593', mpn: 'NE555DR', qty: 1, unitCost: 9.99 }),
-      makeRow({ rowNo: 4, lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 100, unitCost: 0.01 }),
-      makeRow({ rowNo: 5, lcscCode: 'C0001', mpn: 'NOT-FOUND', qty: 5, unitCost: 2.5 }),
-      makeRow({ rowNo: 6, lcscCode: '', mpn: 'NO-CODE', qty: 3, unitCost: 1.2 })
+      makeRow({ rowNo: 2, lcscCode: 'C7593', qty: 10, unitCost: 0 }),
+      makeRow({ rowNo: 3, lcscCode: 'c7593', mpn: 'NE555DR', qty: 1, unitCost: 0 }),
+      makeRow({ rowNo: 4, lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 100, unitCost: 0 }),
+      makeRow({ rowNo: 5, lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 500, unitCost: 3.33 }),
+      makeRow({ rowNo: 6, lcscCode: 'C0001', mpn: 'NOT-FOUND', qty: 5, unitCost: 2.5 }),
+      makeRow({ rowNo: 7, lcscCode: '', mpn: 'NO-CODE', qty: 3, unitCost: 1.2 })
     ];
     const lookup = vi.fn(async (code: string) => {
       if (code === 'C0001') return null;
@@ -255,33 +256,70 @@ describe('立创主图 / 参数补全', () => {
       foundCodes: 2,
       notFoundCodes: 1,
       failedCodes: 0,
-      enrichedRows: 3,
+      enrichedRows: 4,
       priceRows: 3,
-      priceMissingRows: 1
+      priceMissingRows: 2
     });
     expect(enriched[0].unitCost).toBe(0.38);
     expect(enriched[1].unitCost).toBe(0.5);
     expect(enriched[2].unitCost).toBe(7.8);
-    expect(enriched[3].unitCost).toBe(2.5);
-    expect(enriched[4].unitCost).toBe(1.2);
+    // 已有非 0 单价的导入行不导入立创价格。
+    expect(enriched[3].unitCost).toBe(3.33);
+    expect(enriched[4].unitCost).toBe(2.5);
+    expect(enriched[5].unitCost).toBe(1.2);
     expect(lookup).toHaveBeenCalledTimes(3);
     expect(progress[progress.length - 1]).toEqual([3, 3]);
   });
 
+  it('匹配到的现有库存条目已有非 0 移动均价时，同样不导入立创价格', async () => {
+    const rows = [
+      makeRow({ rowNo: 2, lcscCode: 'C7593', qty: 10, unitCost: 0 }),
+      makeRow({ rowNo: 3, lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 100, unitCost: 0 })
+    ];
+    const lookup = vi.fn(async (code: string) => {
+      if (code === 'C8734') {
+        return makeProduct({
+          lcscCode: 'C8734',
+          mpn: 'STM32F103C8T6',
+          priceTiers: [{ start: 100, end: -1, price: 7.8 }]
+        });
+      }
+      return makeProduct();
+    });
+
+    const { rows: enriched, stats } = await enrichInventoryRows(rows, {
+      importPrice: true,
+      lookup,
+      existingUnitCosts: [2.5, 0]
+    });
+
+    expect(enriched[0].unitCost).toBe(0);
+    expect(enriched[1].unitCost).toBe(7.8);
+    expect(stats).toMatchObject({
+      priceRequested: true,
+      requestedCodes: 2,
+      foundCodes: 2,
+      enrichedRows: 2,
+      priceRows: 1,
+      priceMissingRows: 1
+    });
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
   it('主图/参数走详情查询、阶梯价单独走搜索查询时仍按编号去重并支持仅链接行', async () => {
     const rows = [
-      makeRow({ rowNo: 2, lcscCode: 'C7593', qty: 10, unitCost: 9.99 }),
-      makeRow({ rowNo: 3, lcscCode: 'C7593', qty: 1, unitCost: 9.99 }),
-      makeRow({ rowNo: 4, lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 100, unitCost: 0.01 }),
+      makeRow({ rowNo: 2, lcscCode: 'C7593', qty: 10, unitCost: 0 }),
+      makeRow({ rowNo: 3, lcscCode: 'C7593', qty: 1, unitCost: 0 }),
+      makeRow({ rowNo: 4, lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 100, unitCost: 0 }),
       makeRow({
         rowNo: 5,
         lcscCode: '',
         mpn: 'URL-ONLY',
         productUrl: 'https://item.szlcsc.com/54645995.html',
         qty: 5,
-        unitCost: 0.01
+        unitCost: 0
       }),
-      makeRow({ rowNo: 6, lcscCode: 'C0001', mpn: 'NOT-FOUND', qty: 5, unitCost: 2.5 })
+      makeRow({ rowNo: 6, lcscCode: 'C0001', mpn: 'NOT-FOUND', qty: 5, unitCost: 0 })
     ];
     const detailLookup = vi.fn(async (target: { lcscCode?: string; productUrl?: string }) => {
       if (target.productUrl?.includes('/54645995.html')) {
@@ -358,7 +396,7 @@ describe('立创主图 / 参数补全', () => {
       imageUrl: 'https://alimg.szlcsc.com/source-url-only.jpg',
       params: { 发光颜色: '粉色' }
     });
-    expect(enriched[4].unitCost).toBe(2.5);
+    expect(enriched[4].unitCost).toBe(0);
   });
 
   it('阶梯价查询遇限流会共享冷却等待后重试，并支持用户跳过剩余价格', async () => {

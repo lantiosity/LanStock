@@ -257,14 +257,17 @@ export default function History() {
   const handleUndo = async (view: OperationView) => {
     const op = view.operation;
     const kindLabel = KIND_META[op.kind].label;
+    const isCostOnly = view.movements.length > 0 && view.movements.every((m) => m.delta === 0);
     const description =
-      op.kind === 'inbound'
+      isCostOnly
+        ? '撤销成本调整单只会恢复调整前的移动均价，不会改变库存数量；如果之后又发生过出入库或调价，将按冲正流水重新计算成本。'
+        : op.kind === 'inbound'
         ? '撤销入库单会从当前库存中扣回本单入库的数量。如果这些库存已经被出库或调整消耗，撤销可能因库存不足而失败。撤销后对应的扫码 pdi 会被释放。'
         : op.kind === 'outbound'
           ? '撤销出库单会把本单扣减的数量按原批次加回库存，并按原出库成本重新计算移动加权均价。'
           : '撤销调整单会把库存恢复为调整前的数量。若原调整是盘盈且已被消耗，可能因库存不足而无法撤销。';
     const ok = await confirm({
-      title: `撤销这张${kindLabel}？`,
+      title: isCostOnly ? '撤销这张成本调整单？' : `撤销这张${kindLabel}？`,
       description: (
         <span>
           <strong>{op.title}</strong>
@@ -285,7 +288,13 @@ export default function History() {
         note: `在流水中撤销原单 ${shortCode(op.id)}：${op.title}`
       });
       await refresh();
-      toast.success('已撤销并生成冲正单', `${op.title} · 库存已按原批次回退，冲正单 ${shortCode(res.operation.id)} 已写入流水。`);
+      const undoneCostOnly = res.reverseMovements.every((m) => m.delta === 0);
+      toast.success(
+        '已撤销并生成冲正单',
+        undoneCostOnly
+          ? `${op.title} · 移动均价已恢复为调整前数值，冲正单 ${shortCode(res.operation.id)} 已写入流水。`
+          : `${op.title} · 库存已按原批次回退，冲正单 ${shortCode(res.operation.id)} 已写入流水。`
+      );
       const next = new URLSearchParams(searchParams);
       if (kind !== 'all' && kind !== 'reversal') next.delete('kind');
       next.set('focus', res.operation.id);
@@ -483,7 +492,16 @@ export default function History() {
                               <tbody>
                                 {view.movements.map((m) => {
                                   const item = itemMap.get(m.itemId);
-                                  const dirLabel = m.isReversal ? '冲正' : m.type === 'in' ? '入库' : m.type === 'out' ? '出库' : '调整';
+                                  const isCostOnly = m.delta === 0;
+                                  const dirLabel = isCostOnly
+                                    ? '调价'
+                                    : m.isReversal
+                                      ? '冲正'
+                                      : m.type === 'in'
+                                        ? '入库'
+                                        : m.type === 'out'
+                                          ? '出库'
+                                          : '调整';
                                   const dirTone = m.isReversal ? 'purple' : m.type === 'in' ? 'green' : m.type === 'out' ? 'amber' : 'blue';
                                   return (
                                     <tr key={m.id}>
@@ -500,9 +518,16 @@ export default function History() {
                                         </div>
                                       </td>
                                       <td><Badge tone={dirTone}>{dirLabel}</Badge></td>
-                                      <td className={cn('num history-delta', m.delta >= 0 ? 'positive' : 'negative')}>{m.delta >= 0 ? '+' : ''}{formatNumber(m.delta)}</td>
-                                      <td className="num">{formatUnitPrice(m.unitCost)}</td>
-                                      <td className="num">{formatMoney(Math.abs(m.delta) * m.unitCost)}</td>
+                                      <td className={cn('num history-delta', m.delta >= 0 ? 'positive' : 'negative')}>
+                                        {isCostOnly ? '—' : `${m.delta >= 0 ? '+' : ''}${formatNumber(m.delta)}`}
+                                      </td>
+                                      <td className="num">
+                                        {formatUnitPrice(m.unitCost)}
+                                        {isCostOnly && typeof m.costBefore === 'number' && (
+                                          <small className="muted"> 原 {formatUnitPrice(m.costBefore)}</small>
+                                        )}
+                                      </td>
+                                      <td className="num">{isCostOnly ? '—' : formatMoney(Math.abs(m.delta) * m.unitCost)}</td>
                                       <td>
                                         <div className="history-line-note">
                                           {m.note || '—'}

@@ -15,6 +15,7 @@ import { SyncProvider } from '@/context/SyncContext';
 import { ThemeProvider } from '@/context/ThemeContext';
 import { AndroidBackHandler } from '@/components/layout/AndroidBackHandler';
 import { ImageSyncHost } from '@/components/ImageSyncHost';
+import { LcscInfoSyncHost } from '@/components/LcscInfoSyncHost';
 import { ANDROID_BACK_EVENT } from '@/lib/android-back';
 import { applyThemePreference, readThemePreference } from '@/lib/theme';
 
@@ -52,6 +53,7 @@ async function bootstrap(): Promise<void> {
                 <ServerStorageProvider>
                   <SyncProvider>
                     <ImageSyncHost />
+                    <LcscInfoSyncHost />
                     <App />
                   </SyncProvider>
                 </ServerStorageProvider>
