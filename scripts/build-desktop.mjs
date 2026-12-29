@@ -23,6 +23,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { pack as tarPack } from 'tar-stream';
+import { fileURLToPath } from 'node:url';
 import { PACKAGE_VERSION, RELEASE_DIR, registerReleaseArtifact } from './lib/release.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -36,6 +37,14 @@ const BUILD_OUT_DIR = path.join(ROOT, 'build', 'desktop');
 const DESKTOP_RELEASE_DIR = path.join(RELEASE_DIR, 'desktop');
 const ASSETS_DIR = path.join(ROOT, 'build-resources');
 const MIRROR = (process.env.ELECTRON_MIRROR || 'https://registry.npmmirror.com/-/binary/electron/').replace(/\/?$/, '/');
+// Electron 官方发布校验清单（信任根）：GitHub Releases 为官方发布通道；ELECTRON_MIRROR 仅用于下载 zip，
+// 绝不能作为校验清单的信任来源。Linux armv7l 固定使用 Electron 40.10.6（当前 Electron 45 不再提供该架构），
+// 其哈希固化自官方 v40.10.6 SHASUMS256.txt：
+// https://github.com/electron/electron/releases/download/v40.10.6/SHASUMS256.txt
+const OFFICIAL_ELECTRON_RELEASES = 'https://github.com/electron/electron/releases/download';
+const PINNED_ELECTRON_SHA256 = new Map([
+  ['40.10.6/electron-v40.10.6-linux-armv7l.zip', '8cf7740943ce67162de75b46188d0ba1cb86074f02ccf0ff109b434a05b8e0c2']
+]);
 
 const require = createRequire(import.meta.url);
 // 宿主使用 7zip-bin 随包提供的当前平台 7za；目标应用携带的 7za 按目标 platform/arch 映射。
@@ -74,6 +83,13 @@ function parseArgs(argv) {
   return args;
 }
 
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = fileURLToPath(import.meta.url);
+  return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
 async function sha256(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -84,28 +100,58 @@ async function sha256(filePath) {
   });
 }
 
+function normalizeSha256(value) {
+  const hash = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return /^[0-9a-f]{64}$/.test(hash) ? hash : undefined;
+}
+
+function findChecksum(manifest, filename) {
+  const line = manifest
+    .split(/\r?\n/)
+    .find((item) => item.endsWith(`*${filename}`) || item.endsWith(` ${filename}`));
+  return normalizeSha256(line?.trim().split(/\s+/)[0]);
+}
+
+/** 官方 SHASUMS256.txt 只从 GitHub Releases 获取并按版本缓存，绝不读取镜像提供的校验清单。 */
+async function loadOfficialChecksums(electronVersion) {
+  const cacheFile = path.join(CACHE_DIR, `SHASUMS256-v${electronVersion}.official.txt`);
+  if (fs.existsSync(cacheFile)) return fs.readFileSync(cacheFile, 'utf8');
+  const url = `${OFFICIAL_ELECTRON_RELEASES}/v${electronVersion}/SHASUMS256.txt`;
+  console.log(`获取 Electron ${electronVersion} 官方校验清单 … ${url}`);
+  const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+  if (!response.ok) throw new Error(`无法获取 Electron ${electronVersion} 的官方校验清单（HTTP ${response.status}）`);
+  const text = await response.text();
+  await fsp.mkdir(CACHE_DIR, { recursive: true });
+  await fsp.writeFile(cacheFile, text, 'utf8');
+  return text;
+}
+
+async function resolveExpectedElectronSha256(filename, electronVersion) {
+  // 1) 固化哈希优先：armv7l 的 40.10.6 不依赖镜像清单，也不受镜像篡改影响。
+  const pinned = PINNED_ELECTRON_SHA256.get(`${electronVersion}/${filename}`);
+  if (pinned) {
+    console.log(`使用固化的官方 SHA-256 校验 ${filename}`);
+    return pinned;
+  }
+  // 2) 默认 Electron 版本沿用随 npm 包分发的官方校验清单。
+  if (electronVersion === ELECTRON_VERSION) {
+    const checksumsFile = path.join(ROOT, 'node_modules', 'electron', 'checksums.json');
+    if (fs.existsSync(checksumsFile)) {
+      const checksums = JSON.parse(fs.readFileSync(checksumsFile, 'utf8'));
+      const expected = normalizeSha256(checksums[filename]);
+      if (expected) return expected;
+    }
+  }
+  // 3) 其他版本（例如 LANSTOCK_ARMHF_ELECTRON_VERSION 覆盖）回落到官方清单，而不是镜像清单。
+  const expected = findChecksum(await loadOfficialChecksums(electronVersion), filename);
+  if (!expected) throw new Error(`Electron 官方校验清单中没有 ${filename}`);
+  return expected;
+}
+
 async function ensureElectronZip(platform, arch, electronVersion) {
   const filename = `electron-v${electronVersion}-${platform}-${arch}.zip`;
   const destination = path.join(CACHE_DIR, filename);
-  let expected;
-  if (electronVersion === ELECTRON_VERSION) {
-    const checksums = JSON.parse(fs.readFileSync(path.join(ROOT, 'node_modules', 'electron', 'checksums.json'), 'utf8'));
-    expected = checksums[filename];
-  } else {
-    const sumsFile = path.join(CACHE_DIR, `SHASUMS256-${electronVersion}.txt`);
-    if (!fs.existsSync(sumsFile)) {
-      const response = await fetch(`${MIRROR}${electronVersion}/SHASUMS256.txt`, { signal: AbortSignal.timeout(60_000) });
-      if (!response.ok) throw new Error(`无法获取 Electron ${electronVersion} 的校验清单（HTTP ${response.status}）`);
-      await fsp.mkdir(CACHE_DIR, { recursive: true });
-      await fsp.writeFile(sumsFile, await response.text(), 'utf8');
-    }
-    const line = fs
-      .readFileSync(sumsFile, 'utf8')
-      .split(/\r?\n/)
-      .find((item) => item.endsWith(`*${filename}`) || item.endsWith(` ${filename}`));
-    expected = line?.trim().split(/\s+/)[0];
-  }
-  if (!expected) throw new Error(`Electron 校验清单中没有 ${filename}`);
+  const expected = await resolveExpectedElectronSha256(filename, electronVersion);
   if (fs.existsSync(destination)) {
     if ((await sha256(destination)) === expected) return destination;
     console.warn(`缓存校验失败，重新下载：${filename}`);
@@ -589,30 +635,36 @@ async function packageTarget(target) {
   logArtifact(otaInfo);
 }
 
-const options = parseArgs(process.argv.slice(2));
-const targets = ALL_TARGETS.filter(
-  (target) =>
-    (options.platform === 'all' || options.platform === target.platform || (options.platform === 'win' && target.platform === 'win32')) &&
-    (options.arch === 'all' || options.arch === target.arch)
-);
-if (targets.length === 0) throw new Error('没有匹配的构建目标');
-assertSevenZipAvailable();
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const targets = ALL_TARGETS.filter(
+    (target) =>
+      (options.platform === 'all' || options.platform === target.platform || (options.platform === 'win' && target.platform === 'win32')) &&
+      (options.arch === 'all' || options.arch === target.arch)
+  );
+  if (targets.length === 0) throw new Error('没有匹配的构建目标');
+  assertSevenZipAvailable();
 
-if (!options.skipBuild) {
-  run('node', ['scripts/generate-desktop-assets.mjs']);
-  run(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--mode', 'electron', '--outDir', 'dist-electron', '--emptyOutDir']);
-  run(process.execPath, ['scripts/build-desktop-main.mjs']);
+  if (!options.skipBuild) {
+    run('node', ['scripts/generate-desktop-assets.mjs']);
+    run(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--mode', 'electron', '--outDir', 'dist-electron', '--emptyOutDir']);
+    run(process.execPath, ['scripts/build-desktop-main.mjs']);
+  }
+  if (!fs.existsSync(path.join(ROOT, 'dist-electron', 'index.html')) || !fs.existsSync(path.join(ROOT, 'dist-desktop', 'main.cjs'))) {
+    throw new Error('缺少桌面构建产物，请移除 --skip-build 后重试');
+  }
+  await prepareStage();
+  await fsp.mkdir(DESKTOP_RELEASE_DIR, { recursive: true });
+  console.log(`桌面构建目标：${targets.map((target) => `${target.platform}-${target.arch}`).join(', ')}`);
+  const completed = [];
+  for (const target of targets) {
+    console.log(`\n=== 构建 ${target.platform}-${target.arch} ===`);
+    await packageTarget(target);
+    completed.push(`${target.platform}-${target.arch}`);
+  }
+  console.log(`\n全部桌面目标构建完成（${completed.length}/${targets.length}）：${completed.join(', ')}`);
 }
-if (!fs.existsSync(path.join(ROOT, 'dist-electron', 'index.html')) || !fs.existsSync(path.join(ROOT, 'dist-desktop', 'main.cjs'))) {
-  throw new Error('缺少桌面构建产物，请移除 --skip-build 后重试');
-}
-await prepareStage();
-await fsp.mkdir(DESKTOP_RELEASE_DIR, { recursive: true });
-console.log(`桌面构建目标：${targets.map((target) => `${target.platform}-${target.arch}`).join(', ')}`);
-const completed = [];
-for (const target of targets) {
-  console.log(`\n=== 构建 ${target.platform}-${target.arch} ===`);
-  await packageTarget(target);
-  completed.push(`${target.platform}-${target.arch}`);
-}
-console.log(`\n全部桌面目标构建完成（${completed.length}/${targets.length}）：${completed.join(', ')}`);
+
+if (isMainModule()) await main();
+
+export { ensureElectronZip, findChecksum, resolveExpectedElectronSha256 };
