@@ -23,7 +23,7 @@ import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
 import { APP_VERSION } from '@shared/version';
 import { PageHeader, InlineAlert, SectionHeading } from '@/components/ui/Misc';
-import { Button, buttonClass } from '@/components/ui/Button';
+import { Button } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Field';
 import { Badge } from '@/components/ui/Badge';
 import { BrandMark } from '@/components/layout/Logo';
@@ -47,6 +47,8 @@ export default function Settings() {
   const [seeding, setSeeding] = useState(false);
   const [clearingDemo, setClearingDemo] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
+  // 组件挂载时捕获一次“上次启动”时间，避免每次重渲染都随 Date.now() 变化。
+  const [launchedAt] = useState(() => Date.now());
 
   const totals = useMemo(() => inventoryTotals(items), [items]);
   const demoItems = items.filter((i) => i.isDemo);
@@ -386,7 +388,7 @@ export default function Settings() {
             )}
             <div className="settings-note-foot">
               <Lock size={14} />
-              <span>上次启动：{formatDateTime(Date.now())} · 仅用于本地会话</span>
+              <span>上次启动：{formatDateTime(launchedAt)} · 仅用于本地会话</span>
             </div>
           </div>
 

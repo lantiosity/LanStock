@@ -166,6 +166,27 @@ function parseStructuredFields(fields: Record<string, string>): Extract<QrParsed
   return { kind: 'package', raw: '', lcscCode: code, mpn, qty, pdi: pdi.trim(), orderNo: orderNo.trim(), extra };
 }
 
+/**
+ * 从纯文本中识别独立型号（如 `STM32F103C8T6`），用于扫码出库时按 MPN 兜底匹配库存。
+ *
+ * 只接受单个、不含空白的“字母 + 数字”型号 token；URL、包装码 / 键值文本、JSON 等结构化内容
+ * 以及含空白的句子一律返回空字符串，避免把任意文本误当型号。
+ */
+export function extractPlainMpn(raw: string): string {
+  const text = String(raw ?? '').trim();
+  if (text.length < 3 || text.length > 64) return '';
+  if (/\s/.test(text)) return '';
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || /^www\./i.test(text)) return '';
+  // 不含协议头的域名 / 路径（如 example.com/STM32F103C8T6）同样不是型号。
+  if (/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:\/.*)?$/.test(text)) return '';
+  if (text.includes('.') && text.includes('/')) return '';
+  if (/^localhost[:/]/i.test(text)) return '';
+  if (/[{}\[\]:;,=?"'<>\\|]/.test(text)) return '';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+\-#/()]*$/.test(text)) return '';
+  if (!/[A-Za-z]/.test(text) || !/\d/.test(text)) return '';
+  return normMpn(text);
+}
+
 /** 用于出库扫码时的兜底：尽量从原始内容中提取立创编号或型号。 */
 export function extractScanHint(raw: string): { lcscCode: string; mpn: string; qty: number | null; pdi: string } {
   const parsed = parseQrPayload(raw);
@@ -174,7 +195,8 @@ export function extractScanHint(raw: string): { lcscCode: string; mpn: string; q
     return { lcscCode: parsed.lcscCode, mpn: '', qty: null, pdi: '' };
   }
   if (parsed.kind === 'item-label') return { lcscCode: '', mpn: '', qty: null, pdi: '' };
-  return { lcscCode: extractLcscCode(raw), mpn: '', qty: null, pdi: '' };
+  const lcscCode = extractLcscCode(raw);
+  return { lcscCode, mpn: lcscCode ? '' : extractPlainMpn(raw), qty: null, pdi: '' };
 }
 
 export function makeItemLabelPayload(itemId: string): string {

@@ -79,9 +79,25 @@ export function toInventoryExportRecords(items: Item[]): InventoryExportRecord[]
   }));
 }
 
+/**
+ * CSV 公式注入防护（OWASP CSV Injection）。
+ *
+ * 文本单元格以 `=`、`+`、`-`、`@` 开头（允许前置空白 / 制表 / 回车 / 换行），
+ * 或以制表 / 回车 / 换行开头时，前置一个单引号，避免 Excel / WPS 等把用户数据当作公式执行。
+ * 只处理字符串，数值类型原样保留（负数数量、金额等不会被误转义成文本）。
+ */
+const CSV_FORMULA_PREFIX = /^[\s\u0000-\u001f]*[=+\-@]/;
+const CSV_CONTROL_PREFIX = /^[\t\r\n]/;
+
+function sanitizeCsvCell(value: unknown): unknown {
+  if (typeof value !== 'string' || value === '') return value;
+  if (CSV_FORMULA_PREFIX.test(value) || CSV_CONTROL_PREFIX.test(value)) return `'${value}`;
+  return value;
+}
+
 function csvString(columns: { header: string }[], rows: Array<Record<string, unknown>>): string {
   const fields = columns.map((c) => c.header);
-  const data = rows.map((row) => columns.map((c) => row[c.header] ?? ''));
+  const data = rows.map((row) => columns.map((c) => sanitizeCsvCell(row[c.header] ?? '')));
   return '\uFEFF' + Papa.unparse({ fields, data }, { newline: '\r\n' });
 }
 
@@ -219,12 +235,14 @@ const ACTIVITY_COLUMNS: ExportColumn<ActivityExportRecord>[] = [
   { key: 'note', header: '备注', width: 28, wrap: true }
 ];
 
-const DIRECTION_LABEL: Record<string, string> = {
+const DIRECTION_LABEL = {
   in: '入库',
   out: '出库',
-  adjust: '调整',
-  undo: '冲正'
-};
+  undo: '冲正',
+  price: '调价',
+  gain: '盘盈',
+  loss: '盘亏'
+} as const;
 
 const METHOD_LABEL: Record<string, string> = {
   order: '订单导入',
@@ -239,6 +257,15 @@ const METHOD_LABEL: Record<string, string> = {
   undo: '撤销冲正',
   system: '系统'
 };
+
+/** 流水导出“方向”列：冲正优先；入库 / 出库按类型；盘点调整再按数量变动区分调价、盘盈、盘亏。 */
+function activityDirection(m: Movement): string {
+  if (m.isReversal) return DIRECTION_LABEL.undo;
+  if (m.type === 'in') return DIRECTION_LABEL.in;
+  if (m.type === 'out') return DIRECTION_LABEL.out;
+  if (m.delta === 0) return DIRECTION_LABEL.price;
+  return m.delta > 0 ? DIRECTION_LABEL.gain : DIRECTION_LABEL.loss;
+}
 
 export function buildActivityExportRows(
   operations: Operation[],
@@ -255,11 +282,7 @@ export function buildActivityExportRows(
       const op = opMap.get(m.operationId);
       const item = itemMap.get(m.itemId);
       const method = op?.method ?? m.source;
-      let direction: string;
-      if (m.isReversal) direction = '冲正';
-      else if (m.type === 'in') direction = '入库';
-      else if (m.type === 'out') direction = '出库';
-      else direction = m.delta >= 0 ? '盘盈' : '盘亏';
+      const direction = activityDirection(m);
       const title = op?.title ?? '未知单据';
       return {
         time: formatDateTime(m.createdAt),

@@ -39,8 +39,8 @@ import { StockStatusBadge } from '@/components/ui/StockStatusBadge';
 import { ItemDrawer } from '@/components/inventory/ItemDrawer';
 import { cn } from '@/lib/cn';
 import { formatMoney, formatNumber, formatShortDateTime, formatUnitPrice } from '@/lib/format';
-import { itemStockState } from '@/lib/inventory';
-import { inventoryTotals, restockItemsOf } from '@/lib/selectors';
+import { itemStockState, safeText, sortInventoryItems, type InventorySortKey } from '@/lib/inventory';
+import { inventoryTotals } from '@/lib/selectors';
 import { exportInventory, type InventoryExportFormat } from '@/lib/exporters';
 import { printItemLabels } from '@/lib/labels';
 import {
@@ -51,7 +51,7 @@ import {
 import { beginLcscEnrichment, preemptForForeground } from '@/lib/lcsc-enrichment-runtime';
 
 type StatusFilter = 'all' | 'restock' | 'ok' | 'archived';
-type SortKey = 'smart' | 'updated' | 'stock-asc' | 'stock-desc' | 'value-desc' | 'name';
+type SortKey = InventorySortKey;
 
 const SORT_LABELS: Record<SortKey, string> = {
   smart: '需补货优先',
@@ -61,11 +61,6 @@ const SORT_LABELS: Record<SortKey, string> = {
   'value-desc': '估值从高到低',
   name: '按型号 A → Z'
 };
-
-function stateRank(item: Item): number {
-  const state = itemStockState(item);
-  return state === 'out' ? 0 : state === 'low' ? 1 : 2;
-}
 
 function matchesQuery(item: Item, query: string): boolean {
   if (!query) return true;
@@ -138,7 +133,7 @@ function ItemRowMenu({
 }
 
 export default function Inventory() {
-  const { items, settings, refresh } = useApp();
+  const { items, settings, serverStorage, refresh } = useApp();
   const toast = useToast();
   const confirm = useConfirm();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -150,6 +145,7 @@ export default function Inventory() {
   const [lcscProgress, setLcscProgress] = useState<InventoryLcscEnrichmentProgress | null>(null);
   const [lcscStopping, setLcscStopping] = useState(false);
   const lcscCancelRef = useRef<(() => void) | null>(null);
+  const serverMode = Boolean(serverStorage?.enabled);
 
   const statusParam = searchParams.get('status') ?? 'all';
   const status: StatusFilter = ['all', 'restock', 'ok', 'archived'].includes(statusParam) ? (statusParam as StatusFilter) : 'all';
@@ -161,13 +157,14 @@ export default function Inventory() {
 
   const totals = useMemo(() => inventoryTotals(items), [items]);
   const lcscSummary = useMemo(() => summarizeLcscEnrichment(items), [items]);
-  const restock = useMemo(() => restockItemsOf(items), [items]);
   const categories = useMemo(
-    () => Array.from(new Set(items.map((i) => i.category).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    () =>
+      Array.from(new Set(items.map((i) => safeText(i.category)).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN')),
     [items]
   );
   const locations = useMemo(
-    () => Array.from(new Set(items.map((i) => i.location).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    () =>
+      Array.from(new Set(items.map((i) => safeText(i.location)).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN')),
     [items]
   );
 
@@ -185,32 +182,7 @@ export default function Inventory() {
       if (location !== 'all' && item.location !== location) return false;
       return matchesQuery(item, query.trim());
     });
-    const byCreated = (a: Item, b: Item) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
-    list = list.slice();
-    if (sort === 'smart') {
-      if (status === 'archived') list.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '') || a.id.localeCompare(b.id));
-      else {
-        list.sort((a, b) => {
-          const r = stateRank(a) - stateRank(b);
-          if (r !== 0) return r;
-          const ra = a.minStock > 0 ? a.stock / a.minStock : Number.POSITIVE_INFINITY;
-          const rb = b.minStock > 0 ? b.stock / b.minStock : Number.POSITIVE_INFINITY;
-          if (ra !== rb) return ra - rb;
-          return byCreated(a, b);
-        });
-      }
-    } else if (sort === 'updated') {
-      list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
-    } else if (sort === 'stock-asc') {
-      list.sort((a, b) => a.stock - b.stock || a.mpn.localeCompare(b.mpn));
-    } else if (sort === 'stock-desc') {
-      list.sort((a, b) => b.stock - a.stock || a.mpn.localeCompare(b.mpn));
-    } else if (sort === 'value-desc') {
-      list.sort((a, b) => b.stock * b.unitCost - a.stock * a.unitCost || a.mpn.localeCompare(b.mpn));
-    } else {
-      list.sort((a, b) => a.mpn.localeCompare(b.mpn, 'zh-CN') || byCreated(a, b));
-    }
-    return list;
+    return sortInventoryItems(list, sort, status === 'archived');
   }, [items, status, category, location, query, sort]);
 
   const selectedVisible = useMemo(() => filtered.filter((i) => selected.has(i.id)), [filtered, selected]);
@@ -361,6 +333,10 @@ export default function Inventory() {
   };
 
   const handleSeed = async () => {
+    if (serverMode) {
+      toast.warning('团队服务器模式下不可载入演示数据', '请先退出团队服务器模式，避免将演示记录写入共享库存。');
+      return;
+    }
     setSeeding(true);
     try {
       const res = await seedDemoData(repo);
@@ -639,13 +615,24 @@ export default function Inventory() {
           <EmptyState
             icon={<PackageOpen size={30} />}
             title="库存还是空的"
-            description="从立创订单、包装二维码、立创商城搜索或手动录入开始建立你的元件库。也可以先载入一份演示数据看看完整效果。"
+            description={
+              serverMode
+                ? '当前为团队服务器模式，库存由团队共享。请从立创订单、包装二维码、立创商城搜索或手动录入开始建立元件库；演示数据仅在本地模式下可用。'
+                : '从立创订单、包装二维码、立创商城搜索或手动录入开始建立你的元件库。也可以先载入一份演示数据看看完整效果。'
+            }
             actions={
               <>
                 <Link to="/inbound" className={buttonClass('primary', 'md')}>
                   <Plus size={16} /> <span className="btn-label">选择入库方式</span>
                 </Link>
-                <Button variant="secondary" icon={<Sparkles size={16} />} loading={seeding} onClick={handleSeed}>
+                <Button
+                  variant="secondary"
+                  icon={<Sparkles size={16} />}
+                  loading={seeding}
+                  disabled={serverMode || seeding}
+                  title={serverMode ? '团队服务器模式下不可载入演示数据，请先退出团队服务器模式' : undefined}
+                  onClick={handleSeed}
+                >
                   载入演示数据
                 </Button>
               </>

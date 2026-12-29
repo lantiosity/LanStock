@@ -1,8 +1,7 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -35,6 +34,7 @@ import { cn } from '@/lib/cn';
 import { formatMoney, formatNumber, formatUnitPrice } from '@/lib/format';
 import { findExistingItem, itemStockState } from '@/lib/inventory';
 import { parseMoney, parseQty } from '@/lib/normalize';
+import { openExternalPage } from '@/lib/external-browser';
 
 const QUICK_QUERIES = ['STM32F103C8T6', 'C8734', 'NE555', '100nF 0603', 'AMS1117-3.3', 'SS34'];
 
@@ -86,6 +86,7 @@ export default function LcscSearch() {
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
   const qParam = (searchParams.get('q') ?? '').trim();
+  const lcscSiteSearchUrl = `https://so.szlcsc.com/global.html?k=${encodeURIComponent(qParam)}`;
   const pageParam = Math.max(1, Math.floor(Number(searchParams.get('page')) || 1));
   const [input, setInput] = useState(qParam);
   const [result, setResult] = useState<LcscSearchResponse | null>(null);
@@ -333,6 +334,13 @@ export default function LcscSearch() {
     }
   };
 
+  const handleOpenExternalLink = (event: ReactMouseEvent<HTMLAnchorElement>, url: string) => {
+    event.preventDefault();
+    void openExternalPage(url).catch(() => {
+      toast.error('无法打开系统浏览器', '请复制链接后在浏览器中手动打开');
+    });
+  };
+
   return (
     <div className="lcsc-page">
       <PageHeader
@@ -492,7 +500,12 @@ export default function LcscSearch() {
             <Info size={15} />
             <span>
               数据来自立创商城公开商品接口，价格均为人民币参考价，库存与价格以立创商城页面实时信息为准。当前页共 {result.items.length} 条，本页显示 {displayed.length} 条。
-              <a href={`https://so.szlcsc.com/global.html?k=${encodeURIComponent(qParam)}`} target="_blank" rel="noreferrer noopener">
+              <a
+                href={lcscSiteSearchUrl}
+                target="_blank"
+                rel="noreferrer noopener"
+                onClick={(event) => handleOpenExternalLink(event, lcscSiteSearchUrl)}
+              >
                 在立创商城打开 <ExternalLink size={12} />
               </a>
             </span>
@@ -606,12 +619,22 @@ export default function LcscSearch() {
                       </Button>
                       <div className="lcsc-links">
                         {product.productUrl && (
-                          <a href={product.productUrl} target="_blank" rel="noreferrer noopener">
+                          <a
+                            href={product.productUrl}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            onClick={(event) => handleOpenExternalLink(event, product.productUrl)}
+                          >
                             立创商品页 <ExternalLink size={12} />
                           </a>
                         )}
                         {product.datasheetUrl && (
-                          <a href={product.datasheetUrl} target="_blank" rel="noreferrer noopener">
+                          <a
+                            href={product.datasheetUrl}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            onClick={(event) => handleOpenExternalLink(event, product.datasheetUrl)}
+                          >
                             <FileText size={12} /> 数据手册
                           </a>
                         )}

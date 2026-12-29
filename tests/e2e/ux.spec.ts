@@ -28,9 +28,27 @@ test.describe('全局体验', () => {
 
   test('库存批量打印物料标签（二维码 + 型号）', async ({ page, context }) => {
     await context.addInitScript(() => {
-      window.print = () => undefined;
+      const target = window as Window & { __labelPrintCalls?: number };
+      target.__labelPrintCalls = 0;
+      // 预览窗口会继承本 stub，记录自动打印与手动点击打印的调用次数，避免弹出真实打印对话框。
+      window.print = () => {
+        target.__labelPrintCalls = (target.__labelPrintCalls ?? 0) + 1;
+      };
+    });
+    const cspViolations: string[] = [];
+    context.on('page', (popupPage) => {
+      popupPage.on('console', (message) => {
+        if (/Content Security Policy/i.test(message.text())) cspViolations.push(message.text());
+      });
     });
     await seedDemo(page);
+    // 生产静态服务（pnpm start）对页面下发 CSP：script-src 'self'，不含 unsafe-inline。
+    const csp = (await page.request.get('/')).headers()['content-security-policy'] ?? '';
+    const scriptSrc = csp
+      .split(';')
+      .map((directive) => directive.trim())
+      .find((directive) => directive.startsWith('script-src '));
+    expect(scriptSrc).toBe("script-src 'self'");
     await page.goto('/inventory');
     const row = page.locator('.inventory-row', { hasText: 'STM32F103C8T6' });
     await row.locator('input[type=checkbox]').check();
@@ -48,6 +66,17 @@ test.describe('全局体验', () => {
     await expect(popup.locator('.label .tag')).toHaveText('单片机(MCU/MPU/SOC)');
     await expect(popup.locator('.print-toolbar')).toBeVisible();
     await expect(popup.locator('.print-toolbar')).toContainText('95 × 40 mm');
+    const printCalls = () =>
+      popup.evaluate(() => (window as Window & { __labelPrintCalls?: number }).__labelPrintCalls ?? 0);
+    // 标签文档已移除内联脚本；生产 CSP 生效时自动打印仍由 opener 侧在加载完成后触发。
+    await expect(popup.locator('script')).toHaveCount(0);
+    await expect(popup.locator('[onclick], [onload]')).toHaveCount(0);
+    expect(await popup.locator('#label-print-btn').getAttribute('onclick')).toBeNull();
+    await expect.poll(printCalls, { timeout: 10_000 }).toBe(1);
+    // 点击预览窗口中的“打印 / 另存为 PDF”：opener 侧绑定的 click 监听器调用 print()。
+    await popup.locator('#label-print-btn').click();
+    await expect.poll(printCalls).toBe(2);
+    expect(cspViolations, '生产 CSP 不应拦截标签预览的打印交互').toEqual([]);
     const columns = await popup.locator('.label-grid').evaluate((element) => getComputedStyle(element).gridTemplateColumns);
     expect(columns.trim().split(/\s+/)).toHaveLength(2);
     // 打印媒体下隐藏预览工具栏与页眉，标签按 A4 版式输出。
@@ -58,6 +87,84 @@ test.describe('全局体验', () => {
     expect(printPadding).toBe('0px');
     await expect(popup.locator('.label')).toBeVisible();
     await popup.close();
+  });
+
+  test('物料抽屉外部资料链接走统一外部浏览器入口：Web 在新标签页打开且不离开当前页', async ({ page }) => {
+    await page.addInitScript(() => {
+      const target = window as Window & { __openedExternalUrls?: string[] };
+      target.__openedExternalUrls = [];
+      window.open = ((url?: string | URL, targetName?: string, features?: string) => {
+        target.__openedExternalUrls?.push(`${String(url)}|${targetName ?? ''}|${features ?? ''}`);
+        return null;
+      }) as typeof window.open;
+    });
+    await seedDemo(page);
+    await page.goto('/inventory');
+    await page.locator('.inventory-row', { hasText: 'STM32F103C8T6' }).click();
+    const drawer = page.locator('.drawer-panel');
+    await expect(drawer).toBeVisible();
+    const productLink = drawer.locator('.drawer-link', { hasText: '立创商城商品页' });
+    // 保留 href / target 供复制链接与可访问性使用，点击时由统一 helper 打开。
+    await expect(productLink).toHaveAttribute('href', 'https://item.szlcsc.com/9243.html');
+    await expect(productLink).toHaveAttribute('target', '_blank');
+    await productLink.click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => (window as Window & { __openedExternalUrls?: string[] }).__openedExternalUrls ?? [])
+      )
+      .toEqual(['https://item.szlcsc.com/9243.html|_blank|noopener,noreferrer']);
+    await expect(page).toHaveURL(/\/inventory\?item=/);
+    await expect(drawer).toBeVisible();
+  });
+
+  test('扫码出库：纯型号、立创编号与包装码都能匹配库存并进入出库表单', async ({ page }) => {
+    await seedDemo(page);
+    await page.goto('/outbound/scan');
+    const input = page.getByLabel('扫码枪或粘贴条码内容');
+    const submit = page.getByRole('button', { name: '识别并出库' });
+
+    // 含空白的长文本不会被误当型号：停留在扫码页并给出无法识别提示。
+    await input.fill('hello world, no part here');
+    await submit.click();
+    await expect(page).toHaveURL(/\/outbound\/scan$/);
+    await expect(page.locator('.scan-result-card')).toContainText('无法识别');
+
+    // 纯型号：按 MPN 匹配库存并预填 1 件。
+    await input.fill('STM32F103C8T6');
+    await submit.click();
+    await expect(page).toHaveURL(/\/outbound\/quick\?item=[^&]+&qty=1$/);
+    await expect(page.locator('.outbound-selected-item')).toContainText('STM32F103C8T6');
+    await expect(page.locator('.qty-input-wrap input')).toHaveValue('1');
+
+    // 立创包装码：仍按包装数量预填（不超过该条目可用库存）。
+    await page.goto('/outbound/scan');
+    await input.fill('{on:SO-E2E-1,pc:C8734,pm:STM32F103C8T6,qty:5,pdi:E2E-PKG-1}');
+    await submit.click();
+    await expect(page).toHaveURL(/\/outbound\/quick\?item=[^&]+&qty=5$/);
+    await expect(page.locator('.outbound-selected-item')).toContainText('STM32F103C8T6');
+
+    // 纯立创编号：仍按编号匹配库存，数量默认 1 件。
+    await page.goto('/outbound/scan');
+    await input.fill('C8734');
+    await submit.click();
+    await expect(page).toHaveURL(/\/outbound\/quick\?item=[^&]+&qty=1$/);
+    await expect(page.locator('.outbound-selected-item')).toContainText('STM32F103C8T6');
+  });
+
+  test('设置页“上次启动”只在挂载时取值，重渲染不会刷新时间', async ({ page }) => {
+    await page.goto('/settings');
+    const foot = page.locator('.settings-note-foot');
+    await expect(foot).toContainText('上次启动：');
+    const initialText = (await foot.textContent()) ?? '';
+    // 将页面内 Date.now 拨快 10 分钟后触发一次重渲染：若每次渲染都读取 Date.now()，这里会显示新时间。
+    await page.evaluate(() => {
+      const realNow = Date.now.bind(Date);
+      const jumped = realNow() + 10 * 60_000;
+      Date.now = () => jumped;
+    });
+    await page.locator('#set-workspace').fill('稳定性验证');
+    await expect(page.locator('.settings-saved-hint')).toContainText('有尚未保存的修改');
+    await expect(foot).toHaveText(initialText);
   });
 });
 

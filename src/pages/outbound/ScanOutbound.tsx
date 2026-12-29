@@ -4,8 +4,6 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpFromLine,
-  Boxes,
-  CheckCircle2,
   ClipboardPaste,
   Info,
   Keyboard,
@@ -120,7 +118,9 @@ export default function ScanOutbound() {
         raw,
         code: hints.lcscCode,
         mpn: hints.mpn,
-        message: parsed.hint || '无法识别这个二维码，也没有在库存中找到对应物料。'
+        message: hints.mpn
+          ? `库存中没有找到型号 ${hints.mpn} 的可出库条目（可能尚未入库、库存为 0 或已归档）。`
+          : parsed.hint || '无法识别这个二维码，也没有在库存中找到对应物料。'
       });
     }
   };

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type MouseEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Archive,
@@ -35,6 +35,7 @@ import {
 } from '@/lib/format';
 import { getReversedOperationIds, itemStockState } from '@/lib/inventory';
 import { printItemLabels } from '@/lib/labels';
+import { openExternalPage } from '@/lib/external-browser';
 
 type DrawerTab = 'overview' | 'history' | 'edit';
 
@@ -285,6 +286,13 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
     }
   };
 
+  const handleOpenExternalLink = (event: MouseEvent<HTMLAnchorElement>, url: string) => {
+    event.preventDefault();
+    void openExternalPage(url).catch(() => {
+      toast.error('无法打开系统浏览器', '请复制链接后在浏览器中手动打开');
+    });
+  };
+
   const goOutbound = () => {
     onClose();
     navigate(`/outbound/quick?item=${encodeURIComponent(item.id)}`);
@@ -433,14 +441,26 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
                 <h4>外部资料</h4>
                 <div className="drawer-links">
                   {item.datasheetUrl && (
-                    <a href={item.datasheetUrl} target="_blank" rel="noreferrer noopener" className="drawer-link">
+                    <a
+                      href={item.datasheetUrl}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="drawer-link"
+                      onClick={(event) => handleOpenExternalLink(event, item.datasheetUrl)}
+                    >
                       <FileText size={16} />
                       <span><strong>数据手册</strong><small>在立创 / 原厂文档中查看</small></span>
                       <ExternalLink size={14} />
                     </a>
                   )}
                   {item.productUrl && (
-                    <a href={item.productUrl} target="_blank" rel="noreferrer noopener" className="drawer-link">
+                    <a
+                      href={item.productUrl}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="drawer-link"
+                      onClick={(event) => handleOpenExternalLink(event, item.productUrl)}
+                    >
                       <ExternalLink size={16} />
                       <span><strong>立创商城商品页</strong><small>查看实时价格、库存与规格</small></span>
                       <ExternalLink size={14} />
@@ -504,7 +524,7 @@ export function ItemDrawer({ itemId, onClose }: { itemId: string | null; onClose
                         {m.note && <small>{m.note}</small>}
                       </div>
                       <div className="movement-num">
-                        <strong className={m.delta > 0 ? 'positive' : 'negative'}>{m.delta > 0 ? '+' : ''}{formatNumber(m.delta)}</strong>
+                        <strong className={m.delta > 0 ? 'positive' : m.delta < 0 ? 'negative' : 'muted'}>{m.delta > 0 ? '+' : ''}{formatNumber(m.delta)}</strong>
                         <span>{formatUnitPrice(m.unitCost)}</span>
                       </div>
                     </div>

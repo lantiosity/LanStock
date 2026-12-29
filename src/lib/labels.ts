@@ -51,7 +51,8 @@ async function renderQrDataUrl(payload: string): Promise<string> {
 
 /**
  * 生成标签打印文档。
- * - Web / 桌面：带顶部工具栏与自动打印脚本，打印时隐藏工具栏与页眉；
+ * - Web / 桌面：带顶部工具栏，打印时隐藏工具栏与页眉；不包含任何内联脚本或内联事件，
+ *   打印按钮与自动打印均由 `printItemLabels` 在 opener 侧绑定 / 触发（兼容生产 CSP `script-src 'self'`）；
  * - Android 原生打印：使用 native-print 类直接按打印版式铺满 A4 内容区（不依赖脚本）。
  */
 export function buildItemLabelsHtml(
@@ -63,7 +64,6 @@ export function buildItemLabelsHtml(
   if (qrCodes.length !== items.length) throw new Error('二维码数据与标签数量不一致');
   const now = options.now ?? new Date();
   const stamp = now.toLocaleString('zh-CN', { hour12: false });
-  const autoPrint = options.autoPrint ?? true;
   const forNative = options.forNative ?? false;
 
   const labels = items.map((item, index) => {
@@ -100,15 +100,6 @@ export function buildItemLabelsHtml(
     <div><strong>LanStock · 物料标签预览</strong><span>共 ${items.length} 张 · ${LABEL_LAYOUT.paper} 纸 · ${LABEL_LAYOUT.columns} 列 · ${LABEL_LAYOUT.labelWidthMm} × ${LABEL_LAYOUT.labelHeightMm} mm · 打印时请选择“实际大小 / 100%”</span></div>
     <button type="button" id="label-print-btn">打印 / 另存为 PDF</button>
   </div>`;
-  const script = forNative
-    ? ''
-    : `<script>
-    (function () {
-      var printButton = document.getElementById('label-print-btn');
-      if (printButton) printButton.addEventListener('click', function () { window.focus(); window.print(); });
-      ${autoPrint ? "window.addEventListener('load', function () { setTimeout(function () { try { window.focus(); window.print(); } catch (e) {} }, 320); });" : ''}
-    })();
-  </script>`;
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -172,9 +163,59 @@ export function buildItemLabelsHtml(
     <div class="print-head"><strong>LanStock · 物料标签</strong><span>共 ${items.length} 张 · ${stamp}</span></div>
     <div class="label-grid">${labels.join('')}</div>
   </div>
-  ${script}
 </body>
 </html>`;
+}
+
+/** 由 opener 触发预览窗口打印；弹窗被关闭或环境不允许打印时静默忽略。 */
+function requestPreviewPrint(printable: Window): void {
+  try {
+    if (printable.closed) return;
+    printable.focus();
+    printable.print();
+  } catch {
+    // 预览窗口已关闭或打印调用被拒绝：不影响标签生成结果，用户可重新打印。
+  }
+}
+
+/**
+ * 在 opener 侧为标签预览窗口绑定打印交互。
+ *
+ * 不再向预览文档写入内联 `<script>`：`about:blank` 弹窗会继承 opener 的 CSP（`script-src 'self'`），
+ * 内联脚本在生产 Web / Electron 中会被拦截。opener 与弹窗同源，可直接通过引用绑定按钮点击事件：
+ * - 手动点击预览工具栏的“打印 / 另存为 PDF”；
+ * - `autoPrint` 时在文档加载完成后（已 complete 则延后到下一个任务）自动调用 `focus()` + `print()`。
+ */
+function bindLabelPreviewWindow(printable: Window, autoPrint: boolean): void {
+  let doc: Document | null = null;
+  try {
+    doc = printable.document ?? null;
+  } catch {
+    doc = null;
+  }
+  try {
+    doc?.getElementById('label-print-btn')?.addEventListener('click', () => requestPreviewPrint(printable));
+  } catch {
+    // 无法访问预览文档时仅失去按钮绑定，不影响文档已写入的标签内容。
+  }
+  if (!autoPrint) return;
+
+  const schedulePrint = () => {
+    setTimeout(() => requestPreviewPrint(printable), 0);
+  };
+  try {
+    if (doc?.readyState === 'complete') {
+      schedulePrint();
+      return;
+    }
+    if (typeof printable.addEventListener === 'function') {
+      printable.addEventListener('load', schedulePrint, { once: true });
+    } else {
+      schedulePrint();
+    }
+  } catch {
+    // 无法监听加载事件时放弃自动打印，用户仍可点击预览工具栏中的打印按钮。
+  }
 }
 
 async function defaultNativePrint(payload: NativeLabelPrintPayload): Promise<void> {
@@ -212,10 +253,12 @@ export async function printItemLabels(items: Item[], options: LabelPrintOptions 
 
   try {
     const qrCodes = await Promise.all(items.map((item) => renderQr(makeItemLabelPayload(item.id))));
+    if (printable.closed) throw new Error('打印窗口已关闭，请重新打印');
     const html = buildItemLabelsHtml(items, qrCodes, { now, autoPrint: options.autoPrint ?? true });
     printable.document.open();
     printable.document.write(html);
     printable.document.close();
+    bindLabelPreviewWindow(printable, options.autoPrint ?? true);
     return items.length;
   } catch (err) {
     try {
