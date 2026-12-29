@@ -135,7 +135,8 @@ export function createCapacitorFetch(
       .filter(([key]) => key.toLowerCase() === 'accept')
       .map(([, value]) => value.toLowerCase())
       .join(',');
-    const binary = accept.includes('image/');
+    // 图片代理与更新包测速需要原始字节；更新包完整下载由原生 AppUpdater 插件完成。
+    const binary = accept.includes('image/') || accept.includes('application/octet-stream');
 
     const options: HttpOptions = {
       url: input,

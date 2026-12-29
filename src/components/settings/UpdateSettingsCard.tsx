@@ -8,6 +8,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import type { AppUpdatePhase, AppUpdatePlatform } from '@shared/contracts';
+import { getUpdateAssetSources } from '@shared/update';
 import { APP_VERSION } from '@shared/version';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
@@ -73,6 +74,7 @@ export function UpdateSettingsCard() {
   const isReady = phase === 'ready';
   const errorText = error || status?.error || '';
   const update = status?.update ?? null;
+  const downloadSources = update?.asset ? getUpdateAssetSources(update.asset) : [];
   const canManualUpdate = installSupported && !isDownloading && !isInstalling;
 
   const handleCheck = async () => {
@@ -144,7 +146,7 @@ export function UpdateSettingsCard() {
           <span className="eyebrow">SOFTWARE UPDATE</span>
           <h2>软件更新</h2>
           <p>
-            自动检查 GitHub 公开仓库 <code>lantiosity/LanStock</code> 的新版本；发现更新后后台下载、校验 SHA-256，并在安装前再次确认。
+            自动检查 GitHub 与 Gitee 公开仓库的新版本；下载前对 Gitee、GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。
           </p>
         </div>
         <span className="settings-card-icon blue"><RefreshCw size={21} /></span>
@@ -209,6 +211,19 @@ export function UpdateSettingsCard() {
           {update.notes && (
             <div className="update-release-notes">
               {update.notes.length > 900 ? `${update.notes.slice(0, 900).trimEnd()}…` : update.notes}
+            </div>
+          )}
+          {downloadSources.length > 0 && (
+            <div className="update-source-list" aria-label="可用下载源">
+              <span className="update-source-title">下载源</span>
+              <div className="update-source-badges">
+                {downloadSources.map((source) => (
+                  <span key={source.id} className="update-source-chip" data-source-kind={source.kind}>
+                    {source.label}
+                  </span>
+                ))}
+              </div>
+              <p className="update-muted">下载前自动测速择优；当前来源失败或校验不通过时，自动切换下一来源。</p>
             </div>
           )}
           {update.htmlUrl && (

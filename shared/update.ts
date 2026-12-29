@@ -1,9 +1,25 @@
-import type { AppUpdateAsset, AppUpdatePlatform, AppUpdateRelease } from './contracts';
+import type {
+  AppUpdateAsset,
+  AppUpdatePlatform,
+  AppUpdateRelease,
+  AppUpdateSource,
+  AppUpdateSourceKind
+} from './contracts';
 
-/** 公开的 LanStock 仓库与更新源；自动更新会从该仓库的 GitHub Releases 读取发布信息。 */
+/** 公开的 LanStock 仓库与官方更新源；自动更新会并行读取 GitHub 与 Gitee 的公开 Releases。 */
 export const UPDATE_REPOSITORY = 'lantiosity/LanStock';
+export const UPDATE_GITEE_REPOSITORY = 'ytisoitnal/lanstock';
 export const UPDATE_RELEASES_API_URL = `https://api.github.com/repos/${UPDATE_REPOSITORY}/releases?per_page=30`;
+export const UPDATE_GITEE_RELEASES_API_URL = `https://gitee.com/api/v5/repos/${UPDATE_GITEE_REPOSITORY}/releases?page=1&per_page=30`;
 export const UPDATE_DOWNLOAD_PREFIX = `https://github.com/${UPDATE_REPOSITORY}/releases/download/`;
+export const UPDATE_GITEE_DOWNLOAD_PREFIX = `https://gitee.com/${UPDATE_GITEE_REPOSITORY}/releases/download/`;
+/** 下载加速镜像（仅代理 GitHub 官方下载地址，不参与可信元数据 / 摘要读取）。 */
+export const UPDATE_GITHUB_MIRROR_PREFIXES = [
+  'https://gh-proxy.com/',
+  'https://gh-proxy.org/',
+  'https://ghproxy.net/'
+] as const;
+export const UPDATE_CHECKSUM_MANIFEST_NAME = 'SHA256SUMS.txt';
 
 export type ParsedUpdateVersion = {
   major: number;
@@ -73,28 +89,296 @@ function archiveSuffix(platform: AppUpdatePlatform, arch: string): string[] {
   return [];
 }
 
-export function selectUpdateAsset(
-  rawAssets: unknown,
+export function isTrustedGithubAssetUrl(value: string): boolean {
+  if (typeof value !== 'string' || !value.startsWith(UPDATE_DOWNLOAD_PREFIX)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname.toLowerCase() === 'github.com' && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export function isTrustedGiteeAssetUrl(value: string): boolean {
+  if (typeof value !== 'string' || !value.startsWith('https://gitee.com/')) return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'gitee.com' || url.username || url.password) return false;
+    const path = url.pathname.toLowerCase();
+    return (
+      path.startsWith(`/${UPDATE_GITEE_REPOSITORY}/releases/download/`) ||
+      path.startsWith(`/${UPDATE_GITEE_REPOSITORY}/attach_files/`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function mirrorHostOf(prefix: string): string {
+  try {
+    return new URL(prefix).hostname.toLowerCase();
+  } catch {
+    return prefix.replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+  }
+}
+
+function isTrustedMirrorAssetUrl(value: string): boolean {
+  return UPDATE_GITHUB_MIRROR_PREFIXES.some((prefix) => value.startsWith(`${prefix}${UPDATE_DOWNLOAD_PREFIX}`));
+}
+
+/** 仅允许官方 GitHub / Gitee 资产地址，或内置镜像代理的 GitHub 官方资产地址。 */
+export function isTrustedUpdateSourceUrl(value: string): boolean {
+  return isTrustedGithubAssetUrl(value) || isTrustedGiteeAssetUrl(value) || isTrustedMirrorAssetUrl(value);
+}
+
+function buildGithubMirrorSources(officialUrl: string): AppUpdateSource[] {
+  if (!isTrustedGithubAssetUrl(officialUrl)) return [];
+  return UPDATE_GITHUB_MIRROR_PREFIXES.map((prefix) => {
+    const host = mirrorHostOf(prefix);
+    return {
+      id: `mirror:${host}`,
+      label: `${host} 镜像`,
+      url: `${prefix}${officialUrl}`,
+      kind: 'github-mirror' as const
+    };
+  }).filter((source) => isTrustedMirrorAssetUrl(source.url));
+}
+
+function sourceForLegacyUrl(url: string): AppUpdateSource | null {
+  if (isTrustedGithubAssetUrl(url)) {
+    return { id: 'github', label: 'GitHub 官方', url, kind: 'github' };
+  }
+  if (isTrustedGiteeAssetUrl(url)) {
+    return { id: 'gitee', label: 'Gitee', url, kind: 'gitee' };
+  }
+  const mirrorPrefix = UPDATE_GITHUB_MIRROR_PREFIXES.find((prefix) => url.startsWith(`${prefix}${UPDATE_DOWNLOAD_PREFIX}`));
+  if (mirrorPrefix) {
+    const host = mirrorHostOf(mirrorPrefix);
+    return { id: `mirror:${host}`, label: `${host} 镜像`, url, kind: 'github-mirror' };
+  }
+  return null;
+}
+
+/**
+ * 读取资产的全部可信下载源并去重。
+ * 新协议直接使用 asset.sources；旧协议或测试数据只有 url 时根据白名单还原为单源。
+ */
+export function getUpdateAssetSources(asset: AppUpdateAsset): AppUpdateSource[] {
+  const result: AppUpdateSource[] = [];
+  const seen = new Set<string>();
+  for (const raw of Array.isArray(asset.sources) ? asset.sources : []) {
+    if (!raw || typeof raw.url !== 'string' || !isTrustedUpdateSourceUrl(raw.url)) continue;
+    if (seen.has(raw.url)) continue;
+    seen.add(raw.url);
+    const kind: AppUpdateSourceKind =
+      raw.kind === 'github' || raw.kind === 'gitee' || raw.kind === 'github-mirror'
+        ? raw.kind
+        : sourceForLegacyUrl(raw.url)?.kind ?? 'github';
+    result.push({
+      id: typeof raw.id === 'string' && raw.id ? raw.id : `source-${result.length + 1}`,
+      label: typeof raw.label === 'string' && raw.label ? raw.label : raw.url,
+      url: raw.url,
+      kind
+    });
+  }
+  if (result.length === 0) {
+    const legacy = sourceForLegacyUrl(asset.url);
+    if (legacy) result.push(legacy);
+  }
+  return result;
+}
+
+function parseDigest(record: Record<string, unknown>): string {
+  const digest = typeof record.digest === 'string' ? record.digest.trim() : '';
+  const digestMatch = /^sha256:([0-9a-f]{64})$/i.exec(digest);
+  if (digestMatch) return digestMatch[1].toLowerCase();
+  const plain = typeof record.sha256 === 'string' ? record.sha256.trim() : '';
+  return /^[0-9a-f]{64}$/i.test(plain) ? plain.toLowerCase() : '';
+}
+
+type Channel = 'github' | 'gitee';
+
+type ChannelAsset = {
+  channel: Channel;
+  name: string;
+  url: string;
+  size: number;
+  sha256: string;
+};
+
+type ChannelRelease = {
+  channel: Channel;
+  version: string;
+  tagName: string;
+  name: string;
+  notes: string;
+  htmlUrl: string;
+  publishedAt: string;
+  prerelease: boolean;
+  draft: boolean;
+  assets: ChannelAsset[];
+  checksumAssets: ChannelAsset[];
+};
+
+type MergedRelease = {
+  version: string;
+  tagName: string;
+  name: string;
+  notes: string;
+  htmlUrl: string;
+  publishedAt: string;
+  prerelease: boolean;
+  draft: boolean;
+  assets: Map<string, ChannelAsset[]>;
+  checksumAssets: ChannelAsset[];
+};
+
+export type UpdateChannelPayloads = {
+  github?: unknown;
+  gitee?: unknown;
+};
+
+function normalizeChannelRelease(raw: unknown, channel: Channel): ChannelRelease | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const tagName = typeof record.tag_name === 'string' ? record.tag_name.trim() : '';
+  const parsed = parseUpdateVersion(tagName);
+  if (!parsed) return null;
+  const version = tagName.replace(/^v/i, '');
+  const rawAssets = Array.isArray(record.assets) ? record.assets : [];
+  const assets: ChannelAsset[] = [];
+  const checksumAssets: ChannelAsset[] = [];
+  for (const rawAsset of rawAssets) {
+    if (!rawAsset || typeof rawAsset !== 'object') continue;
+    const assetRecord = rawAsset as Record<string, unknown>;
+    const name = typeof assetRecord.name === 'string' ? assetRecord.name : '';
+    const url = typeof assetRecord.browser_download_url === 'string' ? assetRecord.browser_download_url : '';
+    if (!name || !url) continue;
+    const trusted = channel === 'github' ? isTrustedGithubAssetUrl(url) : isTrustedGiteeAssetUrl(url);
+    if (!trusted) continue;
+    const size = Number(assetRecord.size);
+    const asset: ChannelAsset = {
+      channel,
+      name,
+      url,
+      size: Number.isFinite(size) && size > 0 ? Math.trunc(size) : 0,
+      sha256: parseDigest(assetRecord)
+    };
+    if (name === UPDATE_CHECKSUM_MANIFEST_NAME) checksumAssets.push(asset);
+    assets.push(asset);
+  }
+  const htmlUrl =
+    typeof record.html_url === 'string' && record.html_url
+      ? record.html_url
+      : channel === 'gitee'
+        ? `https://gitee.com/${UPDATE_GITEE_REPOSITORY}/releases/tag/${encodeURIComponent(tagName)}`
+        : `https://github.com/${UPDATE_REPOSITORY}/releases/tag/${encodeURIComponent(tagName)}`;
+  return {
+    channel,
+    version,
+    tagName,
+    name: typeof record.name === 'string' ? record.name : '',
+    notes: typeof record.body === 'string' ? record.body : '',
+    htmlUrl,
+    publishedAt:
+      typeof record.published_at === 'string'
+        ? record.published_at
+        : typeof record.created_at === 'string'
+          ? record.created_at
+          : '',
+    prerelease: Boolean(record.prerelease) || parsed.prerelease.length > 0,
+    draft: Boolean(record.draft),
+    assets,
+    checksumAssets
+  };
+}
+
+function mergeReleasePayloads(channels: UpdateChannelPayloads): MergedRelease[] {
+  const merged = new Map<string, MergedRelease>();
+  // 先合并 Gitee，再用 GitHub 的官方发布信息覆盖文本字段（GitHub 是主发布渠道）。
+  for (const channel of ['gitee', 'github'] as const) {
+    const payload = channels[channel];
+    if (!Array.isArray(payload)) continue;
+    for (const raw of payload) {
+      const release = normalizeChannelRelease(raw, channel);
+      if (!release) continue;
+      const existing = merged.get(release.version);
+      if (!existing) {
+        const assets = new Map<string, ChannelAsset[]>();
+        for (const asset of release.assets) {
+          const list = assets.get(asset.name);
+          if (list) list.push(asset);
+          else assets.set(asset.name, [asset]);
+        }
+        merged.set(release.version, {
+          version: release.version,
+          tagName: release.tagName,
+          name: release.name,
+          notes: release.notes,
+          htmlUrl: release.htmlUrl,
+          publishedAt: release.publishedAt,
+          prerelease: release.prerelease,
+          draft: release.draft,
+          assets,
+          checksumAssets: [...release.checksumAssets]
+        });
+        continue;
+      }
+      for (const asset of release.assets) {
+        const list = existing.assets.get(asset.name);
+        if (list) list.push(asset);
+        else existing.assets.set(asset.name, [asset]);
+      }
+      existing.checksumAssets.push(...release.checksumAssets);
+      existing.prerelease = existing.prerelease || release.prerelease;
+      // 任一方已正式发布同一版本时，不因另一方的草稿状态而忽略。
+      existing.draft = existing.draft && release.draft;
+      if (channel === 'github') {
+        existing.tagName = release.tagName || existing.tagName;
+        existing.name = release.name || existing.name;
+        existing.notes = release.notes || existing.notes;
+        existing.htmlUrl = release.htmlUrl || existing.htmlUrl;
+        existing.publishedAt = release.publishedAt || existing.publishedAt;
+      }
+    }
+  }
+  return [...merged.values()];
+}
+
+function selectMergedAsset(
+  release: MergedRelease,
   platform: AppUpdatePlatform,
   arch: string
 ): AppUpdateAsset | null {
   const suffixes = archiveSuffix(platform, arch);
-  if (suffixes.length === 0 || !Array.isArray(rawAssets)) return null;
-  for (const raw of rawAssets) {
-    if (!raw || typeof raw !== 'object') continue;
-    const record = raw as Record<string, unknown>;
-    const name = typeof record.name === 'string' ? record.name : '';
-    const url = typeof record.browser_download_url === 'string' ? record.browser_download_url : '';
-    if (!name || !suffixes.some((suffix) => name.endsWith(suffix))) continue;
-    if (!url.startsWith(UPDATE_DOWNLOAD_PREFIX)) continue;
-    const size = Number(record.size);
-    const digest = typeof record.digest === 'string' ? record.digest : '';
-    const digestMatch = /^sha256:([0-9a-fA-F]{64})$/.exec(digest);
+  if (suffixes.length === 0) return null;
+  for (const [name, assets] of release.assets) {
+    if (!suffixes.some((suffix) => name.endsWith(suffix))) continue;
+    const unique = assets.filter((asset, index) => assets.findIndex((item) => item.url === asset.url) === index);
+    const github = unique.find((asset) => asset.channel === 'github');
+    const gitee = unique.find((asset) => asset.channel === 'gitee');
+    if (!github && !gitee) continue;
+    let giteeUsable = Boolean(gitee);
+    if (github && gitee) {
+      if (github.size > 0 && gitee.size > 0 && github.size !== gitee.size) giteeUsable = false;
+      if (github.sha256 && gitee.sha256 && github.sha256 !== gitee.sha256) giteeUsable = false;
+    }
+    const primary = github ?? gitee!;
+    const sources: AppUpdateSource[] = [];
+    if (gitee && giteeUsable) {
+      sources.push({ id: 'gitee', label: 'Gitee', url: gitee.url, kind: 'gitee' });
+    }
+    if (github) {
+      sources.push({ id: 'github', label: 'GitHub 官方', url: github.url, kind: 'github' });
+      sources.push(...buildGithubMirrorSources(github.url));
+    }
+    if (sources.length === 0) continue;
     return {
       name,
-      url,
-      size: Number.isFinite(size) && size > 0 ? Math.trunc(size) : 0,
-      sha256: digestMatch ? digestMatch[1].toLowerCase() : ''
+      url: primary.url,
+      size: github?.size || (giteeUsable ? gitee?.size ?? 0 : 0) || 0,
+      sha256: github?.sha256 || (giteeUsable ? gitee?.sha256 ?? '' : '') || '',
+      sources
     };
   }
   return null;
@@ -102,32 +386,40 @@ export function selectUpdateAsset(
 
 type NormalizedRelease = AppUpdateRelease & { draft: boolean; rawAssets: unknown };
 
-function normalizeRelease(raw: unknown): NormalizedRelease | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const record = raw as Record<string, unknown>;
-  const tagName = typeof record.tag_name === 'string' ? record.tag_name.trim() : '';
-  const parsed = parseUpdateVersion(tagName);
-  if (!parsed) return null;
-  const version = tagName.replace(/^v/i, '');
-  return {
-    version,
-    tagName,
-    name: typeof record.name === 'string' ? record.name : '',
-    notes: typeof record.body === 'string' ? record.body : '',
-    htmlUrl: typeof record.html_url === 'string' ? record.html_url : '',
-    publishedAt: typeof record.published_at === 'string' ? record.published_at : '',
-    prerelease: Boolean(record.prerelease) || parsed.prerelease.length > 0,
-    draft: Boolean(record.draft),
-    asset: null,
-    rawAssets: record.assets
-  };
+/** 从单一 GitHub Release 的资产列表中选择当前平台 / 架构安装包，并附带官方与镜像来源。 */
+export function selectUpdateAsset(
+  rawAssets: unknown,
+  platform: AppUpdatePlatform,
+  arch: string
+): AppUpdateAsset | null {
+  if (!Array.isArray(rawAssets)) return null;
+  const suffixes = archiveSuffix(platform, arch);
+  if (suffixes.length === 0) return null;
+  for (const raw of rawAssets) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    const name = typeof record.name === 'string' ? record.name : '';
+    const url = typeof record.browser_download_url === 'string' ? record.browser_download_url : '';
+    if (!name || !suffixes.some((suffix) => name.endsWith(suffix))) continue;
+    if (!isTrustedGithubAssetUrl(url)) continue;
+    const size = Number(record.size);
+    return {
+      name,
+      url,
+      size: Number.isFinite(size) && size > 0 ? Math.trunc(size) : 0,
+      sha256: parseDigest(record),
+      sources: [
+        { id: 'github', label: 'GitHub 官方', url, kind: 'github' },
+        ...buildGithubMirrorSources(url)
+      ]
+    };
+  }
+  return null;
 }
 
 /**
- * 从 GitHub Releases 列表中选出高于当前版本的最新发布：
- * - 忽略草稿与无法解析的标签；
- * - 当前为预发布版本时同时接受预发布与正式版本；当前为正式版本时只接受正式版本；
- * - 只返回当前平台 / 架构存在对应安装包的最新版本（按语义化版本比较，而非时间）。
+ * 从单一 GitHub Releases 列表中选择当前平台 / 架构的最高版本安装包。
+ * 保留该导出用于兼容旧调用；新代码应使用 selectUpdateReleaseFromChannels 同时传入 GitHub 与 Gitee。
  */
 export function selectUpdateRelease(
   releases: unknown,
@@ -135,21 +427,236 @@ export function selectUpdateRelease(
   platform: AppUpdatePlatform,
   arch: string
 ): AppUpdateRelease | null {
+  return selectUpdateReleaseFromChannels({ github: releases }, currentVersion, platform, arch);
+}
+
+/**
+ * 合并 GitHub 与 Gitee 官方 Releases 并选择高于当前版本的最新发布：
+ * - 忽略草稿与无法解析的标签；
+ * - 当前为预发布版本时同时接受预发布与正式版本；当前为正式版本时只接受正式版本；
+ * - 同一版本的安装包合并两端下载地址：Gitee、GitHub 官方与 GitHub 镜像；
+ * - 两端均无平台安装包的版本被忽略；按语义化版本选择，而不是按接口顺序或发布时间。
+ */
+export function selectUpdateReleaseFromChannels(
+  channels: UpdateChannelPayloads,
+  currentVersion: string,
+  platform: AppUpdatePlatform,
+  arch: string
+): AppUpdateRelease | null {
   const current = parseUpdateVersion(currentVersion);
-  if (!current || platform === 'web' || !Array.isArray(releases)) return null;
+  if (!current || platform === 'web') return null;
   const allowPrerelease = current.prerelease.length > 0;
   const candidates: NormalizedRelease[] = [];
-  for (const raw of releases) {
-    const release = normalizeRelease(raw);
-    if (!release || release.draft) continue;
+  for (const release of mergeReleasePayloads(channels)) {
+    if (release.draft) continue;
     if (!allowPrerelease && release.prerelease) continue;
     if (compareUpdateVersions(release.version, currentVersion) <= 0) continue;
-    const asset = selectUpdateAsset(release.rawAssets, platform, arch);
+    const asset = selectMergedAsset(release, platform, arch);
     if (!asset) continue;
-    candidates.push({ ...release, asset });
+    candidates.push({
+      version: release.version,
+      tagName: release.tagName,
+      name: release.name,
+      notes: release.notes,
+      htmlUrl: release.htmlUrl,
+      publishedAt: release.publishedAt,
+      prerelease: release.prerelease,
+      asset,
+      draft: false,
+      rawAssets: null
+    });
   }
   candidates.sort((a, b) => compareUpdateVersions(b.version, a.version));
   if (candidates.length === 0) return null;
   const { draft: _draft, rawAssets: _rawAssets, ...release } = candidates[0];
   return release;
+}
+
+/** 查找指定版本两端官方 Release 中的 SHA256SUMS.txt 下载源（仅官方域名，不使用镜像）。 */
+export function findUpdateChecksumSources(channels: UpdateChannelPayloads, version: string): AppUpdateSource[] {
+  const sources: AppUpdateSource[] = [];
+  const seen = new Set<string>();
+  for (const release of mergeReleasePayloads(channels)) {
+    if (compareUpdateVersions(release.version, version) !== 0) continue;
+    for (const asset of release.checksumAssets) {
+      if (seen.has(asset.url) || !isTrustedUpdateSourceUrl(asset.url)) continue;
+      seen.add(asset.url);
+      sources.push(
+        asset.channel === 'gitee'
+          ? { id: 'gitee', label: 'Gitee', url: asset.url, kind: 'gitee' }
+          : { id: 'github', label: 'GitHub 官方', url: asset.url, kind: 'github' }
+      );
+    }
+  }
+  return sources;
+}
+
+/** 解析 SHA256SUMS.txt（支持 `sha256sum` 与二进制模式的 * 前缀，取路径 basename）。 */
+export function parseSha256Sums(text: string): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (!match) continue;
+    const file = match[2].trim().replace(/\\/g, '/').split('/').pop();
+    if (!file) continue;
+    const digest = match[1].toLowerCase();
+    const previous = result.get(file);
+    if (previous && previous !== digest) {
+      result.delete(file);
+      continue;
+    }
+    if (!previous) result.set(file, digest);
+  }
+  return result;
+}
+
+/* --------------------------- 下载源测速（Range） --------------------------- */
+
+export type UpdateFetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+export type ProbeUpdateSourcesOptions = {
+  signal?: AbortSignal;
+  /** 单个来源的探测超时（含连接与读取），默认 4 秒。 */
+  timeoutMs?: number;
+  /** Range 探测读取的字节数，默认 64 KiB。 */
+  sampleBytes?: number;
+  /** 安装包预期大小；已知大小时据此拒绝明显不完整的探测响应。 */
+  expectedSize?: number;
+  /**
+   * 探测方式：GET（带 Range，小样本测速）或 HEAD（仅测首字节延迟）。
+   * Android 原生 HTTP 适配会缓冲整个响应，因此使用 HEAD 避免探测阶段下载完整 APK；
+   * Gitee 附件当前不支持 Range（忽略 Range 返回完整 200），也适合用 HEAD 测延迟。
+   */
+  method?: 'GET' | 'HEAD';
+};
+
+async function probeOneSource(
+  url: string,
+  fetchImpl: UpdateFetchLike,
+  signal: AbortSignal,
+  sampleBytes: number,
+  expectedSize: number,
+  method: 'GET' | 'HEAD'
+): Promise<boolean> {
+  if (method === 'HEAD') {
+    const response = await fetchImpl(url, {
+      method: 'HEAD',
+      headers: { Accept: 'application/octet-stream', 'User-Agent': 'LanStock-Updater' },
+      redirect: 'follow',
+      signal
+    });
+    await response.body?.cancel().catch(() => undefined);
+    return response.ok;
+  }
+  const response = await fetchImpl(url, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/octet-stream',
+      Range: `bytes=0-${sampleBytes - 1}`,
+      'User-Agent': 'LanStock-Updater'
+    },
+    redirect: 'follow',
+    signal
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    return false;
+  }
+  if (!response.body) return false;
+  const reader = response.body.getReader();
+  let received = 0;
+  try {
+    while (received < sampleBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) received += value.byteLength;
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return false;
+  }
+  await reader.cancel().catch(() => undefined);
+  if (received <= 0) return false;
+  if (expectedSize > 0) return received >= Math.min(sampleBytes, expectedSize);
+  return true;
+}
+
+/**
+ * 对所有候选下载源并发进行小范围 Range 测速，返回按可达且耗时从短到长排序的来源列表。
+ * 首个成功响应后仅再等待短暂宽限期即中止未完成探测，避免慢源 / 离线镜像拖慢下载启动。
+ * 探测失败但未及返回的来源仍保留在列表末尾，供完整下载时继续尝试。
+ */
+export async function probeUpdateSources(
+  sources: readonly AppUpdateSource[],
+  fetchImpl: UpdateFetchLike,
+  options: ProbeUpdateSourcesOptions = {}
+): Promise<AppUpdateSource[]> {
+  if (sources.length <= 1) return [...sources];
+  if (options.signal?.aborted) return [...sources];
+  const sampleBytes = Math.max(1024, Math.min(1024 * 1024, Math.trunc(options.sampleBytes ?? 64 * 1024)));
+  const timeoutMs = Math.max(100, Math.trunc(options.timeoutMs ?? 4000));
+  const expectedSize = Math.max(0, Math.trunc(options.expectedSize ?? 0));
+  const method = options.method ?? 'GET';
+  const controllers = sources.map(() => new AbortController());
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const outcomes: Array<{ index: number; ok: boolean; elapsedMs: number }> = [];
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  let finished = false;
+  let resolveOutcomes!: (value: typeof outcomes) => void;
+  const outcomesPromise = new Promise<typeof outcomes>((resolve) => {
+    resolveOutcomes = resolve;
+  });
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (graceTimer) clearTimeout(graceTimer);
+    for (const controller of controllers) controller.abort();
+    resolveOutcomes(outcomes.slice());
+  };
+  const onExternalAbort = () => finish();
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  let pending = sources.length;
+  sources.forEach((source, index) => {
+    const controller = controllers[index];
+    const startedAt = Date.now();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timers.push(timer);
+    void probeOneSource(source.url, fetchImpl, controller.signal, sampleBytes, expectedSize, method)
+      .then((ok) => ({ ok }))
+      .catch(() => ({ ok: false }))
+      .then(({ ok }) => {
+        clearTimeout(timer);
+        if (finished) return;
+        outcomes.push({ index, ok, elapsedMs: Date.now() - startedAt });
+        pending -= 1;
+        if (options.signal?.aborted) {
+          finish();
+          return;
+        }
+        if (ok && !graceTimer) graceTimer = setTimeout(finish, 250);
+        if (pending === 0) finish();
+      });
+  });
+  try {
+    const settled = await outcomesPromise;
+    const okOrder = settled
+      .filter((item) => item.ok)
+      .sort((a, b) => a.elapsedMs - b.elapsedMs || a.index - b.index)
+      .map((item) => item.index);
+    const failOrder = settled
+      .filter((item) => !item.ok)
+      .sort((a, b) => a.index - b.index)
+      .map((item) => item.index);
+    const seen = new Set([...okOrder, ...failOrder]);
+    const missingOrder = sources.map((_, index) => index).filter((index) => !seen.has(index));
+    return [...okOrder, ...failOrder, ...missingOrder].map((index) => sources[index]);
+  } finally {
+    finished = true;
+    if (graceTimer) clearTimeout(graceTimer);
+    for (const timer of timers) clearTimeout(timer);
+    for (const controller of controllers) controller.abort();
+    options.signal?.removeEventListener('abort', onExternalAbort);
+  }
 }

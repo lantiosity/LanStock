@@ -210,6 +210,135 @@ describe('桌面更新包下载与解压校验', () => {
   });
 });
 
+describe('桌面更新多源下载', () => {
+  const name = 'LanStock-9.9.9-windows-x64-portable.zip';
+  const githubUrl = `https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
+  const giteeUrl = `https://gitee.com/ytisoitnal/lanstock/releases/download/v9.9.9/${name}`;
+  const mirrorUrl = `https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
+  const body = Buffer.from('update-bytes');
+  const asset = (over: Partial<AppUpdateAsset> = {}): AppUpdateAsset => ({
+    name,
+    url: githubUrl,
+    size: body.length,
+    sha256: sha256(body),
+    sources: [
+      { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' },
+      { id: 'github', label: 'GitHub 官方', url: githubUrl, kind: 'github' },
+      { id: 'mirror:gh-proxy.com', label: 'gh-proxy.com 镜像', url: mirrorUrl, kind: 'github-mirror' }
+    ],
+    ...over
+  });
+
+  it('先并发 Range 测速，最快源下载失败时自动回退下一来源', async () => {
+    const dir = await tempDir('multi-fast');
+    const dest = path.join(dir, 'update.zip');
+    const calls: Array<{ url: string; range: string | null }> = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const range = headers.get('range');
+      calls.push({ url, range });
+      if (range) {
+        const delay = url.includes('gitee.com') ? 20 : url.includes('gh-proxy.com') ? 40 : 5;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        return new Response(new Uint8Array(body), { status: 206 });
+      }
+      if (url === mirrorUrl) throw new Error('镜像不应在最快源成功时被下载');
+      if (url === githubUrl) return new Response('server error', { status: 500 });
+      return new Response(new Uint8Array(body), {
+        status: 200,
+        headers: { 'content-length': String(body.length) }
+      });
+    });
+    await downloadUpdateAsset(asset(), dest, fetchImpl, () => undefined, new AbortController().signal);
+    expect(await fsp.readFile(dest)).toEqual(body);
+    // 三个来源都进行测速（GitHub 最快、Gitee 次之、镜像最慢）
+    expect(calls.filter((call) => call.range !== null).map((call) => call.url).sort()).toEqual(
+      [giteeUrl, githubUrl, mirrorUrl].sort()
+    );
+    // GitHub 完整下载 500 后回退到 Gitee；不会下载较慢的镜像
+    expect(calls.filter((call) => call.range === null).map((call) => call.url)).toEqual([githubUrl, giteeUrl]);
+  });
+
+  it('最快源 SHA-256 校验失败时切换下一来源；全部校验失败时删除文件并汇总错误', async () => {
+    const dir = await tempDir('multi-checksum');
+    const dest = path.join(dir, 'update.zip');
+    const corrupt = Buffer.from('corrupt-data');
+    const calls: Array<{ url: string; range: string | null }> = [];
+    const withCorruptGitee = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const range = headers.get('range');
+      calls.push({ url, range });
+      if (range) {
+        if (url === giteeUrl) await new Promise((resolve) => setTimeout(resolve, 5));
+        else await new Promise((resolve) => setTimeout(resolve, 20));
+        return new Response(new Uint8Array(body), { status: 206 });
+      }
+      if (url === giteeUrl) return new Response(new Uint8Array(corrupt), { status: 200 });
+      return new Response(new Uint8Array(body), { status: 200 });
+    });
+    await downloadUpdateAsset(asset(), dest, withCorruptGitee, () => undefined, new AbortController().signal);
+    expect(await fsp.readFile(dest)).toEqual(body);
+    expect(calls.filter((call) => call.range === null).map((call) => call.url)).toEqual([giteeUrl, githubUrl]);
+
+    const badDest = path.join(dir, 'bad.zip');
+    const allCorrupt = vi.fn(async (_url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      if (headers.get('range')) return new Response(new Uint8Array(corrupt), { status: 206 });
+      return new Response(new Uint8Array(corrupt), { status: 200 });
+    });
+    await expect(
+      downloadUpdateAsset(
+        asset({
+          sources: [
+            { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' },
+            { id: 'github', label: 'GitHub 官方', url: githubUrl, kind: 'github' }
+          ]
+        }),
+        badDest,
+        allCorrupt,
+        () => undefined,
+        new AbortController().signal
+      )
+    ).rejects.toThrow('所有更新源下载失败');
+    expect(fs.existsSync(badDest)).toBe(false);
+  });
+
+  it('过滤不受信任的来源；仅含非法地址时拒绝下载', async () => {
+    const dir = await tempDir('multi-untrusted');
+    const dest = path.join(dir, 'update.zip');
+    const fetchImpl = vi.fn(async (_url: string, _init?: RequestInit) => new Response(new Uint8Array(body), { status: 200 }));
+    await downloadUpdateAsset(
+      asset({
+        url: 'https://evil.example/update.zip',
+        sources: [
+          { id: 'evil', label: 'Evil', url: 'https://evil.example/update.zip', kind: 'github-mirror' },
+          { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' }
+        ]
+      }),
+      dest,
+      fetchImpl,
+      () => undefined,
+      new AbortController().signal
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0][0]).toBe(giteeUrl);
+    const badFetch = vi.fn();
+    await expect(
+      downloadUpdateAsset(
+        asset({
+          url: 'https://evil.example/update.zip',
+          sources: [{ id: 'evil', label: 'Evil', url: 'https://evil.example/update.zip', kind: 'gitee' }]
+        }),
+        path.join(dir, 'bad.zip'),
+        badFetch,
+        () => undefined,
+        new AbortController().signal
+      )
+    ).rejects.toThrow('更新包地址不受信任');
+    expect(badFetch).not.toHaveBeenCalled();
+  });
+});
+
 describe('桌面更新适配器', () => {
   it('Linux 正式包下载 tar.gz、校验版本、生成脚本并调用退出重启', async () => {
     const dir = await tempDir('adapter');

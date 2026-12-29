@@ -381,6 +381,26 @@ describe('Android 原生 API 桥接：立创查询', () => {
   });
 });
 
+describe('CapacitorHttp 原生更新测速响应', () => {
+  it('application/octet-stream 响应按二进制解码并还原状态码', async () => {
+    const bytes = new Uint8Array([0, 1, 2, 127, 128, 255]);
+    const { http, calls } = makeHttp(() =>
+      nativeResponse(206, Buffer.from(bytes).toString('base64'), {
+        'content-type': 'application/octet-stream',
+        'content-range': 'bytes 0-5/4096'
+      })
+    );
+    const nativeFetch = createCapacitorFetch(http);
+    const response = await nativeFetch('https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v0.3.0/a.apk', {
+      headers: { Accept: 'application/octet-stream', Range: 'bytes=0-5' }
+    });
+    expect(response.status).toBe(206);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    expect(calls[0].responseType).toBe('arraybuffer');
+    expect(calls[0].headers?.Range).toBe('bytes=0-5');
+  });
+});
+
 describe('Android 原生 API 桥接：应用自动更新', () => {
   const releasePayload = [
     {
@@ -402,12 +422,44 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
       ]
     }
   ];
+  const giteePayload = [
+    {
+      tag_name: 'v0.3.0',
+      name: 'LanStock 0.3.0',
+      body: 'Android 自动更新 Gitee 镜像',
+      created_at: '2026-12-30T00:00:00Z',
+      prerelease: true,
+      assets: [
+        {
+          name: 'LanStock-0.3.0-android-universal.apk',
+          browser_download_url:
+            'https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk'
+        }
+      ]
+    }
+  ];
+  const giteeAssetUrl =
+    'https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk';
 
   it('通过原生插件检查、下载并安装更新，未授权时引导打开系统设置后重试', async () => {
     let granted = false;
-    const { http, calls } = makeHttp((options) => {
+    const { http, calls } = makeHttp(async (options) => {
       if (options.url === 'https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30') {
         return nativeResponse(200, releasePayload);
+      }
+      if (options.url === 'https://gitee.com/api/v5/repos/ytisoitnal/lanstock/releases?page=1&per_page=30') {
+        return nativeResponse(200, giteePayload);
+      }
+      if (options.url.includes('/releases/download/')) {
+        if ((options.method ?? 'GET').toUpperCase() !== 'HEAD') {
+          throw new Error(`完整下载应由原生插件执行，而不是 JS fetch：${options.url}`);
+        }
+        // Gitee 最快，GitHub 官方次之，镜像最慢
+        if (!options.url.includes('gitee.com')) await new Promise((resolve) => setTimeout(resolve, 15));
+        return nativeResponse(200, '', {
+          'content-type': 'application/octet-stream',
+          'content-length': '11854601'
+        });
       }
       return nativeResponse(404, { message: 'not found' });
     });
@@ -416,7 +468,11 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
       openInstallPermissionSettings: vi.fn(async () => {
         granted = true;
       }),
-      downloadApk: vi.fn(async () => ({ path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk' })),
+      downloadApk: vi.fn(
+        async (_options: { urls?: string[]; url?: string; fileName: string; sha256: string }) => ({
+          path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk'
+        })
+      ),
       installApk: vi.fn(async () => {})
     };
     const bridge = createAndroidBridge({ http, updatePlugin: plugin });
@@ -434,7 +490,18 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
     expect(checked?.status).toBe(200);
     expect(await checked!.json()).toMatchObject({
       phase: 'available',
-      update: { version: '0.3.0', asset: { name: 'LanStock-0.3.0-android-universal.apk' } }
+      update: {
+        version: '0.3.0',
+        asset: {
+          name: 'LanStock-0.3.0-android-universal.apk',
+          sha256: 'c'.repeat(64),
+          sources: expect.arrayContaining([
+            expect.objectContaining({ id: 'gitee', url: giteeAssetUrl }),
+            expect.objectContaining({ id: 'github', kind: 'github' }),
+            expect.objectContaining({ kind: 'github-mirror' })
+          ])
+        }
+      }
     });
     expect(calls[0].url).toBe('https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30');
     expect(calls[0].headers?.['User-Agent']).toContain('LanStock/');
@@ -445,11 +512,16 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
     await vi.waitFor(async () => {
       expect(await readStatus()).toMatchObject({ phase: 'ready', progress: 100 });
     });
-    expect(plugin.downloadApk).toHaveBeenCalledWith({
-      url: releasePayload[0].assets[0].browser_download_url,
-      fileName: 'LanStock-0.3.0-android-universal.apk',
-      sha256: 'c'.repeat(64)
-    });
+    expect(plugin.downloadApk).toHaveBeenCalledTimes(1);
+    const downloadArgs = plugin.downloadApk.mock.calls[0][0];
+    const downloadUrls = downloadArgs.urls ?? [];
+    expect(downloadArgs.fileName).toBe('LanStock-0.3.0-android-universal.apk');
+    expect(downloadArgs.sha256).toBe('c'.repeat(64));
+    // 测速结果：Gitee 最快、随后 GitHub 官方与三个镜像；原生插件拿到完整回退顺序
+    expect(downloadUrls[0]).toBe(giteeAssetUrl);
+    expect(downloadUrls).toContain(releasePayload[0].assets[0].browser_download_url);
+    expect(downloadUrls).toHaveLength(5);
+    expect(downloadUrls.filter((url) => url.includes('gh-proxy.com') || url.includes('gh-proxy.org') || url.includes('ghproxy.net'))).toHaveLength(3);
 
     // 第一次安装未授权：打开系统设置并保持就绪状态，可再次点击安装
     const blocked = await call('/api/update/install', 'POST');

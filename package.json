@@ -22,6 +22,7 @@
     "build:android:e2e": "node scripts/build-android.mjs --e2e",
     "verify:release": "node scripts/verify-release.mjs",
     "release:organize": "node scripts/organize-release.mjs",
+    "release:sync-gitee": "node scripts/sync-gitee-release.mjs",
     "test:cross-device": "node scripts/e2e-cross-device.mjs",
     "start": "node dist-server/index.js",
     "typecheck": "tsc --noEmit",

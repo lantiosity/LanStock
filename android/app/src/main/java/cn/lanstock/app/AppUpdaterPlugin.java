@@ -10,6 +10,7 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import org.json.JSONArray;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -18,11 +19,16 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Android 自动更新辅助插件：
- * - 从 GitHub Releases（仅 HTTPS 与 GitHub 域名）下载 APK 并校验 SHA-256；
+ * - 从 Gitee、GitHub 官方及其可信镜像（仅 HTTPS 白名单地址）下载 APK 并校验 SHA-256；
+ * - 接收已由 JS 端测速排序的多个来源地址，任一来源失败时自动尝试下一来源；
  * - 调用系统安装程序安装同包名、同签名的 APK；用户需允许「安装未知应用」。
  * 下载与校验在后台线程执行，文件只保存在应用私有缓存目录。
  */
@@ -30,7 +36,13 @@ import java.util.Locale;
 public class AppUpdaterPlugin extends Plugin {
     private static final long MAX_APK_BYTES = 150L * 1024 * 1024;
     private static final int MAX_REDIRECTS = 6;
-    private static final String DOWNLOAD_PREFIX = "https://github.com/lantiosity/LanStock/releases/download/";
+    private static final String GITHUB_DOWNLOAD_PREFIX = "https://github.com/lantiosity/LanStock/releases/download/";
+    private static final String GITEE_REPO_PATH = "/ytisoitnal/lanstock/";
+    private static final String[] MIRROR_DOWNLOAD_PREFIXES = {
+        "https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/",
+        "https://gh-proxy.org/https://github.com/lantiosity/LanStock/releases/download/",
+        "https://ghproxy.net/https://github.com/lantiosity/LanStock/releases/download/"
+    };
 
     @PluginMethod
     public void getInstallPermission(PluginCall call) {
@@ -67,12 +79,33 @@ public class AppUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void downloadApk(PluginCall call) {
-        String url = call.getString("url", "");
         String fileName = call.getString("fileName", "");
         String sha256 = call.getString("sha256", "");
-        if (url == null || !url.startsWith(DOWNLOAD_PREFIX)) {
-            call.reject("更新包地址不受信任");
+        List<String> candidates = new ArrayList<>();
+        JSONArray urls = call.getArray("urls");
+        if (urls != null) {
+            for (int index = 0; index < urls.length(); index += 1) {
+                Object value = urls.opt(index);
+                if (value instanceof String && !((String) value).trim().isEmpty()) {
+                    candidates.add(((String) value).trim());
+                }
+            }
+        }
+        String legacyUrl = call.getString("url", "");
+        if (candidates.isEmpty() && legacyUrl != null && !legacyUrl.trim().isEmpty()) {
+            candidates.add(legacyUrl.trim());
+        }
+        if (candidates.isEmpty()) {
+            call.reject("缺少更新包下载地址");
             return;
+        }
+        Set<String> unique = new LinkedHashSet<>(candidates);
+        candidates = new ArrayList<>(unique);
+        for (String candidate : candidates) {
+            if (!isTrustedDownloadUrl(candidate)) {
+                call.reject("更新包地址不受信任");
+                return;
+            }
         }
         if (fileName == null || !fileName.endsWith(".apk") || fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")) {
             call.reject("更新包文件名不合法");
@@ -82,6 +115,7 @@ public class AppUpdaterPlugin extends Plugin {
             call.reject("更新包缺少有效的 SHA-256 校验值");
             return;
         }
+        final List<String> downloadUrls = new ArrayList<>(candidates);
         new Thread(() -> {
             File temp = null;
             try {
@@ -90,7 +124,29 @@ public class AppUpdaterPlugin extends Plugin {
                 File target = new File(dir, fileName);
                 temp = new File(dir, fileName + ".download");
                 if (temp.exists() && !temp.delete()) throw new Exception("无法清理旧的下载缓存");
-                downloadToFile(url, temp, sha256);
+                Exception lastError = null;
+                for (String sourceUrl : downloadUrls) {
+                    temp = new File(dir, fileName + ".download");
+                    if (temp.exists() && !temp.delete()) throw new Exception("无法清理旧的下载缓存");
+                    try {
+                        downloadToFile(sourceUrl, temp, sha256);
+                        lastError = null;
+                        break;
+                    } catch (Exception error) {
+                        lastError = error;
+                    }
+                }
+                if (lastError != null) {
+                    String message = lastError.getMessage();
+                    if (downloadUrls.size() > 1) {
+                        throw new Exception(
+                            message != null && !message.isEmpty()
+                                ? "所有更新源下载失败：" + message
+                                : "所有更新源下载失败，请稍后重试"
+                        );
+                    }
+                    throw lastError;
+                }
                 if (target.exists() && !target.delete()) throw new Exception("无法替换旧的更新包");
                 if (!temp.renameTo(target)) throw new Exception("无法保存更新包");
                 temp = null;
@@ -108,10 +164,42 @@ public class AppUpdaterPlugin extends Plugin {
         }, "LanStockUpdateDownload").start();
     }
 
+    /** 校验初始下载地址：仅允许 Gitee / GitHub 官方安装包或内置 GitHub 镜像代理的对应包地址。 */
+    private static boolean isTrustedDownloadUrl(String rawUrl) {
+        if (rawUrl == null || !rawUrl.startsWith("https://")) return false;
+        try {
+            URL url = new URL(rawUrl);
+            if (!"https".equalsIgnoreCase(url.getProtocol()) || url.getUserInfo() != null) return false;
+            String host = url.getHost().toLowerCase(Locale.ROOT);
+            if (host.equals("github.com")) {
+                return rawUrl.startsWith(GITHUB_DOWNLOAD_PREFIX);
+            }
+            for (String prefix : MIRROR_DOWNLOAD_PREFIXES) {
+                if (rawUrl.startsWith(prefix)) return true;
+            }
+            if (host.equals("gitee.com")) {
+                String path = url.getPath().toLowerCase(Locale.ROOT);
+                return path.startsWith(GITEE_REPO_PATH + "releases/download/")
+                    || path.startsWith(GITEE_REPO_PATH + "attach_files/");
+            }
+            return false;
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
+    /** 重定向允许的下载域名：GitHub / Gitee 官方 CDN 与内置镜像主机。 */
     private static boolean isAllowedHost(String host) {
         if (host == null) return false;
         String normalized = host.toLowerCase(Locale.ROOT);
-        return normalized.equals("github.com") || normalized.endsWith(".githubusercontent.com");
+        return normalized.equals("github.com")
+            || normalized.endsWith(".githubusercontent.com")
+            || normalized.equals("gitee.com")
+            || normalized.endsWith(".gitee.com")
+            || normalized.endsWith(".giteeusercontent.com")
+            || normalized.equals("gh-proxy.com")
+            || normalized.equals("gh-proxy.org")
+            || normalized.equals("ghproxy.net");
     }
 
     private static HttpURLConnection openConnection(String startUrl) throws Exception {

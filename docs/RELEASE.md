@@ -4,7 +4,7 @@
 
 当前源码版本为 **0.2.0-alpha.2**，是 **预发布版本（pre-release）**，也是 0.2.0 系列的第二个 alpha。相较 0.2.0-alpha.1，本版本重点改进立创价格获取与库存导入体验：价格查询主通道切换为立创搜索页的 `query/product` 快速接口（按包装倍数换算数量档位；实测 20 个编号 4 并发约 1.6 秒返回且未触发旧接口限流，结果缓存、并发单飞，异常时回退旧搜索接口）；库存导入不再等待价格，先完整保存库存并立即完成导入，随后由全局后台队列仅为零单价条目补全立创阶梯价；切换页面后后台继续执行，刷新页面后库存已经落库并由启动时的后台补全继续处理，不会因价格未完成而丢失导入数据；已有非 0 单价仍严格不查询、不导入、不覆盖，价格写入仍为可撤销的成本调整流水。本版本同时包含 alpha.1 的立创主图 / 参数自动补全、库存立创信息后台 / 主动补全、零单价保护、全部物料文本字段同步、立创主图空闲缓存与独立图片资产跨设备同步。原有记录、同步仓库与团队服务器库存可原地升级，Android `versionName` 为 `0.2.0-alpha.2`、`versionCode` 为 `7`，继续使用与 0.1.x / 0.2.0-alpha.1 相同的发布签名密钥。详细说明见下方“从源码构建”、[用户指南](USER_GUIDE.md)与[架构说明](ARCHITECTURE.md)。
 
-源码与 GitHub Releases 已迁移到公开仓库 [lantiosity/LanStock](https://github.com/lantiosity/LanStock)。**当前 main 分支还包含尚未包含在已发布 0.2.0-alpha.2 安装包中的两项更新**：同步仓库提交使用当前设备名作为提交身份；Windows / Linux 桌面版与 Android 应用支持自动更新（读取 `lantiosity/LanStock` GitHub Releases，后台下载、SHA-256 与包内版本校验，确认后桌面重启替换或 Android 打开系统安装程序；Web/PWA 随部署服务器更新）。`v0.2.0-alpha.2` 安装包保持原样，以上功能将在后续版本重新构建发布。
+源码与 GitHub Releases 已迁移到公开仓库 [lantiosity/LanStock](https://github.com/lantiosity/LanStock)，Gitee 镜像仓库为 [ytisoitnal/lanstock](https://gitee.com/ytisoitnal/lanstock)。**当前 main 分支还包含尚未包含在已发布 0.2.0-alpha.2 安装包中的更新**：同步仓库提交使用当前设备名作为提交身份；Windows / Linux 桌面版与 Android 应用支持自动更新（并行读取 GitHub / Gitee Releases，对 Gitee、GitHub 官方与 GitHub 镜像测速择优并在失败时自动回退，后台下载、SHA-256 与包内版本校验，确认后桌面重启替换或 Android 打开系统安装程序；Web/PWA 随部署服务器更新）；Gitee 发行版同步支持（当前 `v0.2.0-alpha.2` 的 Gitee 发行版已补建并上传 Android APK、`manifest.json` 与 `SHA256SUMS.txt`，117–165 MB 的桌面安装包因超过 Gitee 单附件 100 MB 上限未上传）。`v0.2.0-alpha.2` 已发布的 GitHub 标签、Release 与安装包保持原样，以上功能将在后续版本重新构建发布。
 
 ## 目录
 
@@ -139,7 +139,22 @@ pnpm run release:organize
 - **Electron 版本**：Windows x64/arm64 与 Linux x64/arm64 使用 Electron 45 系列；Linux armv7l 使用仍提供预编译包的 Electron 40 分支（可用 `LANSTOCK_ARMHF_ELECTRON_VERSION` 覆盖，但需确认目标版本存在 armv7l 资产）。
 - **索引维护**：每次登记产物时，发布脚本会自动重写版本说明、校验汇总和顶层索引；`pnpm run release:organize` 可在不重新构建的情况下校验清单与文件一致性并重新生成索引；`pnpm run verify:release` 进一步校验 SHA-256、大小、PE/ELF 架构、Linux 权限位、APK 正式配置与桥接路由完整性。
 
-### 4.3 联调测试包与跨端自动化
+### 4.3 Gitee 发行版同步
+
+Gitee 仓库中的「从 GitHub 自动同步」只同步代码与标签，不会同步 GitHub Release 的说明与附件；发行版需要单独同步。发布新版本（tag 已在 Gitee 同步后）可任选以下方式：
+
+1. **GitHub Actions 自动同步**：在 GitHub 仓库 Settings → Secrets and variables → Actions 添加 `GITEE_TOKEN`（Gitee 私人令牌，需有仓库 / 发行版读写权限）。之后每次发布 GitHub Release 会触发 [`.github/workflows/sync-gitee-release.yml`](../.github/workflows/sync-gitee-release.yml)，创建或更新 Gitee 同名发行版、写入发布说明并上传不超过 100 MB 的资产；未配置 Secret 时工作流会跳过并输出提示。也可在 Actions 页手动运行 `Sync release to Gitee` 并填写标签。
+2. **本地手动同步**：
+
+```powershell
+# 先确认 Gitee 已同步对应 tag，并已在 release/<version>/ 生成发布产物
+pnpm run release:sync-gitee -- --tag v0.2.0-alpha.3 --dry-run
+pnpm run release:sync-gitee -- --tag v0.2.0-alpha.3
+```
+
+脚本使用 `GITEE_TOKEN` 环境变量；未设置时读取本机 `git credential` 中 `gitee.com` 的登录令牌，不打印、不写入令牌。脚本会读取 GitHub Release 的标题 / 说明，创建或更新 Gitee 发行版，按文件名与大小幂等跳过已存在附件，并上传 `SHA256SUMS.txt`、`manifest.json`、Android APK 等 ≤100 MB 的资产。超过 Gitee 单个附件 100 MB（以及仓库附件总量 1 GB）限制的桌面安装包会自动跳过，并在 Gitee 发行版说明中补充 GitHub Releases 下载指引；LanStock 桌面端仍会自动使用 GitHub 官方与镜像更新，Android 端可直接使用 Gitee 来源。Gitee 发行版 API 的附件目前不带 `digest` / `size`，客户端的做法是从两端官方 Release 合并 GitHub 的摘要与大小，或在仅 Gitee 可用时读取 Gitee 发行版中的 `SHA256SUMS.txt`；因此同步时**不要删除 `SHA256SUMS.txt`**。
+
+### 4.4 联调测试包与跨端自动化
 
 ```powershell
 # 1. 构建仅用于自动化的 Android 测试 APK 到 build/android-e2e/lanstock-e2e-debug.apk
@@ -188,7 +203,7 @@ Get-FileHash .\desktop\LanStock-<version>-windows-x64-portable.zip -Algorithm SH
 
 - **平台范围**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面需要常见图形库，并按第 2.2 节处理执行位与 `chrome-sandbox` 权限；Android 最低版本为 8.0。
 - **设备差异**：Android 上的摄像头对焦、文件保存、打印以及不同厂商 WebView 的表现可能随设备与系统版本不同；没有可用摄像头时可通过图片识别、粘贴二维码内容或手动录入完成操作，数据可通过“数据中心”导出备份。
-- **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店。当前源码已内置自动更新：从公开仓库 `lantiosity/LanStock` 的 GitHub Releases 检查并下载适配当前平台 / 架构的更高版本，校验 SHA-256 与包内版本，安装前再次确认；桌面通过用户数据目录中的自替换脚本重启完成更新（要求程序目录对当前用户可写），Android 通过系统安装程序更新（需允许本应用安装未知应用），不会静默安装。升级 Android 时必须使用同一签名密钥；请勿提交或丢失 `android/keystore/` 与 `android/keystore.properties`。
+- **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店。当前源码已内置多渠道自动更新：并行读取公开仓库 `lantiosity/LanStock`（GitHub）与 `ytisoitnal/lanstock`（Gitee）的官方 Releases，合并两端下载来源，对 Gitee、GitHub 官方与 GitHub 镜像测速择优、失败自动回退，下载后校验 SHA-256 与包内版本，安装前再次确认；桌面通过用户数据目录中的自替换脚本重启完成更新（要求程序目录对当前用户可写），Android 通过系统安装程序更新（需允许本应用安装未知应用），不会静默安装。Gitee 单附件上限 100 MB：Android APK 等小体积资产可由 Gitee 提供，桌面安装包由 GitHub 官方 / 镜像提供；Gitee 仓库自动同步不包含 Release 附件，新版本发布后请按第 4.3 节同步。升级 Android 时必须使用同一签名密钥；请勿提交或丢失 `android/keystore/` 与 `android/keystore.properties`。
 - **Git 平台与 OAuth**：企业自建 GitLab、Gitee 企业版暂不支持。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 需 17.1+）。发布构建内置公开的 GitHub App / GitLab Client ID，不需要 Client Secret，前端不展示内置值并保留自定义入口；GitHub App 只申请 Contents 读写、Repository creation 读写与 Metadata 只读，仅能访问安装时授权的仓库（新建仓库按 GitHub 规则纳入），过期访问令牌在同步前自动续期；GitLab 的 OAuth `api` 权限覆盖账号可见项目，无法按单个项目收窄，建议仅用于个人或受信账号，或改用按项目授权的 Fine-grained PAT。刷新令牌过期/被撤销或 GitLab 令牌失效后需重新授权。Gitee 使用个人访问令牌。
 - **同步与备份**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定；同步采用并集合并，不会传播删除。本地模式下数据只保存在各端本地，卸载应用、清除应用数据或删除桌面用户数据目录会丢失本地数据；完整备份不包含同步令牌与同步口令。团队服务器模式下本地清除不影响服务器副本，但服务器快照目录需由管理员备份。
 - **团队服务器**：需要自行部署与维护 LanStock 服务及 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 明文保存在服务器快照目录中，不提供端到端加密，安全边界依赖 HTTPS / VPN、访问令牌与服务器磁盘权限。团队模式与 Git 多端同步互斥，并会禁用本地清空、恢复备份与演示数据；本地数据清除后重新连接服务器即可恢复库存，服务器快照目录由管理员备份。

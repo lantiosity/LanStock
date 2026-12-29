@@ -54,12 +54,31 @@ export type ApiErrorBody = {
 
 export type AppUpdatePlatform = 'windows' | 'linux' | 'android' | 'web';
 
+export type AppUpdateSourceKind = 'github' | 'github-mirror' | 'gitee';
+
+/** 同一安装包的可信下载来源（官方 GitHub / Gitee 或 GitHub 镜像）。 */
+export type AppUpdateSource = {
+  /** 稳定来源标识，例如 github、gitee、mirror:gh-proxy.com */
+  id: string;
+  /** 界面展示名称 */
+  label: string;
+  /** HTTPS 下载地址 */
+  url: string;
+  kind: AppUpdateSourceKind;
+};
+
 export type AppUpdateAsset = {
   name: string;
+  /** 主下载地址（优先为 GitHub 官方地址，仅 Gitee 发布时为 Gitee 地址）。 */
   url: string;
   size: number;
   /** 发布资产 digest（sha256 十六进制小写）；为空表示上游未提供校验值。 */
   sha256: string;
+  /**
+   * 所有可信下载源。下载器会先测速再下载，失败时按排序回退到下一来源；
+   * 缺省时兼容旧协议，仅使用 url（仍会校验来源白名单）。
+   */
+  sources?: AppUpdateSource[];
 };
 
 export type AppUpdateRelease = {

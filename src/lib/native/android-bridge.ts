@@ -38,6 +38,7 @@ import {
   LcscError,
   type LcscService
 } from '../../../server/lcsc';
+import { getUpdateAssetSources, probeUpdateSources } from '@shared/update';
 import { APP_VERSION } from '@shared/version';
 import { createCapacitorFetch, type NativeHttpClient } from './native-http';
 
@@ -56,7 +57,14 @@ interface NativeSystemIdentityPlugin {
 interface AppUpdaterPluginHandle {
   getInstallPermission(): Promise<{ granted?: boolean }>;
   openInstallPermissionSettings(): Promise<void>;
-  downloadApk(options: { url: string; fileName: string; sha256: string }): Promise<{ path?: string }>;
+  downloadApk(options: {
+    /** 按测速结果排序的候选下载源；原生插件会逐个尝试并在本地校验 SHA-256。 */
+    urls?: string[];
+    /** 兼容旧版插件的单地址参数。 */
+    url?: string;
+    fileName: string;
+    sha256: string;
+  }): Promise<{ path?: string; sourceUrl?: string }>;
   installApk(options: { path: string }): Promise<void>;
 }
 
@@ -189,9 +197,18 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
       fetchImpl: nativeFetch,
       adapter: {
         installSupported: true,
-        async download(asset) {
+        async download(asset, _release, _onProgress, signal) {
+          const sources = getUpdateAssetSources(asset);
+          if (sources.length === 0) throw new Error('更新包地址不受信任');
+          const ordered = await probeUpdateSources(sources, nativeFetch, {
+            signal,
+            expectedSize: asset.size,
+            // 原生 HTTP 适配会缓冲完整响应；用 HEAD 测延迟，避免探测时下载完整 APK（Gitee 附件也不支持 Range）。
+            method: 'HEAD'
+          });
+          if (signal.aborted) throw new Error('更新包下载已取消');
           const result = await updatePlugin.downloadApk({
-            url: asset.url,
+            urls: ordered.map((source) => source.url),
             fileName: asset.name,
             sha256: asset.sha256
           });

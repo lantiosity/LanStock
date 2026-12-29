@@ -11,7 +11,8 @@ import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import yauzl from 'yauzl';
 import { extract as tarExtract } from 'tar-stream';
-import type { AppUpdateAsset, AppUpdateRelease } from '../shared/contracts';
+import type { AppUpdateAsset, AppUpdateRelease, AppUpdateSource } from '../shared/contracts';
+import { getUpdateAssetSources, probeUpdateSources } from '../shared/update';
 import type { UpdateAdapter, UpdateProgressCallback } from '../server/update';
 
 const MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024;
@@ -43,19 +44,17 @@ export function sha256File(filePath: string): Promise<string> {
   });
 }
 
-/** 流式下载更新包到指定文件，按 GitHub 资产 digest 与大小校验 SHA-256。 */
-export async function downloadUpdateAsset(
+async function downloadUpdateFromSource(
   asset: AppUpdateAsset,
+  source: AppUpdateSource,
   destination: string,
   fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
   onProgress: UpdateProgressCallback,
   signal: AbortSignal
 ): Promise<void> {
-  if (!asset.sha256) throw new Error('更新包缺少 SHA-256 校验值，无法下载');
-  if (!asset.url.startsWith('https://github.com/')) throw new Error('更新包地址不受信任');
   let response: Response;
   try {
-    response = await fetchImpl(asset.url, {
+    response = await fetchImpl(source.url, {
       method: 'GET',
       headers: { Accept: 'application/octet-stream', 'User-Agent': 'LanStock-Updater' },
       redirect: 'follow',
@@ -65,7 +64,10 @@ export async function downloadUpdateAsset(
     if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw new Error('更新包下载已取消');
     throw new Error('无法连接更新服务器，请检查网络后重试');
   }
-  if (!response.ok || !response.body) throw new Error(`下载更新包失败（HTTP ${response.status}）`);
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`下载更新包失败（HTTP ${response.status}）`);
+  }
   await fsp.mkdir(path.dirname(destination), { recursive: true });
   const headerTotal = Number(response.headers.get('content-length'));
   const total = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : asset.size;
@@ -99,6 +101,48 @@ export async function downloadUpdateAsset(
     throw new Error('更新包大小与发布清单不一致，已删除下载文件');
   }
   onProgress(received, total || received);
+}
+
+function summarizeDownloadErrors(failures: Array<{ source: AppUpdateSource; message: string }>): string {
+  if (failures.length === 1) return failures[0].message;
+  return `所有更新源下载失败：${failures.map((failure) => `${failure.source.label}：${failure.message}`).join('；')}`;
+}
+
+/**
+ * 流式下载更新包到指定文件：先对可信候选源测速，最快源失败或校验不通过时自动切换到下一来源；
+ * 每个来源的下载结果都必须通过发布清单的 SHA-256 与大小校验。
+ */
+export async function downloadUpdateAsset(
+  asset: AppUpdateAsset,
+  destination: string,
+  fetchImpl: (url: string, init?: RequestInit) => Promise<Response>,
+  onProgress: UpdateProgressCallback,
+  signal: AbortSignal
+): Promise<void> {
+  if (!asset.sha256) throw new Error('更新包缺少 SHA-256 校验值，无法下载');
+  const sources = getUpdateAssetSources(asset);
+  if (sources.length === 0) throw new Error('更新包地址不受信任');
+  if (signal.aborted) throw new Error('更新包下载已取消');
+  const orderedSources = await probeUpdateSources(sources, fetchImpl, { signal, expectedSize: asset.size });
+  if (signal.aborted) throw new Error('更新包下载已取消');
+  const failures: Array<{ source: AppUpdateSource; message: string }> = [];
+  for (const source of orderedSources) {
+    if (signal.aborted) throw new Error('更新包下载已取消');
+    try {
+      await downloadUpdateFromSource(asset, source, destination, fetchImpl, onProgress, signal);
+      return;
+    } catch (error) {
+      await fsp.rm(destination, { force: true }).catch(() => undefined);
+      if (signal.aborted || (error instanceof Error && error.message === '更新包下载已取消')) {
+        throw new Error('更新包下载已取消');
+      }
+      failures.push({
+        source,
+        message: error instanceof Error && error.message ? error.message : '下载失败'
+      });
+    }
+  }
+  throw new Error(summarizeDownloadErrors(failures));
 }
 
 function isInsideDir(root: string, candidate: string): boolean {

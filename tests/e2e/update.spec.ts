@@ -13,7 +13,21 @@ const UPDATE = {
     name: 'LanStock-0.3.0-windows-x64-portable.zip',
     url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
     size: 12_345_678,
-    sha256: 'a'.repeat(64)
+    sha256: 'a'.repeat(64),
+    sources: [
+      {
+        id: 'github',
+        label: 'GitHub 官方',
+        url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
+        kind: 'github'
+      },
+      {
+        id: 'mirror:gh-proxy.com',
+        label: 'gh-proxy.com 镜像',
+        url: 'https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v0.3.0/LanStock-0.3.0-windows-x64-portable.zip',
+        kind: 'github-mirror'
+      }
+    ]
   }
 };
 
@@ -100,6 +114,8 @@ test.describe('软件自动更新', () => {
     await expect(card).toContainText('软件更新');
     await expect(card).toContainText(`v${APP_VERSION}`);
     await expect(card).toContainText('Web / PWA');
+    await expect(card).toContainText('GitHub 与 Gitee');
+    await expect(card).toContainText('下载前对 Gitee、GitHub 官方与镜像测速');
     await expect(card).toContainText('Web / PWA 版本更新方式');
     await expect(card).toContainText('由部署服务器提供');
     await expect(card.getByRole('link', { name: /打开发布页/ })).toHaveAttribute(
@@ -123,6 +139,9 @@ test.describe('软件自动更新', () => {
     await expect(card).toContainText('已就绪');
     await expect(card).toContainText('LanStock 0.3.0');
     await expect(card).toContainText('自动更新端到端测试');
+    await expect(card.locator('.update-source-list')).toContainText('GitHub 官方');
+    await expect(card.locator('.update-source-list')).toContainText('gh-proxy.com 镜像');
+    await expect(card.locator('.update-source-list')).toContainText('下载前自动测速择优');
     await expect(card.locator('.update-progress-track')).toHaveCount(0);
     await expect(card.getByRole('link', { name: /查看完整发布说明/ })).toHaveAttribute(
       'href',
