@@ -550,7 +550,8 @@ pnpm run build       # Web 构建（tsc + vite build + tsup server）
 
 已知限制与未验证事项：
 
-- Docker 多阶段镜像本轮未实际构建 / 运行；Android 真机安装、应用内更新与打印未在物理设备上验证（跨端演练默认仅操作模拟器上的 E2E 包）；GitHub 大于 1 MB 文件的 raw 回退与 GitLab `encoding=base64` 由模拟请求 / 单元测试覆盖，尚未连接真实大文件仓库或真实 GitLab 实例验证。
+- 已验证：GitHub Actions Linux CI（typecheck、lint、全量单元测试、Web 构建）、Windows 本机全量单元测试与 Playwright E2E、Windows Electron ↔ Android 16（API 36，x86_64）模拟器的跨端加密同步演练，以及正式签名 APK 在同款模拟器上的安装、冷启动与关于页版本显示（`v0.2.0-alpha.4`）。
+- 尚未验证：Docker 多阶段镜像未实际构建 / 运行；Android 真机安装、应用内更新与打印未在物理设备上验证（跨端演练默认仅操作模拟器上的 E2E 包）；GitHub 大于 1 MB 文件的 raw 回退与 GitLab `encoding=base64` 由模拟请求 / 单元测试覆盖，尚未连接真实大文件仓库或真实 GitLab 实例验证。
 - 主图 Git 同步仍为每张图片一个提交（1.5 秒节流仅为缓解限流与历史膨胀）；Android 原生插件已有 `cancelDownload` 能力，但设置页暂无取消按钮。
 - 限流状态为单进程内存计数，多实例部署需在上层网关统一限流；置于反向代理后按代理地址计数。
 - `tsconfig.json` 已开启 `noUnusedLocals` / `noUnusedParameters`（未使用项与参数会阻断 `typecheck`）；ESLint 的 `no-unused-vars` 保持关闭以避免与 TypeScript 重复报告，Lint 侧重高价值正确性规则并在 CI 中以 `--max-warnings=0` 语义执行（`pnpm run lint` 当前为 0 error / 0 warning）。

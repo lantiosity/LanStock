@@ -230,6 +230,7 @@ Get-FileHash .\desktop\LanStock-<version>-linux-x64-ota-electron45.8.2.tar.xz -A
 - **同步与备份**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定；同步采用并集合并，不会传播删除。本地模式下数据只保存在各端本地，卸载应用、清除应用数据或删除桌面用户数据目录会丢失本地数据；完整备份不包含同步令牌与同步口令。团队服务器模式下本地清除不影响服务器副本，但服务器快照目录需由管理员备份。
 - **团队服务器**：需要自行部署与维护 LanStock 服务及 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 明文保存在服务器快照目录中，不提供端到端加密，安全边界依赖 HTTPS / VPN、访问令牌与服务器磁盘权限。主图资产默认限制 10,000 个文件 / 512 MiB（`LANSTOCK_IMAGE_MAX_FILES` / `LANSTOCK_IMAGE_MAX_TOTAL_BYTES` 可调）；API 默认按来源 IP 分桶限流（lcsc 300 次/分、立创图片 600 次/分、Git 600 次/分、团队存储 600 次/分，超限 429 + `Retry-After`，`/api/health` 豁免），JSON 请求体默认上限 1 MB、团队存储与 `git/file/put` 为 25 MB；限流为单进程内存计数，多实例部署需自行在上层处理。Docker 运行时以非 root 用户 `node`（uid/gid 1000）运行，compose 使用命名卷 `lanstock-data:/data`；改用宿主机目录挂载时需先 `chown -R 1000:1000`。团队模式与 Git 多端同步互斥，并会禁用本地清空、恢复备份与演示数据；本地数据清除后重新连接服务器即可恢复库存，服务器快照目录由管理员备份。
 - **立创数据**：搜索与商品详情来自公开页面 / 接口，不是官方开放平台 API，可能调整、限流或变更字段；价格、库存与参数仅供参考，请以立创官方页面为准。
+- **已验证事项（本轮）**：GitHub Actions 的 Linux CI 已通过类型检查、Lint、全量单元测试与 Web 构建；Windows 本机全量单元测试与 Playwright E2E 通过；Windows Electron ↔ Android 16（API 36，x86_64）模拟器的跨端加密同步演练通过（`CROSS_DEVICE_SYNC_PASS`）；正式签名 APK 已在同款模拟器验证安装、冷启动与关于页显示 `v0.2.0-alpha.4`。
 - **未验证事项（本轮）**：Docker 多阶段镜像未在本环境实际执行 `docker compose build` / 运行验证；Android 真机安装、应用内更新与打印流程未在物理设备上验证（联调脚本默认仅面向模拟器的 E2E 包）；GitHub 大于 1 MB 文件的 raw 回退与 GitLab `encoding=base64` 写入由单元测试与模拟往返覆盖，尚未针对真实大文件仓库 / 真实 GitLab 实例做端到端同步验证。首次在目标环境使用这些路径前，请先完成对应验证。
 
 ## 8. 相关文档
