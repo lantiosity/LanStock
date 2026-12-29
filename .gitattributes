@@ -13,6 +13,8 @@ android/gradlew text eol=lf
 *.ico binary
 *.woff2 binary
 *.zip binary
+*.7z binary
+*.xz binary
 *.gz binary
 *.apk binary
 *.jar binary

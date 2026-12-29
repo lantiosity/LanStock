@@ -8,8 +8,10 @@
  *   pnpm run release:sync-gitee -- --tag v0.2.0-alpha.3
  *
  * 令牌：优先读取 GITEE_TOKEN；未设置时尝试从本机 git credential（gitee.com）读取，
- * 不会输出或写入令牌。Gitee 单个附件上限 100 MB；超过限制的桌面安装包会被跳过，
+ * 不会输出或写入令牌。Gitee 单个附件上限 100 MB：按资产实际大小筛选，超过限制的资产会被跳过，
  * 并在 Gitee 发行版说明中指引使用 GitHub Releases 与 LanStock 自动更新的镜像渠道。
+ * Windows 完整包（原生 7z）通常超过上限，由 GitHub 官方 / 镜像提供；Linux 完整包（tar.xz）、
+ * Windows / Linux OTA 增量包（tar.xz）与 Android APK 在不超过上限时可上传 Gitee。
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -40,7 +42,8 @@ function printHelp() {
       '  --dry-run              仅显示同步计划，不创建 / 修改 Gitee 发行版或上传附件',
       '',
       '令牌：优先 GITEE_TOKEN；否则尝试读取本机 gitee.com 的 Git 凭据。',
-      '限制：Gitee 单附件 100 MB，超过限制的资产自动跳过并在发行版说明中提示。'
+      '限制：Gitee 单附件 100 MB，按实际大小筛选；超限资产（通常为 Windows 完整包）自动跳过并在发行版说明中提示，',
+      '      Linux 完整包、OTA 增量包与 Android APK 在不超过上限时可上传 Gitee。'
     ].join('\n')
   );
 }
@@ -176,7 +179,14 @@ async function collectLocalFiles(dir) {
 }
 
 function isReleaseAssetName(name) {
-  return METADATA_ASSETS.has(name) || /^LanStock-.+-(?:windows-.+-portable\.zip|linux-.+\.tar\.gz|android-universal\.apk)$/.test(name);
+  if (METADATA_ASSETS.has(name)) return true;
+  if (/^LanStock-.+-android-universal\.apk$/.test(name)) return true;
+  // 完整包：Windows 新 7z / 旧 zip，Linux 新 tar.xz / 旧 tar.gz。
+  if (/^LanStock-.+-windows-.+-portable\.(?:7z|zip)$/.test(name)) return true;
+  if (/^LanStock-.+-linux-.+\.tar\.(?:xz|gz)$/.test(name)) return true;
+  // OTA 增量包：Windows / Linux 均为 tar.xz，文件名携带实际 Electron 版本。
+  if (/^LanStock-.+-(?:windows|linux)-.+-ota-electron[0-9A-Za-z.+-]+\.tar\.xz$/.test(name)) return true;
+  return false;
 }
 
 async function buildAssetPlan(args, githubRelease, localFiles) {
@@ -252,10 +262,12 @@ function buildReleaseBody(baseBody, skippedAssets, args) {
     lines.push(
       `以下发布资产超过 Gitee 单附件 100 MB 限制，未上传到 Gitee：${skippedAssets
         .map((asset) => `\`${asset.name}\`（${formatMB(asset.size)}）`)
-        .join('、')}。请从 [GitHub Releases](${githubReleaseUrl}) 下载，或直接使用 LanStock 自动更新（客户端会自动选择 GitHub 官方 / 镜像，小体积资产也能走 Gitee）。`
+        .join('、')}。请从 [GitHub Releases](${githubReleaseUrl}) 下载（Windows 完整包通常超限，因而由 GitHub 官方 / 镜像提供），或直接使用 LanStock 自动更新（客户端在 Electron 版本匹配时优先选择 OTA 增量包，否则下载完整包）。未超过限制的资产（常规为 Linux 完整包、OTA 增量包与 Android APK）已同步至 Gitee，可作为自动更新的下载来源。`
     );
   } else {
-    lines.push('本发行版的发布资产已同步至 Gitee，可作为 LanStock 自动更新的下载来源。');
+    lines.push(
+      '本发行版未超过 Gitee 单附件 100 MB 的发布资产（如 Linux 完整包、OTA 增量包、Android APK 与校验元数据）已同步至 Gitee，可作为 LanStock 自动更新的下载来源。'
+    );
   }
   return lines.filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n').trim();
 }
@@ -422,7 +434,7 @@ async function main() {
   console.log(`同步完成：新上传 ${uploadedCount} 个附件，跳过 ${skippedAssets.length} 个大体积资产。`);
   if (skippedAssets.length > 0) {
     console.log(
-      `注意：${skippedAssets.map((asset) => asset.name).join('、')} 超过 Gitee 100 MB 单附件限制，未上传；桌面端会自动使用 GitHub 官方 / 镜像。`
+      `注意：${skippedAssets.map((asset) => asset.name).join('、')} 超过 Gitee 100 MB 单附件限制，未上传；客户端会自动回退到 GitHub 官方 / 镜像下载这些资产（Windows 完整包通常超限，Linux 完整包、OTA 增量包与 Android APK 在不超过限制时可上传 Gitee）。`
     );
   }
 }

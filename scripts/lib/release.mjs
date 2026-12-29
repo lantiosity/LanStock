@@ -45,6 +45,9 @@ function platformLabel(artifact) {
 
 function kindLabel(artifact) {
   if (artifact.kind === 'signed-release-apk') return '签名 APK';
+  if (artifact.kind === 'portable-7z') return '便携 7z';
+  if (artifact.kind === 'portable-tar-xz') return '便携 tar.xz';
+  if (artifact.kind === 'ota-tar-xz') return 'OTA 增量包 tar.xz';
   if (artifact.kind === 'portable-zip') return '便携 ZIP';
   if (artifact.kind === 'portable-tar-gz') return '便携 tar.gz';
   return artifact.kind;
@@ -64,9 +67,16 @@ function artifactPath(manifest, platform, arch) {
 }
 
 function buildVersionReadme(manifest) {
-  const windows = manifest.artifacts.filter((artifact) => artifact.platform === 'windows');
-  const linux = manifest.artifacts.filter((artifact) => artifact.platform === 'linux');
+  const isOta = (artifact) => artifact.kind === 'ota-tar-xz';
+  const windowsAll = manifest.artifacts.filter((artifact) => artifact.platform === 'windows');
+  const linuxAll = manifest.artifacts.filter((artifact) => artifact.platform === 'linux');
   const android = manifest.artifacts.find((artifact) => artifact.platform === 'android');
+  const windows = windowsAll.filter((artifact) => !isOta(artifact));
+  const linux = linuxAll.filter((artifact) => !isOta(artifact));
+  const windowsOta = windowsAll.filter(isOta);
+  const linuxOta = linuxAll.filter(isOta);
+  const otaArtifacts = manifest.artifacts.filter(isOta);
+  const fullArtifacts = manifest.artifacts.filter((artifact) => !isOta(artifact));
   const prerelease = manifest.version.includes('-');
   const lines = [
     `# LanStock ${manifest.version} 发布包`,
@@ -76,7 +86,7 @@ function buildVersionReadme(manifest) {
       ? ['', '> **预发布版本（pre-release）**：用于提前验证新功能，功能与数据格式仍可能调整；正式工作区请先做好完整备份。']
       : []),
     '',
-    '本目录是 LanStock ' + manifest.version + ' 的固定版本发布归档，共 ' + manifest.artifacts.length + ' 个可独立运行的安装包。`manifest.json` 为机器可读清单，`SHA256SUMS.txt` 为校验值汇总；本文件与校验清单由发布脚本根据清单生成。',
+    '本目录是 LanStock ' + manifest.version + ' 的固定版本发布归档，共 ' + fullArtifacts.length + ' 个可独立运行的安装包与 ' + otaArtifacts.length + ' 个 OTA 增量包。`manifest.json` 为机器可读清单，`SHA256SUMS.txt` 为校验值汇总；本文件与校验清单由发布脚本根据清单生成。',
     '',
     '## 产物清单',
     '',
@@ -99,7 +109,30 @@ function buildVersionReadme(manifest) {
   );
   if (windows.length > 0) {
     for (const artifact of windows) {
-      lines.push('- `' + artifact.arch + '`：解压 `' + artifact.file + '`，双击解压目录中的 `LanStock.exe`；未做商业代码签名，SmartScreen 提示时选择“更多信息 → 仍要运行”。');
+      if (artifact.kind === 'portable-7z') {
+        lines.push(
+          '- `' + artifact.arch + '`：用 7-Zip（或 NanaZip 等支持 7z 的解压工具）解压 `' + artifact.file + '`，双击解压目录 `LanStock-win32-' + artifact.arch + '` 中的 `LanStock.exe`；未做商业代码签名，SmartScreen 提示时选择“更多信息 → 仍要运行”。'
+        );
+      } else {
+        lines.push('- `' + artifact.arch + '`：解压 `' + artifact.file + '`，双击解压目录中的 `LanStock.exe`；未做商业代码签名，SmartScreen 提示时选择“更多信息 → 仍要运行”。');
+      }
+    }
+    const example =
+      windows.find((artifact) => artifact.kind === 'portable-7z' && artifact.arch === 'x64') ??
+      windows.find((artifact) => artifact.kind === 'portable-7z');
+    if (example) {
+      const exampleFile = example.file.split('/').join('\\');
+      lines.push(
+        '',
+        '完整包为原生 7z（LZMA2，solid）。命令行解压示例（以 `' + example.arch + '` 为例）：',
+        '',
+        '```powershell',
+        '# 使用 7-Zip（或支持 7z 的解压工具）',
+        '7z x .\\' + exampleFile + ' -o.',
+        '# Windows 11 24H2 及以上也可使用内置 tar（libarchive 支持 7z）',
+        'tar -xf .\\' + exampleFile,
+        '```'
+      );
     }
   } else {
     lines.push('- 本版本未提供 Windows 产物。');
@@ -107,14 +140,33 @@ function buildVersionReadme(manifest) {
   lines.push(
     '',
     '### Linux（x64 / arm64 / armv7l）',
-    '',
-    '```bash',
-    'tar -xzf <对应架构的 .tar.gz>',
-    'cd <解压目录>',
-    './LanStock            # 可选：./install-desktop.sh 添加桌面菜单',
-    '```',
     ''
   );
+  const linuxExample =
+    linux.find((artifact) => artifact.kind === 'portable-tar-xz' && artifact.arch === 'x64') ??
+    linux.find((artifact) => artifact.kind === 'portable-tar-xz') ??
+    linux.find((artifact) => artifact.arch === 'x64') ??
+    linux[0];
+  if (linuxExample) {
+    const extractFlag = linuxExample.kind === 'portable-tar-xz' ? '-xJf' : '-xzf';
+    lines.push(
+      '```bash',
+      'tar ' + extractFlag + ' ' + linuxExample.file + '        # 解压完整包',
+      'cd LanStock-linux-' + linuxExample.arch,
+      './LanStock            # 可选：./install-desktop.sh 添加桌面菜单',
+      '```',
+      ''
+    );
+  } else {
+    lines.push(
+      '```bash',
+      'tar -xJf <对应架构的 .tar.xz>',
+      'cd <解压目录>',
+      './LanStock            # 可选：./install-desktop.sh 添加桌面菜单',
+      '```',
+      ''
+    );
+  }
   if (linux.length > 0) {
     for (const artifact of linux) {
       lines.push('- `' + artifact.arch + '`：`' + artifact.file + '`');
@@ -138,6 +190,46 @@ function buildVersionReadme(manifest) {
   }
   lines.push(
     '',
+    '## OTA 增量包',
+    ''
+  );
+  if (otaArtifacts.length > 0) {
+    lines.push(
+      '- OTA 增量包仅包含应用代码（归档内为 `resources/app/...`：`main.cjs`、`package.json`、`dist/` 等），不包含 Electron 运行时，**仅用于应用内自动更新**，不能用于首次安装或手动替换整个程序目录。',
+      '- 自动更新会校验 SHA-256 与包内版本；客户端实际 Electron 版本与文件名中的 `ota-electron<版本>` 匹配时优先下载 OTA 增量包，否则下载对应平台的完整安装包。',
+      ''
+    );
+    if (windowsOta.length > 0) {
+      lines.push('Windows：', '');
+      for (const artifact of windowsOta) {
+        lines.push(
+          '- `' + artifact.arch + '`：`' + artifact.file + '`' + (artifact.electronVersion ? '（Electron ' + artifact.electronVersion + '）' : '')
+        );
+      }
+      lines.push('');
+    }
+    if (linuxOta.length > 0) {
+      lines.push('Linux：', '');
+      for (const artifact of linuxOta) {
+        lines.push(
+          '- `' + artifact.arch + '`：`' + artifact.file + '`' + (artifact.electronVersion ? '（Electron ' + artifact.electronVersion + '）' : '')
+        );
+      }
+      lines.push('');
+    }
+  } else {
+    lines.push('本版本未提供 OTA 增量包；自动更新将直接下载对应平台的完整安装包。', '');
+  }
+  const windowsFull =
+    windows.find((artifact) => artifact.kind === 'portable-7z' && artifact.arch === 'x64') ??
+    windows.find((artifact) => artifact.kind === 'portable-7z') ??
+    windows.find((artifact) => artifact.arch === 'x64') ??
+    windows[0];
+  const hashExample = windowsFull
+    ? windowsFull.file.split('/').join('\\')
+    : 'desktop\\LanStock-' + manifest.version + '-windows-x64-portable.7z';
+  lines.push(
+    '',
     '## 校验',
     '',
     '在本目录（`release/' + manifest.version + '/`）执行：',
@@ -149,7 +241,7 @@ function buildVersionReadme(manifest) {
     '',
     '```powershell',
     '# Windows PowerShell（单个文件示例）',
-    'Get-FileHash .\\desktop\\LanStock-' + manifest.version + '-windows-x64-portable.zip -Algorithm SHA256',
+    'Get-FileHash .\\' + hashExample + ' -Algorithm SHA256',
     '```',
     '',
     '## 数据、同步与边界',
@@ -162,8 +254,8 @@ function buildVersionReadme(manifest) {
     '- 立创主图空闲同步：主图图片在空闲时缓存到本机，离线刷新仍可显示；Git 模式保存为私有仓库 lanstock-images/ 下的独立资产文件，团队服务器模式保存到存储目录 images/ 并经 /api/storage/assets/:id 同步，不混入库存文本快照、不阻塞文本同步。',
     '- 多格式库存导入与跨端体验：兼容 components / inventory_items / storage_locations 多表库存备份及已展平衍生格式；支持四套主题与深色模式、关于页面、立创原始类目标签与跨端标签打印、Android 系统浏览器外链与安全区避让，以及自动读取设备名与操作人名称。',
     '- 多端同步：各桌面端与 Android 端可加入同一个 GitHub / Gitee / GitLab 私有仓库并使用相同口令。发布构建内置公开的 OAuth Client ID：GitHub 使用仅申请 Contents 读写、Repository creation 读写与 Metadata 只读的 GitHub App（仅能访问安装时选择的仓库，过期令牌自动续期）；GitLab OAuth 仍使用账号级的 `api` scope，需要按项目最小权限时可改用 Fine-grained PAT。远端同步文件使用 AES-256-GCM 端到端加密。也可将库存集中保存在自定义 LanStock 团队服务器（访问令牌保护，不启用端到端加密），详见源码仓库 `docs/USER_GUIDE.md`。',
-    '- 自动更新：Windows / Linux 桌面版与 Android 应用并行检查 GitHub 公开仓库 lantiosity/LanStock 与 Gitee 镜像仓库 ytisoitnal/lanstock 的官方 Releases，合并 Gitee、GitHub 官方与 GitHub 镜像下载来源；下载前自动测速择优，当前来源失败或校验不通过时自动切换下一来源（稳定版只接受正式版，预发布版也接受更新预发布版）。后台下载并校验 SHA-256 与包内版本（Gitee 资产无摘要时读取官方 SHA256SUMS.txt）；就绪后在设置页或右下角提示中由用户确认安装（桌面重启替换程序目录，Android 打开系统安装程序），不会自动静默安装。Web/PWA 随部署服务器更新。',
-    '- 分发与更新限制：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架或商业桌面签名。桌面自动更新要求程序目录对当前用户可写；Android 需在系统设置中允许本应用安装未知应用。Gitee 仓库自动同步不包含 Release 附件，需使用 .github/workflows/sync-gitee-release.yml 或 release:sync-gitee 单独同步；Gitee 单附件上限 100 MB，Android APK 等小体积资产可由 Gitee 提供，桌面安装包超过上限时仍由 GitHub 官方 / 镜像提供。',
+    '- 自动更新：Windows / Linux 桌面版与 Android 应用并行检查 GitHub 公开仓库 lantiosity/LanStock 与 Gitee 镜像仓库 ytisoitnal/lanstock 的官方 Releases，合并 Gitee、GitHub 官方与 GitHub 镜像下载来源；下载前自动测速择优，当前来源失败或校验不通过时自动切换下一来源（稳定版只接受正式版，预发布版也接受更新预发布版）。桌面完整包新格式为 Windows 原生 7z、Linux tar.xz，另提供仅含 `resources/app` 的 OTA 增量包（文件名携带实际 Electron 版本）；客户端检测到 Electron 版本匹配的 OTA 时优先下载 OTA，否则下载完整包，历史 zip / tar.gz 资产仍兼容。后台下载并校验 SHA-256 与包内版本（Gitee 资产无摘要时读取官方 SHA256SUMS.txt）；就绪后在设置页或右下角提示中由用户确认安装（桌面重启替换程序目录，Android 打开系统安装程序），不会自动静默安装。Web/PWA 随部署服务器更新。',
+    '- 分发与更新限制：桌面构建未使用商业代码签名，Android 使用本地发布密钥自签名；不包含应用商店上架或商业桌面签名。Windows 完整包采用原生 7z（LZMA2 solid），Linux 完整包与 OTA 增量包采用 tar.xz；完整包随附 7zip-bin 提供的 `7za` 第三方解压组件（`resources/updater/`）及其许可文件：`resources/updater/7zip-LICENSE.txt` 为 7-Zip 本体许可（LGPL-2.1+，含 unRAR 限制），`resources/updater/7zip-bin-LICENSE.txt` 为 7zip-bin 包装层 MIT 许可，供应用内解压更新包。桌面自动更新要求程序目录对当前用户可写；Android 需在系统设置中允许本应用安装未知应用。Gitee 仓库自动同步不包含 Release 附件，需使用 .github/workflows/sync-gitee-release.yml 或 release:sync-gitee 单独同步；Gitee 单附件上限 100 MB：超过上限的 Windows 完整包由 GitHub 官方 / 镜像提供，Linux 完整包、OTA 增量包与 Android APK 在不超过上限时可上传 Gitee（同步脚本按实际文件大小筛选）。',
     '- 完整说明、构建方法与已知限制见源码仓库 `docs/RELEASE.md`。',
     ''
   );
