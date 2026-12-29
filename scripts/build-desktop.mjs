@@ -6,7 +6,7 @@
  *
  * 压缩工具统一使用 7zip-bin 提供的 7za（不依赖系统 PATH）；完整包内会携带目标平台对应的 7za
  * 与 7zip-bin 包装许可（resources/updater/7zip-bin-LICENSE.txt）、7-Zip 本体许可
- * （resources/updater/7zip-LICENSE.txt，来自 build-resources/7zip-LICENSE.txt），供应用内解压 OTA / 完整更新包。
+ * （resources/updater/7zip-LICENSE.txt，来自 third_party/7zip-LICENSE.txt），供应用内解压 OTA / 完整更新包。
  *
  * 用法：
  *   node scripts/build-desktop.mjs                 # 构建全部五个目标
@@ -41,7 +41,7 @@ const require = createRequire(import.meta.url);
 // 宿主使用 7zip-bin 随包提供的当前平台 7za；目标应用携带的 7za 按目标 platform/arch 映射。
 const SEVEN_ZIP_BIN_DIR = path.dirname(require.resolve('7zip-bin/package.json'));
 const SEVEN_ZIP_LICENSE = path.join(SEVEN_ZIP_BIN_DIR, 'LICENSE.txt');
-const SEVEN_ZIP_APP_LICENSE = path.join(ASSETS_DIR, '7zip-LICENSE.txt');
+const SEVEN_ZIP_APP_LICENSE = path.join(ROOT, 'third_party', '7zip-LICENSE.txt');
 const HOST_7ZA = require('7zip-bin').path7za;
 const TARGET_7ZA = {
   'win32-x64': 'win/x64/7za.exe',
