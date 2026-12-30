@@ -9,7 +9,7 @@ test.describe('设置页分组导航', () => {
     await expect(page.locator('.settings-group-title')).toHaveText(['个性化', '工作区与数据', '软件', '相关功能']);
     await expect(page.locator('.settings-nav-card')).toHaveCount(9);
     await expect(page.locator('.settings-nav-card', { hasText: '外观与主题' })).toBeVisible();
-    await expect(page.locator('.settings-nav-card', { hasText: '软件更新' })).toContainText('v0.2.0-rc.1');
+    await expect(page.locator('.settings-nav-card', { hasText: '软件更新' })).toContainText('v0.2.0-rc.2');
 
     await page.locator('.settings-nav-card', { hasText: '外观与主题' }).click();
     await expect(page).toHaveURL(/\/settings\/appearance$/);
