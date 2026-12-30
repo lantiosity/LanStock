@@ -5,7 +5,7 @@ test.describe('外观主题与关于页面', () => {
   test.use({ viewport: { width: 1440, height: 1000 } });
 
   test('多套配色与深色模式即时生效、持久化并在关于页面同步展示', async ({ page }) => {
-    await page.goto('/settings');
+    await page.goto('/settings/appearance');
     const card = page.locator('.appearance-card');
     await expect(card).toBeVisible();
     await expect(page.locator('[data-theme-option]')).toHaveCount(4);
@@ -61,7 +61,7 @@ test.describe('外观主题与关于页面', () => {
     await expect.poll(() => page.evaluate(() => getComputedStyle(document.querySelector('.about-section')!).backgroundColor)).toBe('rgb(19, 32, 41)');
 
     await page.locator('.about-inline-link').click();
-    await expect(page).toHaveURL(/\/settings$/);
+    await expect(page).toHaveURL(/\/settings\/appearance$/);
     await page.getByRole('button', { name: '恢复默认' }).click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'forest');
     await expect(page.locator('html')).toHaveAttribute('data-mode', 'light');
@@ -71,7 +71,7 @@ test.describe('外观主题与关于页面', () => {
   });
 
   test('跟随系统模式随 prefers-color-scheme 自动切换并持久化', async ({ page }) => {
-    await page.goto('/settings');
+    await page.goto('/settings/appearance');
     await page.locator('[data-mode-option="system"]').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme-mode', 'system');
     await expect(page.locator('html')).toHaveAttribute('data-mode', 'light');

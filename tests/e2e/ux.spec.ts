@@ -152,7 +152,7 @@ test.describe('全局体验', () => {
   });
 
   test('设置页“上次启动”只在挂载时取值，重渲染不会刷新时间', async ({ page }) => {
-    await page.goto('/settings');
+    await page.goto('/settings/workspace');
     const foot = page.locator('.settings-note-foot');
     await expect(foot).toContainText('上次启动：');
     const initialText = (await foot.textContent()) ?? '';
@@ -179,7 +179,7 @@ test.describe('移动端布局', () => {
     await expect(page.locator('.hero-panel')).toBeVisible();
     await page.screenshot({ path: test.info().outputPath('mobile-dashboard.png'), fullPage: false });
 
-    for (const path of ['/', '/inventory', '/inbound', '/inbound/manual', '/outbound', '/outbound/quick', '/history', '/sync', '/storage', '/data', '/settings', '/about']) {
+    for (const path of ['/', '/inventory', '/inbound', '/inbound/manual', '/outbound', '/outbound/quick', '/history', '/sync', '/storage', '/data', '/settings', '/settings/appearance', '/settings/workspace', '/settings/data', '/settings/update', '/about']) {
       await page.goto(path);
       await page.waitForLoadState('networkidle');
       await page.waitForTimeout(350);

@@ -258,11 +258,13 @@ test.describe('团队服务器集中存储', () => {
     await connectTeamServer(page);
 
     await page.goto('/settings');
+    await expect(page.locator('.settings-nav-card', { hasText: '团队服务器' })).toContainText('已连接');
+    await page.locator('.settings-nav-card', { hasText: '演示数据与本机数据' }).click();
+    await expect(page).toHaveURL(/\/settings\/data$/);
     await expect(page.getByRole('button', { name: '载入演示数据', exact: true })).toBeDisabled();
     await expect(page.getByRole('button', { name: '清除演示数据', exact: true })).toBeDisabled();
     await expect(page.getByRole('button', { name: '清空本机数据', exact: true })).toBeDisabled();
     await expect(page.locator('.settings-note-card')).toContainText('库存、流水与单据保存在团队服务器上');
-    await expect(page.locator('.about-tags')).toContainText('团队服务器存储');
 
     await page.goto('/data');
     await expect(page.getByText('从备份恢复（团队服务器模式下不可用）')).toBeVisible();

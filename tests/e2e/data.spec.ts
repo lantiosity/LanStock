@@ -160,6 +160,7 @@ test.describe('数据中心', () => {
     await page.locator('#manual-loc').fill('Z-99');
     await page.locator('.form-actions .btn-primary').click();
     await expect(page).toHaveURL(/\/inventory\?item=/, { timeout: 15_000 });
+    await expect(page.locator('.drawer-panel')).toBeVisible();
     await closeDrawer(page);
     await expect(page.locator('.workspace-count')).toHaveText('14');
 

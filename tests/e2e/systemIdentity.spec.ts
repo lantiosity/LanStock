@@ -28,7 +28,7 @@ test('首次启动自动获取本机设备名与系统用户名，手动修改�
   expect(expected.deviceName).toBeTruthy();
   expect(expected.username).toBeTruthy();
 
-  await page.goto('/settings');
+  await page.goto('/settings/workspace');
   const deviceInput = page.locator('#set-device');
   const actorInput = page.locator('#set-actor');
   await expect(deviceInput).toHaveValue(expected.deviceName);

@@ -145,14 +145,14 @@ async function mockDesktopUpdate(page: Page, options: UpdateMockOptions = {}) {
 
 test.describe('软件自动更新', () => {
   test('Web / PWA 设置页显示当前版本、部署更新说明与发布页入口', async ({ page }) => {
-    await page.goto('/settings');
+    await page.goto('/settings/update');
     const card = page.locator('#software-update');
     await expect(card).toBeVisible();
-    await expect(card).toContainText('软件更新');
+    await expect(page.getByRole('heading', { level: 1, name: '软件更新' })).toBeVisible();
     await expect(card).toContainText(`v${APP_VERSION}`);
     await expect(card).toContainText('Web / PWA');
-    await expect(card).toContainText('GitHub 与 Gitee');
-    await expect(card).toContainText('下载前对 Gitee、GitHub 官方与镜像测速');
+    await expect(page.locator('.page-desc')).toContainText('GitHub 与 Gitee');
+    await expect(page.locator('.page-desc')).toContainText('下载前对 Gitee、GitHub 官方与镜像测速');
     await expect(card).toContainText('Web / PWA 版本更新方式');
     await expect(card).toContainText('由部署服务器提供');
     await expect(card.getByRole('link', { name: /打开发布页/ })).toHaveAttribute(
@@ -163,7 +163,7 @@ test.describe('软件自动更新', () => {
 
   test('原生桌面版启动后自动检查、后台下载并校验，设置页与悬浮提示可确认重启更新', async ({ page }) => {
     const mock = await mockDesktopUpdate(page);
-    await page.goto('/settings');
+    await page.goto('/settings/update');
     const card = page.locator('#software-update');
     await expect(card).toContainText('Windows 桌面版');
     const fab = page.locator('.update-ready-fab');
@@ -200,7 +200,7 @@ test.describe('软件自动更新', () => {
       localStorage.setItem('lanstock.update.auto.v1', '0');
     });
     const mock = await mockDesktopUpdate(page);
-    await page.goto('/settings');
+    await page.goto('/settings/update');
     const card = page.locator('#software-update');
     await expect(card.getByRole('switch', { name: '自动检查并下载更新' })).toHaveAttribute('aria-checked', 'false');
     await expect(card.getByRole('button', { name: '检查更新' })).toBeVisible();
@@ -229,7 +229,7 @@ test.describe('软件自动更新', () => {
       platform: 'android',
       installFailure: '无法打开系统安装程序，请检查安装权限后重试'
     });
-    await page.goto('/settings');
+    await page.goto('/settings/update');
     const card = page.locator('#software-update');
     await expect(card).toContainText('Android 应用');
     await expect(card.getByRole('button', { name: '检查更新' })).toBeVisible();
@@ -259,7 +259,7 @@ test.describe('软件自动更新', () => {
       localStorage.setItem('lanstock.update.auto.v1', '0');
     });
     const mock = await mockDesktopUpdate(page, { failDownloads: 1 });
-    await page.goto('/settings');
+    await page.goto('/settings/update');
     const card = page.locator('#software-update');
     await expect(card.getByRole('button', { name: '检查更新' })).toBeVisible();
 
