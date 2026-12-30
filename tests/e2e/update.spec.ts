@@ -335,4 +335,140 @@ test.describe('软件自动更新', () => {
     expect(downloadCalls).toBe(1);
     expect(await page.evaluate(() => localStorage.getItem('lanstock.update.channel.v1'))).toBe('alpha');
   });
+
+  test('Alpha 可用后切换 Release 检查失败只能重新检查，不显示重试下载也不会下载旧 Alpha 包', async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('lanstock.update.auto.v1', '0');
+      localStorage.setItem('lanstock.update.channel.v1', 'alpha');
+    });
+    const alphaUpdate = {
+      ...UPDATE,
+      version: '0.4.0-alpha.1',
+      tagName: 'v0.4.0-alpha.1',
+      name: 'LanStock 0.4.0-alpha.1',
+      prerelease: true,
+      htmlUrl: 'https://github.com/lantiosity/LanStock/releases/tag/v0.4.0-alpha.1',
+      asset: {
+        ...UPDATE.asset,
+        name: 'LanStock-0.4.0-alpha.1-windows-x64-portable.7z',
+        url: 'https://github.com/lantiosity/LanStock/releases/download/v0.4.0-alpha.1/LanStock-0.4.0-alpha.1-windows-x64-portable.7z'
+      }
+    };
+    let phase = 'idle';
+    let releaseCheckMode: 'http503' | 'stale-error' = 'http503';
+    const checkedChannels: string[] = [];
+    let downloadCalls = 0;
+    const current = (overrides: Record<string, unknown> = {}) =>
+      statusBody(phase, {
+        platform: 'windows',
+        update: phase === 'available' ? alphaUpdate : null,
+        ...overrides
+      });
+    await page.route('**/api/update/status', (route) => fulfillJson(route, current()));
+    await page.route('**/api/update/check', (route) => {
+      const body = route.request().postDataJSON() as { channel?: string };
+      const channel = body?.channel ?? '';
+      checkedChannels.push(channel);
+      if (channel === 'alpha') {
+        phase = 'available';
+        return fulfillJson(route, current());
+      }
+      if (releaseCheckMode === 'http503') {
+        phase = 'error';
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { message: '模拟上游更新服务暂时不可用' } })
+        });
+      }
+      // 兼容旧服务端：检查失败仍返回 200，但状态里带着旧渠道候选 update。
+      phase = 'error';
+      return fulfillJson(
+        route,
+        current({
+          update: alphaUpdate,
+          message: '检查更新失败',
+          error: '检查更新失败（GitHub HTTP 503），请稍后重试'
+        })
+      );
+    });
+    await page.route('**/api/update/download', (route) => {
+      downloadCalls += 1;
+      phase = 'downloading';
+      return fulfillJson(route, current());
+    });
+
+    await page.goto('/settings/update');
+    const card = page.locator('#software-update');
+    const channelGroup = card.getByRole('radiogroup', { name: '更新渠道' });
+    await expect(channelGroup.getByRole('radio', { name: 'Alpha 渠道' })).toHaveAttribute('aria-checked', 'true');
+
+    await card.getByRole('button', { name: '检查更新' }).click();
+    await expect(card.locator('.update-release')).toContainText('LanStock 0.4.0-alpha.1');
+    await expect(card.locator('.update-release')).toContainText('预发布');
+    await expect(card.getByRole('button', { name: '下载更新' })).toBeVisible();
+    expect(checkedChannels).toEqual(['alpha']);
+    expect(downloadCalls).toBe(0);
+
+    // 切到 Release：新检查返回 HTTP 503。
+    await channelGroup.getByRole('radio', { name: 'Release 渠道' }).click();
+    await expect(page.locator('.toast-title', { hasText: '检查更新失败' })).toBeVisible();
+    await expect(card).toContainText('模拟上游更新服务暂时不可用');
+    await expect(card.getByRole('button', { name: '重新检查' })).toBeVisible();
+    await expect(card.getByRole('button', { name: '重试下载' })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: '下载更新' })).toHaveCount(0);
+    await expect(card.locator('.update-release')).toHaveCount(0);
+    expect(checkedChannels).toEqual(['alpha', 'release']);
+    expect(downloadCalls).toBe(0);
+
+    // 旧服务端在检查失败时带回旧 Alpha 候选：客户端仍必须丢弃候选，只保留重新检查入口。
+    releaseCheckMode = 'stale-error';
+    await card.getByRole('button', { name: '重新检查' }).click();
+    await expect(card).toContainText('检查更新失败（GitHub HTTP 503），请稍后重试');
+    await expect(card.getByRole('button', { name: '重新检查' })).toBeVisible();
+    await expect(card.getByRole('button', { name: '重试下载' })).toHaveCount(0);
+    await expect(card.locator('.update-release')).toHaveCount(0);
+    expect(checkedChannels).toEqual(['alpha', 'release', 'release']);
+    expect(downloadCalls).toBe(0);
+  });
+
+  test('分页搜索达到上限时显示搜索受限，不误报已是最新版本', async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('lanstock.update.auto.v1', '0');
+      localStorage.setItem('lanstock.update.channel.v1', 'release');
+    });
+    const limitedMessage =
+      '搜索范围有限：已检查 GitHub 最近 5 页发行记录，仍有更早的发布未检查，暂时无法确认是否已是最新；请前往 GitHub 发布页查看或稍后重试';
+    await page.route('**/api/update/status', (route) =>
+      fulfillJson(route, statusBody('idle', { platform: 'windows' }))
+    );
+    await page.route('**/api/update/check', (route) =>
+      fulfillJson(
+        route,
+        statusBody('up-to-date', {
+          platform: 'windows',
+          message: limitedMessage,
+          releaseSearchLimited: true
+        })
+      )
+    );
+    await page.route('**/api/update/download', (route) =>
+      route.fulfill({ status: 500, contentType: 'application/json', body: '{}' })
+    );
+
+    await page.goto('/settings/update');
+    const card = page.locator('#software-update');
+    await expect(card.getByRole('button', { name: '检查更新' })).toBeVisible();
+    await card.getByRole('button', { name: '检查更新' }).click();
+
+    await expect(card).toContainText(limitedMessage);
+    const statusLine = card.locator('.update-status-line');
+    await expect(statusLine.locator('.badge')).toHaveText('搜索受限');
+    await expect(statusLine).not.toContainText('已是最新');
+    await expect(card).toContainText('本次搜索范围有限，未能确认是否已是最新版本。');
+    await expect(page.locator('.toast-title', { hasText: '检查完成，但搜索范围有限' })).toBeVisible();
+    await expect(page.locator('.toast-title', { hasText: '当前已是最新版本' })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: '重新检查' })).toBeVisible();
+    await expect(card.getByRole('button', { name: '下载更新' })).toHaveCount(0);
+  });
 });

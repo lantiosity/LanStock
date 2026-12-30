@@ -125,6 +125,11 @@ export type AppUpdateStatus = {
   message: string;
   error: string;
   checkedAt: string | null;
+  /**
+   * 更新检查在分页上限内没有找到适用版本，且上游仍有更早的发行页面未读取。
+   * 此时 `phase` 为 `up-to-date` 只表示“已检查范围内没有更新”，不能视为“已是最新”。
+   */
+  releaseSearchLimited?: boolean;
 };
 
 /* ------------------------------ Git 同步代理 ------------------------------ */

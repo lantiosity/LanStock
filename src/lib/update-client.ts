@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { AppUpdateChannel, AppUpdateStatus } from '@shared/contracts';
-import { defaultUpdateChannelForVersion, isAppUpdateChannel } from '@shared/update';
+import { defaultUpdateChannelForVersion, isAppUpdateChannel, isUpdateAllowedForChannel } from '@shared/update';
 import { APP_VERSION } from '@shared/version';
 
 export type UpdateClientState = {
@@ -47,6 +47,7 @@ const listeners = new Set<() => void>();
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let refreshOnce: Promise<AppUpdateStatus | null> | null = null;
 let autoRunPromise: Promise<void> | null = null;
+let checkSeq = 0;
 
 function emit(patch: Partial<UpdateClientState>): void {
   state = { ...state, ...patch };
@@ -55,6 +56,68 @@ function emit(patch: Partial<UpdateClientState>): void {
 
 function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim() ? error.message.trim() : fallback;
+}
+
+/** 清除候选 update 并恢复为未检查 / 待重新检查状态，避免旧渠道候选继续触发下载或重试。 */
+function stripCandidateStatus(
+  status: AppUpdateStatus,
+  overrides: Partial<AppUpdateStatus> = {}
+): AppUpdateStatus {
+  return {
+    ...status,
+    update: null,
+    progress: 0,
+    releaseSearchLimited: false,
+    ...overrides
+  };
+}
+
+/** 进行中的下载 / 已就绪 / 安装状态由服务端持有，不在本地清理，避免打断已校验的更新包。 */
+function isActiveUpdatePhase(phase: AppUpdateStatus['phase']): boolean {
+  return phase === 'downloading' || phase === 'ready' || phase === 'installing';
+}
+
+/**
+ * 按当前渠道校验服务端返回的候选：不属于当前渠道的候选一律清除并回到未检查状态，
+ * 避免渠道偏好（如另一标签页 / 设备切换）与服务端旧候选不一致时仍显示或下载旧包。
+ */
+function statusForChannel(status: AppUpdateStatus, channel: AppUpdateChannel): AppUpdateStatus {
+  if (isActiveUpdatePhase(status.phase)) return status;
+  const update = status.update;
+  if (update && !isUpdateAllowedForChannel(update.version, update.prerelease, channel)) {
+    return stripCandidateStatus(status, {
+      phase: 'idle',
+      message: '',
+      error: '',
+      checkedAt: null
+    });
+  }
+  if (status.phase !== 'available' && update) {
+    return stripCandidateStatus(status);
+  }
+  return status;
+}
+
+/** 检查更新的响应归一化：检查失败时旧候选必须作废，只保留错误提示供“重新检查”。 */
+function normalizeCheckStatus(status: AppUpdateStatus, channel: AppUpdateChannel): AppUpdateStatus {
+  if (isActiveUpdatePhase(status.phase)) return status;
+  if (status.phase === 'error') {
+    return stripCandidateStatus(status, {
+      error: status.error || '检查更新失败，请稍后重试',
+      message: status.message || '检查更新失败'
+    });
+  }
+  if (status.phase === 'checking') return stripCandidateStatus(status);
+  const sanitized = statusForChannel(status, channel);
+  if (sanitized !== status) return sanitized;
+  if (status.phase === 'available' && !status.update) {
+    return stripCandidateStatus(status, {
+      phase: 'error',
+      message: '检查更新失败',
+      error: '更新服务返回了无法识别的数据'
+    });
+  }
+  return status;
 }
 
 async function requestStatus(
@@ -105,7 +168,7 @@ function startPolling(): void {
   pollTimer = setInterval(() => {
     void (async () => {
       try {
-        const status = await requestStatus('/api/update/status');
+        const status = statusForChannel(await requestStatus('/api/update/status'), state.channel);
         if (status.phase !== 'downloading') stopPolling();
         emit({ status, error: '' });
       } catch (error) {
@@ -125,8 +188,9 @@ export async function refreshUpdateStatus(): Promise<AppUpdateStatus | null> {
       if (status.phase === 'downloading') startPolling();
       const savedChannel = readUpdateChannelPreference();
       const channel = savedChannel ?? defaultUpdateChannelForVersion(status.currentVersion || APP_VERSION);
-      emit({ status, channel, error: '' });
-      return status;
+      const safeStatus = statusForChannel(status, channel);
+      emit({ status: safeStatus, channel, error: '' });
+      return safeStatus;
     } catch (error) {
       emit({ error: errorText(error, '无法连接更新服务') });
       return null;
@@ -138,18 +202,83 @@ export async function refreshUpdateStatus(): Promise<AppUpdateStatus | null> {
 }
 
 export async function checkForUpdates(): Promise<AppUpdateStatus | null> {
-  emit({ busy: 'check', error: '' });
+  const requestedChannel = state.channel;
+  const seq = ++checkSeq;
+  const current = state.status;
+  // 检查一开始就清除本地旧候选；服务端可能在检查失败时返回旧状态，客户端不信任其中的 update。
+  const pendingStatus =
+    current && current.supported && !isActiveUpdatePhase(current.phase)
+      ? stripCandidateStatus(current, {
+          phase: 'checking',
+          message: '正在检查更新…',
+          error: '',
+          checkedAt: null
+        })
+      : current;
+  emit({ busy: 'check', error: '', status: pendingStatus });
   try {
-    const status = await requestStatus('/api/update/check', 'POST', { channel: state.channel });
+    const response = await requestStatus('/api/update/check', 'POST', { channel: requestedChannel });
+    if (seq !== checkSeq) return getUpdateClientState().status;
+    const responseChannel = state.channel;
+    let status = normalizeCheckStatus(response, responseChannel);
+    if (responseChannel !== requestedChannel && status.phase !== 'error') {
+      // 请求期间渠道已被切换：旧渠道的检查结果（包括“已是最新”）不能代表当前渠道。
+      status = stripCandidateStatus(response, {
+        phase: 'idle',
+        message: '',
+        error: '',
+        checkedAt: null
+      });
+    }
     emit({ status, busy: null, error: status.phase === 'error' ? status.error : '' });
     return status;
   } catch (error) {
-    emit({ busy: null, error: errorText(error, '检查更新失败，请稍后重试') });
+    if (seq !== checkSeq) return getUpdateClientState().status;
+    const message = errorText(error, '检查更新失败，请稍后重试');
+    const failed = state.status;
+    const status =
+      failed && failed.supported
+        ? stripCandidateStatus(failed, {
+            phase: 'error',
+            message: '检查更新失败',
+            error: message,
+            checkedAt: new Date().toISOString()
+          })
+        : failed;
+    emit({ status, busy: null, error: message });
     return null;
   }
 }
 
 export async function downloadUpdate(): Promise<AppUpdateStatus | null> {
+  const currentStatus = state.status;
+  if (!currentStatus) {
+    emit({ busy: null, error: '请先检查更新，确认有可用更新后再下载' });
+    return null;
+  }
+  const candidate = currentStatus.update;
+  if (
+    currentStatus.supported &&
+    candidate &&
+    !isUpdateAllowedForChannel(candidate.version, candidate.prerelease, state.channel)
+  ) {
+    // 客户端双保险：旧渠道 / 尚未按当前渠道确认的候选不发起下载请求，只能重新检查。
+    const message = '更新候选与当前渠道不一致，请重新检查更新';
+    const status = stripCandidateStatus(currentStatus, {
+      phase: 'error',
+      message,
+      error: message,
+      checkedAt: new Date().toISOString()
+    });
+    emit({ busy: null, error: message, status });
+    return status;
+  }
+  if (currentStatus.supported && !candidate) {
+    // 检查失败或尚未检查：没有已确认的候选，不调用下载接口，避免服务端旧候选被重试逻辑拉起。
+    const message = currentStatus.error || '请先检查更新，确认有可用更新后再下载';
+    emit({ busy: null, error: currentStatus.phase === 'error' ? message : '' });
+    return currentStatus;
+  }
   emit({ busy: 'download', error: '' });
   try {
     const status = await requestStatus('/api/update/download', 'POST');
@@ -197,6 +326,7 @@ export function setUpdateChannel(channel: AppUpdateChannel): void {
     nextStatus &&
     nextStatus.supported &&
     (nextStatus.phase === 'idle' ||
+      nextStatus.phase === 'checking' ||
       nextStatus.phase === 'available' ||
       nextStatus.phase === 'up-to-date' ||
       nextStatus.phase === 'error')
@@ -208,7 +338,8 @@ export function setUpdateChannel(channel: AppUpdateChannel): void {
       progress: 0,
       message: '',
       error: '',
-      checkedAt: null
+      checkedAt: null,
+      releaseSearchLimited: false
     };
   }
   emit({ channel, status: nextStatus });
@@ -250,6 +381,7 @@ export function resetUpdateClientForTests(): void {
   stopPolling();
   refreshOnce = null;
   autoRunPromise = null;
+  checkSeq = 0;
   state = {
     status: null,
     autoUpdate: true,

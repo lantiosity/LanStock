@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { AppUpdateAsset, AppUpdateRelease, AppUpdateSource } from '@shared/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AppUpdateAsset, AppUpdateRelease, AppUpdateSource, AppUpdateStatus } from '@shared/contracts';
 import {
   UPDATE_GITHUB_MIRROR_PREFIXES,
   UPDATE_RELEASES_API_URL,
@@ -13,6 +13,7 @@ import {
   isUpdateAllowedForChannel,
   isTrustedUpdateSourceUrl,
   normalizeElectronVersion,
+  parseNextLinkHeader,
   parseSha256Sums,
   parseUpdateVersion,
   probeUpdateSources,
@@ -22,6 +23,14 @@ import {
   updateVersionChannel
 } from '../../shared/update';
 import { createUpdateController, type UpdateAdapter, type UpdateFetchLike } from '../../server/update';
+import {
+  checkForUpdates,
+  downloadUpdate,
+  getUpdateClientState,
+  refreshUpdateStatus,
+  resetUpdateClientForTests,
+  setUpdateChannel
+} from '../../src/lib/update-client';
 
 function assetFor(version: string, name: string, sha = 'a'.repeat(64)): Record<string, unknown> {
   return {
@@ -221,6 +230,27 @@ describe('自动更新版本与发布选择', () => {
     expect(isAppUpdateChannel('gitee')).toBe(false);
   });
 
+  it('解析 GitHub Link 分页头中的 rel="next"', () => {
+    const next = 'https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30&page=2';
+    expect(
+      parseNextLinkHeader(
+        `<${next}>; rel="next", <https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30&page=5>; rel="last"`
+      )
+    ).toBe(next);
+    expect(parseNextLinkHeader(`<${next}>; rel=next`)).toBe(next);
+    expect(parseNextLinkHeader(`<${next}>; rel="prev next"`)).toBe(next);
+    expect(
+      parseNextLinkHeader(
+        `<https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30&page=1>; rel="prev", <${next}>; rel="next"`
+      )
+    ).toBe(next);
+    expect(parseNextLinkHeader(`<${next}>; rel="last"`)).toBeNull();
+    expect(parseNextLinkHeader(`<${next}>; rel="prev"`)).toBeNull();
+    expect(parseNextLinkHeader('')).toBeNull();
+    expect(parseNextLinkHeader(null)).toBeNull();
+    expect(parseNextLinkHeader('garbage')).toBeNull();
+  });
+
   it('校验清单只取 GitHub 官方地址，SHA256SUMS.txt 解析支持常见格式', () => {
     const checksumName = 'SHA256SUMS.txt';
     const channels = {
@@ -272,6 +302,676 @@ describe('自动更新版本与发布选择', () => {
       }
     ]);
     expect(getUpdateAssetSources({ ...legacy, url: 'https://evil.example/a.apk', sources: [] })).toEqual([]);
+  });
+});
+
+describe('自动更新控制器：渠道归属与下载重试保护', () => {
+  function makeAdapter(over: Partial<UpdateAdapter> = {}) {
+    const download = vi.fn(
+      async (
+        _asset: AppUpdateAsset,
+        _release: AppUpdateRelease,
+        onProgress: (r: number, t: number) => void
+      ) => {
+        onProgress(100, 100);
+      }
+    );
+    const install = vi.fn(async () => ({ message: '已打开系统安装程序，请按提示确认安装。' }));
+    return { download, install, adapter: { installSupported: true, download, install, ...over } as UpdateAdapter };
+  }
+
+  it('Alpha 可用后切换 Release 检查失败（HTTP 503）：旧候选被清除且不能重试下载旧包', async () => {
+    const { adapter, download } = makeAdapter();
+    let checks = 0;
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      if (url !== UPDATE_RELEASES_API_URL) return new Response('unexpected', { status: 404 });
+      checks += 1;
+      if (checks === 1) return new Response(JSON.stringify([releaseFor('0.3.0-alpha.1')]), { status: 200 });
+      return new Response('upstream unavailable', { status: 503 });
+    };
+    const controller = createUpdateController({
+      currentVersion: '0.2.0',
+      platform: 'android',
+      arch: 'universal',
+      adapter,
+      fetchImpl
+    });
+
+    const alpha = await controller.check('alpha');
+    expect(alpha.phase).toBe('available');
+    expect(alpha.update?.version).toBe('0.3.0-alpha.1');
+
+    const failed = await controller.check('release');
+    expect(failed.phase).toBe('error');
+    expect(failed.update).toBeNull();
+    expect(failed.error).toContain('HTTP 503');
+    expect(failed.releaseSearchLimited).toBe(false);
+    expect(controller.getStatus().update).toBeNull();
+
+    // 检查失败后的 error 状态只允许重新检查当前渠道，绝不能拉起旧 Alpha 候选下载。
+    const retried = await controller.download();
+    expect(retried).toMatchObject({ phase: 'error', update: null });
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  it('已确认的 Alpha 候选下载失败后仍可直接重试下载', async () => {
+    const attempts: string[] = [];
+    const download = vi.fn(async (asset: AppUpdateAsset) => {
+      attempts.push(asset.name);
+      if (attempts.length === 1) throw new Error('网络中断，下载失败');
+    });
+    const adapter: UpdateAdapter = { installSupported: true, download, install: vi.fn(async () => undefined) };
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      if (url !== UPDATE_RELEASES_API_URL) return new Response('unexpected', { status: 404 });
+      return new Response(JSON.stringify([releaseFor('0.3.0-alpha.1')]), { status: 200 });
+    };
+    const controller = createUpdateController({
+      currentVersion: '0.2.0',
+      platform: 'android',
+      arch: 'universal',
+      adapter,
+      fetchImpl
+    });
+    await controller.check('alpha');
+    expect((await controller.download()).phase).toBe('downloading');
+    await tick();
+    expect(controller.getStatus()).toMatchObject({
+      phase: 'error',
+      message: '更新包下载失败',
+      error: '网络中断，下载失败',
+      update: { version: '0.3.0-alpha.1' }
+    });
+
+    const retry = await controller.download();
+    expect(retry.phase).toBe('downloading');
+    await tick();
+    expect(controller.getStatus()).toMatchObject({ phase: 'ready', progress: 100, error: '' });
+    expect(attempts).toEqual([
+      'LanStock-0.3.0-alpha.1-android-universal.apk',
+      'LanStock-0.3.0-alpha.1-android-universal.apk'
+    ]);
+  });
+
+  it('下载失败后发起新的检查：检查开始即作废旧候选，检查失败后不能再重试旧包', async () => {
+    let checks = 0;
+    const download = vi.fn(async () => {
+      throw new Error('网络中断，下载失败');
+    });
+    const adapter: UpdateAdapter = { installSupported: true, download, install: vi.fn(async () => undefined) };
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      if (url !== UPDATE_RELEASES_API_URL) return new Response('unexpected', { status: 404 });
+      checks += 1;
+      if (checks === 1) return new Response(JSON.stringify([releaseFor('0.3.0-alpha.1')]), { status: 200 });
+      return new Response('unavailable', { status: 503 });
+    };
+    const controller = createUpdateController({
+      currentVersion: '0.2.0',
+      platform: 'android',
+      arch: 'universal',
+      adapter,
+      fetchImpl
+    });
+    await controller.check('alpha');
+    await controller.download();
+    await tick();
+    expect(controller.getStatus()).toMatchObject({ phase: 'error', update: { version: '0.3.0-alpha.1' } });
+
+    const failedCheck = await controller.check('alpha');
+    expect(failedCheck).toMatchObject({ phase: 'error', update: null });
+    const retry = await controller.download();
+    expect(retry).toMatchObject({ phase: 'error', update: null });
+    expect(download).toHaveBeenCalledTimes(1);
+  });
+
+  it('渠道变化后正常检查按新渠道筛选，只有新渠道确认的候选会被下载', async () => {
+    let githubPayload: Record<string, unknown>[] = [releaseFor('0.3.0-alpha.1')];
+    const { adapter, download } = makeAdapter();
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      if (url !== UPDATE_RELEASES_API_URL) return new Response('unexpected', { status: 404 });
+      return new Response(JSON.stringify(githubPayload), { status: 200 });
+    };
+    const controller = createUpdateController({
+      currentVersion: '0.2.0',
+      platform: 'android',
+      arch: 'universal',
+      adapter,
+      fetchImpl
+    });
+
+    const alpha = await controller.check('alpha');
+    expect(alpha).toMatchObject({ phase: 'available', update: { version: '0.3.0-alpha.1' } });
+
+    // 切到 Release 后，同一份列表里的 Alpha 版本不再被接受。
+    const releaseUpToDate = await controller.check('release');
+    expect(releaseUpToDate).toMatchObject({ phase: 'up-to-date', update: null });
+    expect((await controller.download()).phase).toBe('up-to-date');
+    expect(download).not.toHaveBeenCalled();
+
+    githubPayload = [releaseFor('0.3.0-alpha.1'), releaseFor('0.3.0')];
+    const stable = await controller.check('release');
+    expect(stable).toMatchObject({
+      phase: 'available',
+      update: { version: '0.3.0', prerelease: false }
+    });
+    expect(stable.update?.asset?.name).toBe('LanStock-0.3.0-android-universal.apk');
+
+    expect((await controller.download()).phase).toBe('downloading');
+    await tick();
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(download.mock.calls[0][0].name).toBe('LanStock-0.3.0-android-universal.apk');
+    expect(controller.getStatus().phase).toBe('ready');
+  });
+});
+
+describe('GitHub Releases 分页检查', () => {
+  function pageUrl(page: number): string {
+    return `https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30&page=${page}`;
+  }
+
+  function releasesPage(payload: unknown[], nextUrl?: string): Response {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (nextUrl) headers.link = `<${nextUrl}>; rel="next"`;
+    return new Response(JSON.stringify(payload), { status: 200, headers });
+  }
+
+  function makeAdapter() {
+    const download = vi.fn(async () => undefined);
+    const install = vi.fn(async () => undefined);
+    return { download, install, adapter: { installSupported: true, download, install } as UpdateAdapter };
+  }
+
+  function makeController(
+    adapter: UpdateAdapter,
+    fetchImpl: UpdateFetchLike,
+    over: {
+      currentVersion?: string;
+      platform?: 'windows' | 'android';
+      arch?: string;
+      timeoutMs?: number;
+      metadataGraceMs?: number;
+      maxReleasePages?: number;
+    } = {}
+  ) {
+    return createUpdateController({
+      currentVersion: over.currentVersion ?? '0.2.0-rc.2',
+      platform: over.platform ?? 'android',
+      arch: over.arch ?? 'universal',
+      adapter,
+      fetchImpl,
+      ...(over.timeoutMs !== undefined ? { timeoutMs: over.timeoutMs } : {}),
+      ...(over.metadataGraceMs !== undefined ? { metadataGraceMs: over.metadataGraceMs } : {}),
+      ...(over.maxReleasePages !== undefined ? { maxReleasePages: over.maxReleasePages } : {})
+    });
+  }
+
+  it('Release 渠道在首页 30 个较新 Alpha 不适用时，跟随 Link 读取第二页找到适用正式版', async () => {
+    const alphaPage = Array.from({ length: 30 }, (_, index) => releaseFor(`0.4.0-alpha.${index + 1}`));
+    const stablePage = [releaseFor('0.2.0')];
+    const requests: string[] = [];
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      requests.push(url);
+      if (url === UPDATE_RELEASES_API_URL) return releasesPage(alphaPage, pageUrl(2));
+      if (url === pageUrl(2)) return releasesPage(stablePage);
+      return new Response('unexpected', { status: 404 });
+    };
+    const { adapter } = makeAdapter();
+    const controller = makeController(adapter, fetchImpl, {
+      currentVersion: '0.2.0-rc.2',
+      platform: 'windows',
+      arch: 'x64'
+    });
+
+    const checked = await controller.check('release');
+    expect(requests).toEqual([UPDATE_RELEASES_API_URL, pageUrl(2)]);
+    expect(checked).toMatchObject({
+      phase: 'available',
+      releaseSearchLimited: false,
+      update: { version: '0.2.0', prerelease: false }
+    });
+    expect(checked.update?.asset?.name).toBe('LanStock-0.2.0-windows-x64-portable.zip');
+  });
+
+  it('首页已经找到可用版本时不再请求后续页', async () => {
+    const requests: string[] = [];
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      requests.push(url);
+      if (url === UPDATE_RELEASES_API_URL) {
+        return releasesPage([releaseFor('0.2.0'), releaseFor('0.4.0-alpha.1')], pageUrl(2));
+      }
+      return releasesPage([releaseFor('0.5.0')]);
+    };
+    const { adapter } = makeAdapter();
+    const checked = await makeController(adapter, fetchImpl).check('release');
+    expect(requests).toEqual([UPDATE_RELEASES_API_URL]);
+    expect(checked).toMatchObject({ phase: 'available', update: { version: '0.2.0' } });
+  });
+
+  it('到达分页上限仍有下一页且未找到适用版本时，明确标记搜索范围有限而非已是最新', async () => {
+    const requests: string[] = [];
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      requests.push(url);
+      const page = url === UPDATE_RELEASES_API_URL ? 1 : Number(new URL(url).searchParams.get('page'));
+      return releasesPage([releaseFor(`0.4.0-alpha.${page}`)], pageUrl(page + 1));
+    };
+    const { adapter } = makeAdapter();
+    const checked = await makeController(adapter, fetchImpl, { maxReleasePages: 2 }).check('release');
+    expect(requests).toEqual([UPDATE_RELEASES_API_URL, pageUrl(2)]);
+    expect(checked).toMatchObject({
+      phase: 'up-to-date',
+      update: null,
+      releaseSearchLimited: true
+    });
+    expect(checked.message).toContain('搜索范围有限');
+    expect(checked.message).not.toContain('当前已是最新版本');
+  });
+
+  it('读完全部分页且没有下一页时正常报告已是最新', async () => {
+    const requests: string[] = [];
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      requests.push(url);
+      if (url === UPDATE_RELEASES_API_URL) return releasesPage([releaseFor('0.4.0-alpha.1')], pageUrl(2));
+      return releasesPage([releaseFor('0.4.0-alpha.2')]);
+    };
+    const { adapter } = makeAdapter();
+    const checked = await makeController(adapter, fetchImpl).check('release');
+    expect(requests).toEqual([UPDATE_RELEASES_API_URL, pageUrl(2)]);
+    expect(checked).toMatchObject({
+      phase: 'up-to-date',
+      update: null,
+      releaseSearchLimited: false,
+      message: '当前已是最新版本'
+    });
+  });
+
+  it('分页请求超时后中止后续请求并返回超时错误', async () => {
+    const requests: string[] = [];
+    const fetchImpl: UpdateFetchLike = async (url, init) => {
+      requests.push(url);
+      if (url === UPDATE_RELEASES_API_URL) return releasesPage([releaseFor('0.4.0-alpha.1')], pageUrl(2));
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+          once: true
+        });
+      });
+    };
+    const { adapter } = makeAdapter();
+    const checked = await makeController(adapter, fetchImpl, { timeoutMs: 40, metadataGraceMs: 5 }).check('release');
+    expect(requests).toEqual([UPDATE_RELEASES_API_URL, pageUrl(2)]);
+    expect(checked.phase).toBe('error');
+    expect(checked.update).toBeNull();
+    expect(checked.error).toContain('超时');
+  });
+
+  it('后续页 HTTP 错误时检查失败且不保留旧候选', async () => {
+    const fetchImpl: UpdateFetchLike = async (url) => {
+      if (url === UPDATE_RELEASES_API_URL) return releasesPage([releaseFor('0.4.0-alpha.1')], pageUrl(2));
+      return new Response('unavailable', { status: 503 });
+    };
+    const { adapter } = makeAdapter();
+    const controller = makeController(adapter, fetchImpl);
+    const first = await controller.check('alpha');
+    expect(first).toMatchObject({ phase: 'available', update: { version: '0.4.0-alpha.1' } });
+
+    const checked = await controller.check('release');
+    expect(checked.phase).toBe('error');
+    expect(checked.update).toBeNull();
+    expect(checked.error).toContain('HTTP 503');
+    expect((await controller.download()).update).toBeNull();
+    expect((await controller.download()).phase).toBe('error');
+  });
+
+  it('不可信或成环的 Link 下一页不会被跟随，并标记搜索范围有限', async () => {
+    const { adapter } = makeAdapter();
+    const evilRequests: string[] = [];
+    const evilFetch: UpdateFetchLike = async (url) => {
+      evilRequests.push(url);
+      return releasesPage([releaseFor('0.4.0-alpha.1')], 'https://evil.example/repos/lantiosity/LanStock/releases?page=2');
+    };
+    const evilChecked = await makeController(adapter, evilFetch).check('release');
+    expect(evilRequests).toEqual([UPDATE_RELEASES_API_URL]);
+    expect(evilChecked).toMatchObject({ phase: 'up-to-date', update: null, releaseSearchLimited: true });
+
+    const loopRequests: string[] = [];
+    const loopFetch: UpdateFetchLike = async (url) => {
+      loopRequests.push(url);
+      return releasesPage([releaseFor('0.4.0-alpha.1')], UPDATE_RELEASES_API_URL);
+    };
+    const loopChecked = await makeController(adapter, loopFetch).check('release');
+    expect(loopRequests).toEqual([UPDATE_RELEASES_API_URL]);
+    expect(loopChecked).toMatchObject({ phase: 'up-to-date', update: null, releaseSearchLimited: true });
+
+    // 只允许同路径发行列表：指向其它 GitHub API 端点的下一页同样不会跟随。
+    const crossEndpointRequests: string[] = [];
+    const crossEndpointFetch: UpdateFetchLike = async (url) => {
+      crossEndpointRequests.push(url);
+      return releasesPage(
+        [releaseFor('0.4.0-alpha.1')],
+        'https://api.github.com/repos/lantiosity/LanStock/tags?page=2'
+      );
+    };
+    const crossEndpointChecked = await makeController(adapter, crossEndpointFetch).check('release');
+    expect(crossEndpointRequests).toEqual([UPDATE_RELEASES_API_URL]);
+    expect(crossEndpointChecked).toMatchObject({
+      phase: 'up-to-date',
+      update: null,
+      releaseSearchLimited: true
+    });
+  });
+
+  it('跨页重复版本会合并资产，第二页的校验清单仍用于补全缺失摘要', async () => {
+    const name = 'LanStock-0.2.0-android-universal.apk';
+    const downloadUrl = `https://github.com/lantiosity/LanStock/releases/download/v0.2.0/${name}`;
+    const checksumUrl = 'https://github.com/lantiosity/LanStock/releases/download/v0.2.0/SHA256SUMS.txt';
+
+    // 同一版本出现在两页：第一页只有 Windows 资产，合并后第二页的 Android 资产可选。
+    const mergeRequests: string[] = [];
+    const mergeFetch: UpdateFetchLike = async (url) => {
+      mergeRequests.push(url);
+      if (url === UPDATE_RELEASES_API_URL) {
+        return releasesPage(
+          [releaseFor('0.2.0', { assets: [assetFor('0.2.0', 'LanStock-0.2.0-windows-x64-portable.zip')] })],
+          pageUrl(2)
+        );
+      }
+      return releasesPage([
+        releaseFor('0.2.0', { assets: [assetFor('0.2.0', 'LanStock-0.2.0-android-universal.apk')] })
+      ]);
+    };
+    const { adapter } = makeAdapter();
+    const merged = await makeController(adapter, mergeFetch).check('release');
+    expect(mergeRequests).toEqual([UPDATE_RELEASES_API_URL, pageUrl(2)]);
+    expect(merged).toMatchObject({ phase: 'available', update: { version: '0.2.0' } });
+    expect(merged.update?.asset?.name).toBe('LanStock-0.2.0-android-universal.apk');
+
+    // 第二页的正式版缺少 digest，但附带 SHA256SUMS.txt；聚合后的载荷应能补全校验值。
+    const alphaPage = Array.from({ length: 30 }, (_, index) => releaseFor(`0.4.0-alpha.${index + 1}`));
+    const checksumRequests: string[] = [];
+    const checksumFetch: UpdateFetchLike = async (url) => {
+      checksumRequests.push(url);
+      if (url === UPDATE_RELEASES_API_URL) return releasesPage(alphaPage, pageUrl(2));
+      if (url === pageUrl(2)) {
+        return releasesPage([
+          releaseFor('0.2.0', {
+            assets: [
+              { name, size: 12345, browser_download_url: downloadUrl },
+              assetFor('0.2.0', 'SHA256SUMS.txt')
+            ]
+          })
+        ]);
+      }
+      if (url === checksumUrl) return new Response(`${'f'.repeat(64)}  android/${name}\n`, { status: 200 });
+      return new Response('unexpected', { status: 404 });
+    };
+    const checked = await makeController(adapter, checksumFetch).check('release');
+    expect(checksumRequests).toEqual([UPDATE_RELEASES_API_URL, pageUrl(2), checksumUrl]);
+    expect(checked).toMatchObject({
+      phase: 'available',
+      update: { version: '0.2.0', asset: { name, sha256: 'f'.repeat(64) } }
+    });
+  });
+});
+
+describe('更新客户端：渠道候选与重试保护', () => {
+  const alphaUpdate: AppUpdateRelease = {
+    version: '0.3.0-alpha.1',
+    tagName: 'v0.3.0-alpha.1',
+    name: 'LanStock 0.3.0-alpha.1',
+    notes: 'Alpha 测试版本',
+    htmlUrl: 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0-alpha.1',
+    publishedAt: '2026-12-30T00:00:00.000Z',
+    prerelease: true,
+    asset: {
+      name: 'LanStock-0.3.0-alpha.1-windows-x64-portable.zip',
+      url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0-alpha.1/LanStock-0.3.0-alpha.1-windows-x64-portable.zip',
+      size: 1024,
+      sha256: 'a'.repeat(64)
+    }
+  };
+
+  function statusFor(phase: AppUpdateStatus['phase'], over: Partial<AppUpdateStatus> = {}): AppUpdateStatus {
+    return {
+      platform: 'windows',
+      currentVersion: '0.2.0-rc.2',
+      supported: true,
+      installSupported: true,
+      phase,
+      update: null,
+      progress: 0,
+      message: '',
+      error: '',
+      checkedAt: '2026-12-30T01:02:03.000Z',
+      releaseSearchLimited: false,
+      ...over
+    };
+  }
+
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' }
+    });
+  }
+
+  beforeEach(() => {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem('lanstock.update.channel.v1');
+    } catch {
+      // 本地存储不可用时忽略。
+    }
+    resetUpdateClientForTests();
+  });
+
+  afterEach(() => {
+    resetUpdateClientForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it('切换 Release 后检查返回 HTTP 503：清除旧 Alpha 候选，不能重试下载', async () => {
+    setUpdateChannel('alpha');
+    const calls: string[] = [];
+    let checkResponse = () =>
+      jsonResponse(statusFor('available', { update: alphaUpdate, message: '发现新版本 v0.3.0-alpha.1' }));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${url}`);
+      if (url === '/api/update/check') return checkResponse();
+      if (url === '/api/update/download') {
+        return jsonResponse(statusFor('downloading', { update: alphaUpdate, progress: 10 }));
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const checked = await checkForUpdates();
+    expect(checked).toMatchObject({ phase: 'available', update: { version: '0.3.0-alpha.1' } });
+    expect(getUpdateClientState().status?.update?.version).toBe('0.3.0-alpha.1');
+
+    setUpdateChannel('release');
+    expect(getUpdateClientState().channel).toBe('release');
+    expect(getUpdateClientState().status).toMatchObject({ phase: 'idle', update: null });
+
+    checkResponse = () =>
+      new Response(JSON.stringify({ error: { message: '更新服务暂时不可用' } }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' }
+      });
+    const failed = await checkForUpdates();
+    expect(failed).toBeNull();
+    expect(getUpdateClientState().status).toMatchObject({
+      phase: 'error',
+      update: null,
+      releaseSearchLimited: false
+    });
+    expect(getUpdateClientState().status?.error).toContain('更新服务暂时不可用');
+    expect(getUpdateClientState().error).toContain('更新服务暂时不可用');
+
+    const retried = await downloadUpdate();
+    expect(retried).toMatchObject({ phase: 'error', update: null });
+    expect(calls.filter((call) => call.includes('/api/update/download'))).toHaveLength(0);
+
+    // 之后只能重新检查当前渠道。
+    const rechecked = await checkForUpdates();
+    expect(rechecked).toBeNull();
+    expect(getUpdateClientState().status).toMatchObject({ phase: 'error', update: null });
+    expect(calls.filter((call) => call.includes('/api/update/check'))).toHaveLength(3);
+  });
+
+  it('检查失败时即使服务端返回旧候选（旧服务端行为），客户端也会丢弃并拒绝下载', async () => {
+    setUpdateChannel('alpha');
+    const calls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === '/api/update/check') {
+        return jsonResponse(
+          statusFor('error', {
+            update: alphaUpdate,
+            message: '检查更新失败',
+            error: '检查更新失败（GitHub HTTP 503），请稍后重试'
+          })
+        );
+      }
+      return jsonResponse(statusFor('error', { update: alphaUpdate, error: '不应调用下载接口' }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const checked = await checkForUpdates();
+    expect(checked).toMatchObject({ phase: 'error', update: null });
+    expect(getUpdateClientState().status).toMatchObject({ phase: 'error', update: null });
+    expect(calls).toEqual(['/api/update/check']);
+
+    const retried = await downloadUpdate();
+    expect(retried).toMatchObject({ phase: 'error', update: null });
+    expect(calls).toEqual(['/api/update/check']);
+  });
+
+  it('已确认的 Alpha 候选下载失败后仍可重试，重试成功后进入就绪', async () => {
+    setUpdateChannel('alpha');
+    let downloadCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/update/check') {
+        return jsonResponse(statusFor('available', { update: alphaUpdate, message: '发现新版本 v0.3.0-alpha.1' }));
+      }
+      if (url === '/api/update/download') {
+        downloadCalls += 1;
+        if (downloadCalls === 1) {
+          return jsonResponse(
+            statusFor('error', {
+              update: alphaUpdate,
+              message: '更新包下载失败',
+              error: '网络中断，下载失败'
+            })
+          );
+        }
+        return jsonResponse(
+          statusFor('ready', {
+            update: alphaUpdate,
+            progress: 100,
+            message: '新版本 v0.3.0-alpha.1 已下载并通过校验'
+          })
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await checkForUpdates();
+    const failed = await downloadUpdate();
+    expect(failed).toMatchObject({
+      phase: 'error',
+      update: { version: '0.3.0-alpha.1' },
+      error: '网络中断，下载失败'
+    });
+    expect(getUpdateClientState().status?.update?.asset?.sha256).toBe('a'.repeat(64));
+
+    const ready = await downloadUpdate();
+    expect(ready).toMatchObject({ phase: 'ready', update: { version: '0.3.0-alpha.1' }, progress: 100 });
+    expect(downloadCalls).toBe(2);
+  });
+
+  it('检查开始立即清除旧候选；检查期间切换渠道时旧渠道响应不会被当作当前渠道结果', async () => {
+    setUpdateChannel('alpha');
+    let checkCount = 0;
+    let resolveCheck: ((response: Response) => void) | undefined;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/update/check') {
+        checkCount += 1;
+        if (checkCount === 1) {
+          return jsonResponse(statusFor('available', { update: alphaUpdate, message: '发现新版本 v0.3.0-alpha.1' }));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveCheck = resolve;
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await checkForUpdates();
+    expect(first?.phase).toBe('available');
+
+    const pending = checkForUpdates();
+    expect(getUpdateClientState().status).toMatchObject({ phase: 'checking', update: null });
+    // 检查尚未返回时切换渠道：即使响应带回旧渠道的可用版本，也不能展示或下载。
+    setUpdateChannel('release');
+    resolveCheck?.(jsonResponse(statusFor('available', { update: alphaUpdate, message: '发现新版本 v0.3.0-alpha.1' })));
+    const second = await pending;
+    expect(second).toMatchObject({ phase: 'idle', update: null });
+    expect(getUpdateClientState().status).toMatchObject({ phase: 'idle', update: null });
+  });
+
+  it('刷新状态时服务端旧渠道候选不会在 Release 渠道下显示，也不会触发下载', async () => {
+    setUpdateChannel('release');
+    const calls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === '/api/update/status') {
+        return jsonResponse(statusFor('available', { update: alphaUpdate, message: '发现新版本 v0.3.0-alpha.1' }));
+      }
+      return jsonResponse(statusFor('downloading', { update: alphaUpdate }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const refreshed = await refreshUpdateStatus();
+    expect(refreshed).toMatchObject({ phase: 'idle', update: null });
+    expect(getUpdateClientState().status).toMatchObject({ phase: 'idle', update: null });
+
+    const download = await downloadUpdate();
+    expect(download?.update ?? null).toBeNull();
+    expect(calls).toEqual(['/api/update/status']);
+  });
+
+  it('搜索范围有限的状态由客户端保留标记，下载入口被拒绝且仍可重新检查', async () => {
+    setUpdateChannel('release');
+    const limited = statusFor('up-to-date', {
+      message: '搜索范围有限：已检查 GitHub 最近 5 页发行记录，仍有更早的发布未检查',
+      releaseSearchLimited: true
+    });
+    const calls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === '/api/update/status') return jsonResponse(limited);
+      if (url === '/api/update/check') return jsonResponse(limited);
+      return jsonResponse(statusFor('downloading', { update: alphaUpdate }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const refreshed = await refreshUpdateStatus();
+    expect(refreshed).toMatchObject({ phase: 'up-to-date', update: null, releaseSearchLimited: true });
+    expect(getUpdateClientState().status?.releaseSearchLimited).toBe(true);
+
+    const download = await downloadUpdate();
+    expect(download?.update ?? null).toBeNull();
+    expect(calls).toEqual(['/api/update/status']);
+
+    const checked = await checkForUpdates();
+    expect(checked).toMatchObject({ phase: 'up-to-date', update: null, releaseSearchLimited: true });
+    expect(calls).toEqual(['/api/update/status', '/api/update/check']);
   });
 });
 

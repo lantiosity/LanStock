@@ -8,7 +8,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import type { AppUpdateChannel, AppUpdatePhase, AppUpdatePlatform } from '@shared/contracts';
-import { getUpdateAssetSources } from '@shared/update';
+import { getUpdateAssetSources, isUpdateAllowedForChannel } from '@shared/update';
 import { APP_VERSION } from '@shared/version';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
@@ -48,12 +48,20 @@ function platformLabel(platform: AppUpdatePlatform): string {
   return 'Web / PWA';
 }
 
-function phaseBadge(phase: AppUpdatePhase, updateVersion?: string): { tone: 'green' | 'blue' | 'amber' | 'red' | 'outline'; label: string } {
+function phaseBadge(
+  phase: AppUpdatePhase,
+  updateVersion?: string,
+  searchLimited = false
+): { tone: 'green' | 'blue' | 'amber' | 'red' | 'outline'; label: string } {
   if (phase === 'available') return { tone: 'blue', label: `发现 v${updateVersion ?? ''}` };
   if (phase === 'downloading') return { tone: 'blue', label: '下载中' };
   if (phase === 'ready') return { tone: 'green', label: '已就绪' };
   if (phase === 'installing') return { tone: 'amber', label: '安装中' };
-  if (phase === 'up-to-date') return { tone: 'green', label: '已是最新' };
+  if (phase === 'up-to-date') {
+    return searchLimited
+      ? { tone: 'amber', label: '搜索受限' }
+      : { tone: 'green', label: '已是最新' };
+  }
   if (phase === 'checking') return { tone: 'blue', label: '检查中' };
   if (phase === 'error') return { tone: 'red', label: '更新失败' };
   return { tone: 'outline', label: '未检查' };
@@ -79,16 +87,22 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
   const supported = Boolean(status?.supported);
   const installSupported = Boolean(status?.installSupported);
   const phase = status?.phase ?? 'idle';
-  const badge = phaseBadge(phase, status?.update?.version);
+  const searchLimited = Boolean(status?.releaseSearchLimited);
+  const badge = phaseBadge(phase, status?.update?.version, searchLimited);
   const isChecking = busy === 'check' || phase === 'checking';
   const isDownloading = phase === 'downloading';
   const isInstalling = busy === 'install' || phase === 'installing';
   const isReady = phase === 'ready';
   const errorText = error || status?.error || '';
   const update = status?.update ?? null;
+  const updateAllowedForChannel = update
+    ? isUpdateAllowedForChannel(update.version, update.prerelease, channel)
+    : false;
   const downloadSources = update?.asset ? getUpdateAssetSources(update.asset) : [];
   const canManualUpdate = installSupported && !isDownloading && !isInstalling;
-  const canRetryDownload = phase === 'error' && installSupported && Boolean(update?.asset?.sha256);
+  // 只有属于当前渠道的候选才可能显示下载 / 重试入口；渠道切换后的检查失败只提供“重新检查”。
+  const canRetryDownload =
+    phase === 'error' && installSupported && updateAllowedForChannel && Boolean(update?.asset?.sha256);
   const channelLocked = busy !== null || isDownloading || isInstalling || isReady;
 
   const handleOpenExternalLink = (event: MouseEvent<HTMLAnchorElement>, url: string) => {
@@ -109,6 +123,13 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
       return;
     }
     if (result.phase === 'up-to-date') {
+      if (result.releaseSearchLimited) {
+        toast.info(
+          '检查完成，但搜索范围有限',
+          result.message || '未能确认当前是否已是最新版本，请前往 GitHub 发布页查看。'
+        );
+        return;
+      }
       toast.success('当前已是最新版本', `v${result.currentVersion} 无需更新。`);
       return;
     }
@@ -225,6 +246,7 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
                 : channel === 'rc'
                   ? '接受 RC 与正式版。'
                   : '仅接受正式版。'}
+              {searchLimited ? '本次搜索范围有限，未能确认是否已是最新版本。' : ''}
             </p>
           )}
         </div>
@@ -266,7 +288,7 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
         </div>
       )}
 
-      {update && phase !== 'up-to-date' && (
+      {update && updateAllowedForChannel && phase !== 'up-to-date' && (
         <div className="update-release">
           <div className="update-release-head">
             <div>

@@ -79,6 +79,26 @@ export function isAppUpdateChannel(value: unknown): value is AppUpdateChannel {
 }
 
 /**
+ * 从 GitHub 分页响应的 `Link` 头中提取 `rel="next"` 的下一页地址。
+ * 支持多个链接、带引号 / 不带引号的 rel 以及空格分隔的多个 rel 标记；
+ * 没有下一页或头部格式非法时返回 null。
+ */
+export function parseNextLinkHeader(header: string | null | undefined): string | null {
+  if (typeof header !== 'string' || !header.trim()) return null;
+  for (const part of header.split(/,(?=\s*<)/)) {
+    const match = /^\s*<([^<>]*)>\s*;(.*)$/.exec(part);
+    if (!match) continue;
+    const rel = /(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;,]+))/i.exec(match[2]);
+    if (!rel) continue;
+    const tokens = (rel[1] ?? rel[2] ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.includes('next')) continue;
+    const url = match[1].trim();
+    return url || null;
+  }
+  return null;
+}
+
+/**
  * 未保存渠道偏好时的默认值：正式版使用 Release，RC 使用 RC，alpha / beta 等使用 Alpha。
  * 这样升级前的版本类型与默认更新范围保持一致。
  */
