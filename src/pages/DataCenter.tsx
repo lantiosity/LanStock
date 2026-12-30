@@ -366,20 +366,27 @@ export default function DataCenter() {
     }
   };
 
-  const handleBackup = () => {
+  const handleBackup = async () => {
     setBackingUp(true);
     try {
+      const snapshot = await repo.loadSyncData();
       downloadJsonFile(
         {
           format: 'lanstock-backup',
           version: 1,
           exportedAt: new Date().toISOString(),
           workspaceName: settings.workspaceName,
-          data: { items, movements, operations }
+          data: {
+            items: snapshot.items,
+            movements: snapshot.movements,
+            operations: snapshot.operations,
+            itemAliases: snapshot.itemAliases ?? {},
+            suppressedMovementIds: snapshot.suppressedMovementIds ?? []
+          }
         },
         backupFileName()
       );
-      toast.success('完整备份已生成', `包含 ${items.length} 个物料条目、${movements.length} 条流水、${operations.length} 张单据；不含同步令牌与口令。`);
+      toast.success('完整备份已生成', `包含 ${snapshot.items.length} 个物料条目、${snapshot.movements.length} 条流水、${snapshot.operations.length} 张单据；不含同步令牌与口令。`);
     } catch (err) {
       toast.error('备份失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
@@ -412,7 +419,7 @@ export default function DataCenter() {
       if (!ok) return;
       const res = await repo.restoreBackup(payload.data);
       await refresh();
-      toast.success('备份已恢复', `已恢复 ${res.items} 个物料条目、${res.movements} 条流水、${res.operations} 张单据；库存已按流水重算并校验。`);
+      toast.success('备份已恢复', `已恢复 ${res.items} 个物料条目、${res.movements} 条流水、${res.operations} 张单据；归档状态与历史归属已保留。`);
     } catch (err) {
       toast.error('恢复备份失败', err instanceof Error ? err.message : '备份文件可能已损坏或不兼容');
     } finally {

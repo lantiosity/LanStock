@@ -32,6 +32,7 @@ import { ITEM_CATEGORIES } from '@/lib/constants';
 import { lcscCategoryOf, lookupLcsc } from '@/lib/lcsc';
 import { parseQrPayload } from '@/lib/parsers/qr';
 import { getReversedOperationIds, findExistingItem, itemStockState } from '@/lib/inventory';
+import { findItemByIdentity } from '@/lib/sync/aliases';
 import { normCode, normMpn, parseMoney, parseQty } from '@/lib/normalize';
 import { formatNumber, formatUnitPrice, relativeTime } from '@/lib/format';
 import { uid } from '@/lib/utils';
@@ -103,7 +104,7 @@ function sourceText(source: ScanSource): string {
 }
 
 export default function ScanInbound() {
-  const { items, movements, operations, settings, refresh } = useApp();
+  const { items, movements, operations, settings, itemAliases, refresh } = useApp();
   const toast = useToast();
   const navigate = useNavigate();
   const [scanning, setScanning] = useState(false);
@@ -212,7 +213,8 @@ export default function ScanInbound() {
 
     if (parsed.kind === 'item-label') {
       toast.info('这是 LanStock 物料标签', '该标签用于扫码出库，已为你打开出库页。');
-      navigate(`/outbound/quick?item=${encodeURIComponent(parsed.itemId)}`);
+      const item = findItemByIdentity(items, parsed.itemId, itemAliases);
+      navigate(`/outbound/quick?item=${encodeURIComponent(item?.id ?? parsed.itemId)}`);
       return;
     }
 

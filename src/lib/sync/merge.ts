@@ -1,6 +1,7 @@
 import type { DeviceInfo, Item, Movement, Operation, SyncData } from '@/types';
 import { cleanLine, mpnKey, normCode, roundCost } from '@/lib/normalize';
 import { shortHash } from '@/lib/utils';
+import { compactAliasMap, normalizeAliasMap, resolveAliasId, type ItemAliasMap } from './aliases';
 
 export type MergeStats = {
   itemsAdded: number;
@@ -163,40 +164,53 @@ function compareByTimeThenId(a: { createdAt: string; id: string }, b: { createdA
 export function replayStockCost(movements: Movement[]): { stock: number; unitCost: number; hasMovements: boolean } {
   const sorted = [...movements].sort(compareByTimeThenId);
   let stock = 0;
-  // 展示成本轨迹：可被“尚无真实成本”时的 delta === 0 补价/冲正流水更新。
+  // 移动加权平均成本：零成本库存的补价作为后续入库的成本基础；已包含真实采购成本后忽略纯补价。
   let cost = 0;
-  // 真实成本轨迹：只响应 delta !== 0 的流水，完全忽略纯调价流水。
-  let realCost = 0;
   // 当前库存的成本基础是否已包含非零的真实业务成本（库存清零后重置为 false）。
   let hasRealCost = false;
   for (const m of sorted) {
-    if (m.delta > 0) {
+    const reversal = m.isReversal === true || Boolean(m.reversesOperationId);
+    let target: number | undefined;
+    if (!reversal && m.type === 'adjust') {
+      if (
+        typeof m.stockTarget === 'number' &&
+        Number.isInteger(m.stockTarget) &&
+        m.stockTarget >= 0
+      ) {
+        target = m.stockTarget;
+      } else if (m.source === 'count' || (m.source === 'import' && /盘点/.test(m.note))) {
+        // 兼容旧版本已写入的盘点流水：备注统一记录“旧库存 → 新库存”。
+        const matched = /(?:→|->)\s*(\d+)\s*$/.exec(safeText(m.note));
+        if (matched) {
+          const parsed = Number(matched[1]);
+          if (Number.isSafeInteger(parsed) && parsed >= 0) target = parsed;
+        }
+      }
+    }
+    const delta = target !== undefined ? target - stock : m.delta;
+    if (target !== undefined && delta === 0) continue;
+    if (delta > 0) {
       const prev = stock;
-      const next = stock + m.delta;
+      const next = stock + delta;
       if (prev <= 0) {
         // 从零/负库存开始：成本基础重置为本笔入库成本。
         cost = m.unitCost;
-        realCost = m.unitCost;
         hasRealCost = m.unitCost > 0;
       } else if (next > 0) {
-        cost = (prev * cost + m.delta * m.unitCost) / next;
-        realCost = (prev * realCost + m.delta * m.unitCost) / next;
+        cost = (prev * cost + delta * m.unitCost) / next;
         if (m.unitCost > 0) hasRealCost = true;
       }
       stock = next;
-    } else if (m.delta < 0) {
-      const qty = -m.delta;
+    } else if (delta < 0) {
+      const qty = -delta;
       const next = stock - qty;
       if (stock > 0 && next > 0) {
         cost = Math.max(0, (stock * cost - qty * m.unitCost) / next);
-        realCost = Math.max(0, (stock * realCost - qty * m.unitCost) / next);
       }
       stock = next;
-    } else if (m.delta === 0) {
+    } else {
       // 零数量的成本补全/撤销流水：只调整移动均价，不改变库存；不得覆盖已含真实成本的库存。
       if (!hasRealCost && Number.isFinite(m.unitCost) && m.unitCost >= 0) cost = m.unitCost;
-      continue;
-    } else {
       continue;
     }
     // 数量变化后库存归零/为负：成本基础不再包含在库真实成本。
@@ -204,12 +218,11 @@ export function replayStockCost(movements: Movement[]): { stock: number; unitCos
     // 但允许后续 delta === 0 的零库存改价/补价生效；再次入库时 prev <= 0 会按新成本重置两条轨迹。
     if (stock <= 0) {
       hasRealCost = false;
-      realCost = 0;
     }
   }
   return {
     stock,
-    unitCost: roundCost(Math.max(0, hasRealCost ? realCost : cost)),
+    unitCost: roundCost(Math.max(0, cost)),
     hasMovements: sorted.length > 0
   };
 }
@@ -359,8 +372,21 @@ function dedupeReversals(operationMap: Map<string, Operation>, movementMap: Map<
  */
 function dedupeSourceKeyInbounds(
   operationMap: Map<string, Operation>,
-  movementMap: Map<string, Movement>
-): Set<string> {
+  movementMap: Map<string, Movement>,
+  suppressed: Set<string>
+): { touchedItemIds: Set<string>; suppressedMovementIds: Set<string> } {
+  const touchedItemIds = new Set<string>();
+  const dropped: Movement[] = [];
+  const dropMovement = (id: string): void => {
+    const m = movementMap.get(id);
+    if (!m) return;
+    dropped.push(m);
+    touchedItemIds.add(m.itemId);
+    movementMap.delete(id);
+  };
+  // 已被去重的旧流水永久失效：即使用旧设备快照重新带回，也不能在唯一有效入库被撤销后复活。
+  for (const id of Array.from(suppressed)) dropMovement(id);
+
   const reversedOperationIds = new Set<string>();
   for (const op of operationMap.values()) {
     if (op.reversesOperationId) reversedOperationIds.add(op.reversesOperationId);
@@ -370,6 +396,13 @@ function dedupeSourceKeyInbounds(
   }
 
   const groups = new Map<string, Movement[]>();
+  // 同一包装在旧条目上已有出库/盘点等后续流水时，优先保留该条目的入库；
+  // 否则跨库位重复扫码会丢掉已消耗库存的入库依据，再由校正单把消耗“补回来”。
+  const usageByItem = new Map<string, number>();
+  for (const m of movementMap.values()) {
+    if (m.type === 'in') continue;
+    usageByItem.set(m.itemId, (usageByItem.get(m.itemId) ?? 0) + 1);
+  }
   for (const m of movementMap.values()) {
     if (m.type !== 'in' || m.delta <= 0) continue;
     if (isReversalMovement(m, operationMap)) continue;
@@ -381,24 +414,23 @@ function dedupeSourceKeyInbounds(
     else groups.set(sourceKey, [m]);
   }
 
-  const droppedMovementIds = new Set<string>();
   for (const group of groups.values()) {
     if (group.length <= 1) continue;
-    const kept = [...group].sort(compareByTimeThenId)[group.length - 1];
+    const kept = [...group].sort((a, b) => {
+      const usageDiff = (usageByItem.get(a.itemId) ?? 0) - (usageByItem.get(b.itemId) ?? 0);
+      return usageDiff !== 0 ? usageDiff : compareByTimeThenId(a, b);
+    })[group.length - 1];
     for (const m of group) {
-      if (m.id !== kept.id) droppedMovementIds.add(m.id);
+      if (m.id === kept.id) continue;
+      suppressed.add(m.id);
+      dropMovement(m.id);
     }
   }
-  if (droppedMovementIds.size === 0) return new Set();
+  if (dropped.length === 0) return { touchedItemIds, suppressedMovementIds: suppressed };
 
-  const touchedItemIds = new Set<string>();
   const candidateOpIds = new Set<string>();
-  for (const id of droppedMovementIds) {
-    const m = movementMap.get(id);
-    if (!m) continue;
-    touchedItemIds.add(m.itemId);
+  for (const m of dropped) {
     if (m.operationId) candidateOpIds.add(m.operationId);
-    movementMap.delete(id);
   }
 
   const remainingOpIds = new Set<string>();
@@ -410,7 +442,7 @@ function dedupeSourceKeyInbounds(
     const op = operationMap.get(opId);
     if (op?.kind === 'inbound') operationMap.delete(opId);
   }
-  return touchedItemIds;
+  return { touchedItemIds, suppressedMovementIds: suppressed };
 }
 
 const MERGED_LWW_SUFFIX = '~merged';
@@ -430,14 +462,34 @@ function mergedLww(base: string): string {
   return base.endsWith(MERGED_LWW_SUFFIX) ? base : base + MERGED_LWW_SUFFIX;
 }
 
-/** 与 repository/findExistingItem 一致的自然键规范化：isDemo + lcscCode + mpn + 库位 + 批次；空键返回 null。 */
+/**
+ * 与 repository/findExistingItem 的优先级一致：立创编号是强身份标识，同编号不同型号文本
+ * 仍视为同一物料（避免单机顺序入库合并、跨端合并却拆成两条）；无编号时才按型号匹配。
+ */
 function naturalKeyOf(item: Item): string | null {
   const code = normCode(item.lcscCode);
   const mpn = mpnKey(item.mpn);
   if (!code && !mpn) return null;
   const location = cleanLine(item.location) || '默认库位';
   const batch = cleanLine(item.batch);
-  return JSON.stringify([Boolean(item.isDemo), code, mpn, location, batch]);
+  return JSON.stringify([Boolean(item.isDemo), code ? 'code' : 'mpn', code || mpn, location, batch]);
+}
+
+/**
+ * 同一自然键下是否应归并。双方都活跃或都已归档直接归并；
+ * 一方归档、一方活跃时，仅当活跃条目在归档发生前已存在（离线同时创建/更新）才归并。
+ * 归档之后才新建的同型号条目是独立重建，必须保留旧归档条目及其流水归属。
+ */
+function canMergeNaturalKeyItems(a: Item, b: Item): boolean {
+  const archivedA = Boolean(a.deletedAt);
+  const archivedB = Boolean(b.deletedAt);
+  if (archivedA === archivedB) return true;
+  const active = archivedA ? b : a;
+  const archived = archivedA ? a : b;
+  const activeCreated = parseTimeMs(active.createdAt);
+  const archivedAt = parseTimeMs(archived.deletedAt);
+  if (activeCreated === null || archivedAt === null) return true;
+  return activeCreated <= archivedAt;
 }
 
 /** 主条目优先级：active 优先 → lww 较新 → updatedAt 较新 → id 较小（与输入顺序无关）。 */
@@ -493,8 +545,16 @@ function mergeItemGroup(group: Item[]): Item {
   let current: Item = { ...sorted[0] };
   for (const other of sorted.slice(1)) {
     const iconMode = current.iconMode ?? other.iconMode;
+    const lcscCode = nonEmptyText(current.lcscCode, other.lcscCode);
+    const isPlaceholderMpn = (value: unknown): boolean => {
+      const text = safeText(value);
+      return !text || (Boolean(lcscCode) && normCode(text) === normCode(lcscCode));
+    };
+    const mpn = isPlaceholderMpn(current.mpn) && !isPlaceholderMpn(other.mpn) ? safeText(other.mpn) : safeText(current.mpn);
     current = {
       ...current,
+      lcscCode,
+      mpn: nonEmptyText(mpn, other.mpn),
       brand: nonEmptyText(current.brand, other.brand),
       pkg: nonEmptyText(current.pkg, other.pkg),
       category: nonEmptyText(current.category, other.category),
@@ -531,24 +591,56 @@ function mergeNaturalKeyItems(
   itemMap: Map<string, Item>,
   movementMap: Map<string, Movement>
 ): Map<string, string> {
-  const groups = new Map<string, Item[]>();
+  const buckets = new Map<string, Item[]>();
   for (const item of itemMap.values()) {
     const key = naturalKeyOf(item);
     if (!key) continue;
-    const list = groups.get(key);
+    const list = buckets.get(key);
     if (list) list.push(item);
-    else groups.set(key, [item]);
+    else buckets.set(key, [item]);
   }
   const remap = new Map<string, string>();
-  for (const group of groups.values()) {
-    if (group.length <= 1) continue;
-    const merged = mergeItemGroup(group);
-    for (const item of group) {
-      if (item.id === merged.id) continue;
-      remap.set(item.id, merged.id);
-      itemMap.delete(item.id);
+  for (const bucket of buckets.values()) {
+    if (bucket.length <= 1) continue;
+    const parent = bucket.map((_, index) => index);
+    const find = (index: number): number => {
+      let root = index;
+      while (parent[root] !== root) root = parent[root];
+      let cursor = index;
+      while (parent[cursor] !== cursor) {
+        const next = parent[cursor];
+        parent[cursor] = root;
+        cursor = next;
+      }
+      return root;
+    };
+    const union = (a: number, b: number): void => {
+      const rootA = find(a);
+      const rootB = find(b);
+      if (rootA !== rootB) parent[rootB] = rootA;
+    };
+    for (let i = 0; i < bucket.length; i++) {
+      for (let j = i + 1; j < bucket.length; j++) {
+        if (canMergeNaturalKeyItems(bucket[i], bucket[j])) union(i, j);
+      }
     }
-    itemMap.set(merged.id, merged);
+    const components = new Map<number, Item[]>();
+    bucket.forEach((item, index) => {
+      const root = find(index);
+      const list = components.get(root);
+      if (list) list.push(item);
+      else components.set(root, [item]);
+    });
+    for (const group of components.values()) {
+      if (group.length <= 1) continue;
+      const merged = mergeItemGroup(group);
+      for (const item of group) {
+        if (item.id === merged.id) continue;
+        remap.set(item.id, merged.id);
+        itemMap.delete(item.id);
+      }
+      itemMap.set(merged.id, merged);
+    }
   }
   if (remap.size === 0) return remap;
 
@@ -557,14 +649,7 @@ function mergeNaturalKeyItems(
     if (!targetId) continue;
     const target = itemMap.get(targetId);
     if (!target) continue;
-    const mpn = safeText(target.mpn);
-    const lcscCode = safeText(target.lcscCode);
-    movementMap.set(id, {
-      ...movement,
-      itemId: targetId,
-      itemMeta: itemSnapshotMeta(target),
-      itemLabel: `${mpn || lcscCode || '未命名物料'}${lcscCode ? ' · ' + lcscCode : ''}`
-    });
+    movementMap.set(id, remapMovementToItem(movement, target));
   }
   return remap;
 }
@@ -577,6 +662,62 @@ function itemSnapshotMeta(item: Item): Movement['itemMeta'] {
     location: safeText(item.location),
     batch: safeText(item.batch)
   };
+}
+
+function remapMovementToItem(movement: Movement, target: Item): Movement {
+  const mpn = safeText(target.mpn);
+  const lcscCode = safeText(target.lcscCode);
+  return {
+    ...movement,
+    itemId: target.id,
+    itemMeta: itemSnapshotMeta(target),
+    itemLabel: `${mpn || lcscCode || '未命名物料'}${lcscCode ? ' · ' + lcscCode : ''}`
+  };
+}
+
+function mergeAliasMaps(
+  local: Record<string, string> | undefined,
+  remote: Record<string, string> | undefined
+): Map<string, string> {
+  const chosen = new Map<string, string>();
+  for (const source of [normalizeAliasMap(local), normalizeAliasMap(remote)]) {
+    for (const [from, to] of Object.entries(source)) {
+      if (!to || to === from) continue;
+      const current = chosen.get(from);
+      // 同一旧 ID 在离线分支被归并到不同主条目时，先做确定性选择；
+      // 两个主条目随后若仍重复，会在自然键归并阶段再统一。
+      if (!current || to > current) chosen.set(from, to);
+    }
+  }
+  const safe = new Map<string, string>();
+  for (const from of Array.from(chosen.keys()).sort((a, b) => a.localeCompare(b))) {
+    const to = chosen.get(from);
+    if (!to || to === from) continue;
+    let cursor: string | undefined = to;
+    const seen = new Set<string>([from]);
+    let cycle = false;
+    while (cursor) {
+      if (seen.has(cursor)) {
+        cycle = true;
+        break;
+      }
+      seen.add(cursor);
+      cursor = safe.get(cursor);
+    }
+    if (!cycle) safe.set(from, to);
+  }
+  return safe;
+}
+
+function normalizeSuppressedIds(...sources: Array<string[] | undefined>): Set<string> {
+  const out = new Set<string>();
+  for (const source of sources) {
+    if (!Array.isArray(source)) continue;
+    for (const id of source) {
+      if (typeof id === 'string' && id.length > 0 && id.length <= 200) out.add(id);
+    }
+  }
+  return out;
 }
 
 /**
@@ -596,9 +737,24 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
   const localOperations = new Map(local.operations.map((o) => [o.id, o]));
   const localDevices = new Map(local.devices.map((d) => [d.id, d]));
 
-  const itemMap = mergeItems(local.items, remote.items);
+  const rawItemMap = mergeItems(local.items, remote.items);
+  const aliasPairs = mergeAliasMaps(local.itemAliases, remote.itemAliases);
+  const initialAliases = compactAliasMap(aliasPairs.entries());
+  // 旧设备仍携带已被归并的旧条目时，不再把它作为独立条目复活；其流水改指向主条目。
+  const itemMap = new Map<string, Item>();
+  for (const [id, item] of rawItemMap) {
+    const target = resolveAliasId(id, initialAliases);
+    if (target !== id && rawItemMap.has(target)) continue;
+    itemMap.set(id, item);
+  }
   const operationMap = unionAppendOnly(local.operations, remote.operations);
   const movementMap = unionAppendOnly(local.movements, remote.movements);
+  for (const [id, movement] of movementMap) {
+    const targetId = resolveAliasId(movement.itemId, initialAliases);
+    if (targetId === movement.itemId) continue;
+    const target = itemMap.get(targetId);
+    if (target) movementMap.set(id, remapMovementToItem(movement, target));
+  }
   const deviceMap = mergeDevices(local.devices, remote.devices);
 
   // 0) 规范化并集：
@@ -606,10 +762,18 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
   //    - R06：同一包装 sourceKey 的重复有效入库只保留一条。
   //    两者都在负库存校正之前完成，保证后续校正基于去重后的流水。
   const dedupeTouchedItemIds = dedupeReversals(operationMap, movementMap);
-  for (const itemId of dedupeSourceKeyInbounds(operationMap, movementMap)) dedupeTouchedItemIds.add(itemId);
+  const suppressedMovementIds = normalizeSuppressedIds(local.suppressedMovementIds, remote.suppressedMovementIds);
+  const sourceDedupe = dedupeSourceKeyInbounds(operationMap, movementMap, suppressedMovementIds);
+  for (const itemId of sourceDedupe.touchedItemIds) dedupeTouchedItemIds.add(itemId);
   // 0.1) 同自然键、同 isDemo 的重复物料归并（两端离线各自新建相同自然键的不同 UUID 条目）。
   //      必须在负库存校正与流水重放之前完成：重复条目的流水已重定向到主条目，校正/库存/成本按完整并集计算。
   const itemRemap = mergeNaturalKeyItems(itemMap, movementMap);
+  for (const [oldId, targetId] of itemRemap) aliasPairs.set(oldId, targetId);
+  const itemAliases = compactAliasMap(aliasPairs.entries());
+  const finalAliases: ItemAliasMap = {};
+  for (const [oldId, targetId] of Object.entries(itemAliases)) {
+    if (itemMap.has(targetId)) finalAliases[oldId] = targetId;
+  }
   // 流水被规范化移除后已完全没有流水依据的条目，库存重算为 0（条目记录保留）。
   const itemsWithRemainingMovements = new Set<string>();
   for (const m of movementMap.values()) itemsWithRemainingMovements.add(m.itemId);
@@ -634,7 +798,9 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
   for (const item of sortedItems) {
     const list = byItem.get(item.id);
     if (!list || list.length === 0) continue;
-    const balance = list.reduce((acc, m) => acc + m.delta, 0);
+    // 盘点类流水表示“设置为绝对库存”，必须按重放后的余额判断超卖，不能把并发盘点的 delta 直接相加。
+    const provisional = replayStockCost(list);
+    const balance = provisional.stock;
     if (balance >= 0) continue;
 
     const fixQty = -balance;
@@ -646,7 +812,6 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     if (movementMap.has(movementId) || operationMap.has(operationId)) continue; // 理论上不会发生
     const maxTime = list.reduce((mx, m) => Math.max(mx, toTimestamp(m.createdAt)), 0);
     const createdAt = new Date(maxTime + 1).toISOString();
-    const provisional = replayStockCost(list);
     const model = item.mpn || item.lcscCode || '未知物料';
     const operation: Operation = {
       id: operationId,
@@ -698,7 +863,8 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
       next = { ...item, stock: replay.stock, unitCost: replay.unitCost };
     } else if (emptiedItemIds.has(item.id)) {
       // 该条目的流水全部是被规范化移除的重复记录（如 R06 重复包装入库）：保留条目记录但库存归零。
-      next = { ...item, stock: 0 };
+      // 没有任何剩余流水时成本也归零，保证条目缓存与流水重放口径一致。
+      next = { ...item, stock: 0, unitCost: 0 };
     } else {
       next = { ...item };
     }
@@ -755,11 +921,22 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     items: finalItems.sort(compareIds),
     movements: finalMovements.sort(compareIds),
     operations: Array.from(operationMap.values()).sort(compareIds),
-    devices: Array.from(deviceMap.values()).sort(compareIds)
+    devices: Array.from(deviceMap.values()).sort(compareIds),
+    itemAliases: finalAliases,
+    suppressedMovementIds: Array.from(sourceDedupe.suppressedMovementIds).sort()
   };
   return { merged, stats };
 }
 
 export function emptySyncData(generatedAt = new Date().toISOString()): SyncData {
-  return { schemaVersion: 1, generatedAt, items: [], movements: [], operations: [], devices: [] };
+  return {
+    schemaVersion: 1,
+    generatedAt,
+    items: [],
+    movements: [],
+    operations: [],
+    devices: [],
+    itemAliases: {},
+    suppressedMovementIds: []
+  };
 }

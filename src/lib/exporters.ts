@@ -362,6 +362,8 @@ export type LocalBackupPayload = {
     items: Item[];
     movements: Movement[];
     operations: Operation[];
+    itemAliases?: Record<string, string>;
+    suppressedMovementIds?: string[];
   };
 };
 

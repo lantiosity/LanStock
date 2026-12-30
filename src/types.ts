@@ -81,6 +81,11 @@ export type Movement = {
    * 记录调整前的移动均价，撤销时用于恢复原成本。
    */
   costBefore?: number;
+  /**
+   * 盘点/盘点导入等“设置为绝对库存”的调整流水记录目标库存。
+   * 合并重放时以该目标覆盖当时余额，因此离线两端盘点为同一数量不会相加为 6。
+   */
+  stockTarget?: number;
   project: string;
   createdAt: string;
   actor: string;
@@ -122,6 +127,10 @@ export type SyncData = {
   movements: Movement[];
   operations: Operation[];
   devices: DeviceInfo[];
+  /** 自然键归并的历史物料 ID → 当前主条目 ID；随快照传播，供旧设备与旧标签解析。 */
+  itemAliases?: Record<string, string>;
+  /** 因包装 sourceKey 去重而被移除的入库流水 ID；防止已撤销去重结果的旧快照复活旧流水。 */
+  suppressedMovementIds?: string[];
 };
 
 export type SyncEnvelope =

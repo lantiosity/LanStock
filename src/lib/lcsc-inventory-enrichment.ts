@@ -235,7 +235,7 @@ export async function enrichInventoryLcscInfo(
         const product = fetched.products[index];
         if (!product) return;
         const patch = metadataPatchFor(item, product);
-        if (Object.keys(patch).length > 0) updates.push({ itemId: item.id, patch });
+        if (Object.keys(patch).length > 0) updates.push({ itemId: item.id, patch, expectedLcscCode: item.lcscCode });
       });
       if (updates.length > 0) {
         const res = await repository.updateItemMetadataBatch(updates);
@@ -287,7 +287,7 @@ export async function enrichInventoryLcscInfo(
         for (const item of codeItemsList) {
           const price = priceForQuantity(product, Math.max(1, Math.floor(item.stock)));
           if (Number.isFinite(price) && price > 0) {
-            updates.push({ itemId: item.id, unitCost: roundCost(price) });
+            updates.push({ itemId: item.id, unitCost: roundCost(price), expectedLcscCode: item.lcscCode });
           } else {
             priceMissing += 1;
           }

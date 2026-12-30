@@ -217,6 +217,11 @@ export default function Inventory() {
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const requestedPage = pageState.key === filterKey ? pageState.page : 1;
   const currentPage = Math.min(Math.max(1, requestedPage), totalPages);
+  // 数据减少导致末页消失时，把界面已回退到的页码写回内部状态；
+  // 后续数据恢复/新增时保持当前阅读位置，不会自行跳回曾经的末页。
+  if (pageState.key === filterKey && pageState.page !== currentPage) {
+    setPageState({ key: filterKey, page: currentPage });
+  }
   const pageStart = filtered.length === 0 ? 0 : (currentPage - 1) * pageSize;
   const visibleItems = useMemo(
     () => filtered.slice(pageStart, pageStart + pageSize),

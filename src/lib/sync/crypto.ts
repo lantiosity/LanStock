@@ -407,6 +407,10 @@ function validateMovement(value: unknown, index: number): void {
   if (movement.costBefore !== undefined) {
     assertFiniteAmount(movement.costBefore, `${path}.costBefore`, { min: 0 });
   }
+  if (movement.stockTarget !== undefined) {
+    const target = assertFiniteAmount(movement.stockTarget, `${path}.stockTarget`, { min: 0 });
+    if (!Number.isInteger(target)) invalidSyncData(`${path}.stockTarget`, '必须为非负整数');
+  }
   assertStringField(movement, 'project', path, { allowEmpty: true });
   assertTimeField(movement, 'createdAt', path);
   assertStringField(movement, 'actor', path, { allowEmpty: true });
@@ -474,4 +478,25 @@ export function validateSyncData(value: unknown): asserts value is SyncData {
   d.movements.forEach((movement, index) => validateMovement(movement, index));
   d.operations.forEach((operation, index) => validateOperation(operation, index));
   d.devices.forEach((device, index) => validateDevice(device, index));
+  if (d.itemAliases !== undefined) {
+    if (!isRecord(d.itemAliases) || Array.isArray(d.itemAliases)) {
+      invalidSyncData('itemAliases', '必须为历史 ID 到当前 ID 的对象映射');
+    }
+    for (const [from, to] of Object.entries(d.itemAliases)) {
+      if (!from || from.length > MAX_ID_LENGTH) invalidSyncData('itemAliases', '历史 ID 无效');
+      if (typeof to !== 'string' || !to || to.length > MAX_ID_LENGTH) {
+        invalidSyncData(`itemAliases.${from}`, '当前 ID 必须为非空字符串');
+      }
+    }
+  }
+  if (d.suppressedMovementIds !== undefined) {
+    if (!Array.isArray(d.suppressedMovementIds)) {
+      invalidSyncData('suppressedMovementIds', '必须为流水 ID 数组');
+    }
+    for (const id of d.suppressedMovementIds) {
+      if (typeof id !== 'string' || !id || id.length > MAX_ID_LENGTH) {
+        invalidSyncData('suppressedMovementIds', '包含无效的流水 ID');
+      }
+    }
+  }
 }

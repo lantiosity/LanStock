@@ -954,7 +954,7 @@ describe('M-5.4 零差额补价重放不覆盖真实采购成本', () => {
     }
   });
 
-  it('补价在前、真实采购在后：真实成本优先，不把补价混入加权成本', () => {
+  it('零成本库存的补价在真实采购之前：补价作为成本基础参与加权，后续补价仍不覆盖真实成本', () => {
     const zeroCostIn = makeMovement({
       id: 'mv-zero-in',
       itemId: 'item-1',
@@ -986,8 +986,8 @@ describe('M-5.4 零差额补价重放不覆盖真实采购成本', () => {
     });
     const replay = replayStockCost([zeroCostIn, pricing, realIn]);
     expect(replay.stock).toBe(10);
-    // 忽略补价后的真实成本口径：(5×0 + 5×20) / 10 = 10；而不是 (5×10 + 5×20) / 10 = 15。
-    expect(replay.unitCost).toBe(10);
+    // 先补全的 10 元成为零成本库存的成本基础，再与 20 元采购加权：(5×10 + 5×20) / 10 = 15。
+    expect(replay.unitCost).toBe(15);
   });
 
   it('无真实成本时补价照常生效，撤销补价恢复原成本（正常调价场景保留）', () => {

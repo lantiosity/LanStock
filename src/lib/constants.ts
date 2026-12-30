@@ -37,5 +37,7 @@ export const STORAGE_KEYS = {
   syncLogs: 'syncLogs',
   hlcLast: 'hlcLast',
   serverStorage: 'serverStorage',
-  identityDefaultsVersion: 'identityDefaultsVersion'
+  identityDefaultsVersion: 'identityDefaultsVersion',
+  itemAliases: 'itemAliases',
+  suppressedMovementIds: 'suppressedMovementIds'
 } as const;

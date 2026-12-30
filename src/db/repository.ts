@@ -25,7 +25,8 @@ import {
   withCrossTabWriteLock
 } from '@/lib/lock';
 import { HlcClock } from '@/lib/sync/hlc';
-import { emptySyncData, mergeSyncData, replayStockCost, stableStringify } from '@/lib/sync/merge';
+import { replayStockCost, stableStringify } from '@/lib/sync/merge';
+import { normalizeAliasMap, type ItemAliasMap } from '@/lib/sync/aliases';
 import { applyStockCost } from '@/lib/cost';
 import {
   cleanLine,
@@ -38,6 +39,7 @@ import {
 import {
   findExistingItem,
   getReversedOperationIds,
+  matchExistingItems,
   planOutbound,
   validateOutboundPlan
 } from '@/lib/inventory';
@@ -159,11 +161,15 @@ export type MetadataBatchPatch = Partial<
 export type MetadataBatchUpdate = {
   itemId: string;
   patch: MetadataBatchPatch;
+  /** 发起查询时条目的立创编号；写入前若已被用户修改，则丢弃过时补全结果。 */
+  expectedLcscCode?: string;
 };
 
 export type CostBasisUpdate = {
   itemId: string;
   unitCost: number;
+  /** 发起价格查询时条目的立创编号；写入前若已变更，则跳过期价格。 */
+  expectedLcscCode?: string;
 };
 
 export type CostBasisBatchResult = {
@@ -218,6 +224,8 @@ export type BackupRestoreInput = {
   items: unknown;
   movements: unknown;
   operations: unknown;
+  itemAliases?: unknown;
+  suppressedMovementIds?: unknown;
 };
 
 type InboundProcessed = {
@@ -445,6 +453,12 @@ function normalizeBackupMovement(raw: unknown, index: number): Movement {
   const isDemo = raw.isDemo === undefined ? false : backupBoolean(raw.isDemo, `${where}的 isDemo`);
   const sourceKey = backupText(raw.sourceKey, `${where}的 sourceKey`, { max: 300 });
   const reversalOf = typeof raw.reversesOperationId === 'string' ? clampText(raw.reversesOperationId, 200) : '';
+  let stockTarget: number | undefined;
+  if (raw.stockTarget !== undefined && raw.stockTarget !== null) {
+    const n = backupNumber(raw.stockTarget, `${where}的 stockTarget`);
+    if (!Number.isInteger(n) || n < 0) backupError(`${where}的 stockTarget 必须为非负整数`);
+    stockTarget = n;
+  }
   return {
     id,
     operationId,
@@ -455,6 +469,7 @@ function normalizeBackupMovement(raw: unknown, index: number): Movement {
     delta,
     unitCost: roundCost(unitCost),
     ...(costBefore !== undefined ? { costBefore } : {}),
+    ...(stockTarget !== undefined ? { stockTarget } : {}),
     project: backupText(raw.project, `${where}的 project`, { max: 80 }),
     createdAt: backupTime(raw.createdAt, `${where}的 createdAt`),
     actor: backupText(raw.actor, `${where}的 actor`, { max: 30 }),
@@ -505,7 +520,13 @@ function normalizeBackupOperation(raw: unknown, index: number): Operation {
   };
 }
 
-function normalizeBackupData(backup: unknown): { items: Item[]; movements: Movement[]; operations: Operation[] } {
+function normalizeBackupData(backup: unknown): {
+  items: Item[];
+  movements: Movement[];
+  operations: Operation[];
+  itemAliases: ItemAliasMap;
+  suppressedMovementIds: string[];
+} {
   if (!isPlainRecord(backup)) backupError('备份数据不是有效对象');
   const { items: rawItems, movements: rawMovements, operations: rawOperations } = backup;
   if (!Array.isArray(rawItems) || !Array.isArray(rawMovements) || !Array.isArray(rawOperations)) {
@@ -524,7 +545,48 @@ function normalizeBackupData(backup: unknown): { items: Item[]; movements: Movem
   ensureUnique(items, '物料');
   ensureUnique(movements, '流水');
   ensureUnique(operations, '单据');
-  return { items, movements, operations };
+  const itemIds = new Set(items.map((item) => item.id));
+  movements.forEach((movement, index) => {
+    if (!itemIds.has(movement.itemId)) {
+      backupError(`第 ${index + 1} 条流水引用了不存在的物料 ${movement.itemId}`);
+    }
+  });
+  const operationIds = new Set(operations.map((operation) => operation.id));
+  movements.forEach((movement, index) => {
+    if (!operationIds.has(movement.operationId)) {
+      backupError(`第 ${index + 1} 条流水引用了不存在的单据 ${movement.operationId}`);
+    }
+  });
+  operations.forEach((operation, index) => {
+    if (operation.reversesOperationId && !operationIds.has(operation.reversesOperationId)) {
+      backupError(`第 ${index + 1} 条单据引用了不存在的原单据 ${operation.reversesOperationId}`);
+    }
+  });
+  const itemAliases: ItemAliasMap = {};
+  if (backup.itemAliases !== undefined && backup.itemAliases !== null) {
+    if (!isPlainRecord(backup.itemAliases)) backupError('itemAliases 必须为历史 ID 到当前 ID 的对象');
+    for (const [from, to] of Object.entries(backup.itemAliases)) {
+      if (!from.trim() || from.length > 200 || typeof to !== 'string' || !to.trim() || to.length > 200) {
+        backupError('itemAliases 包含无效的 ID 映射');
+      }
+      if (from !== to) itemAliases[from] = to;
+    }
+  }
+  const suppressedMovementIds: string[] = [];
+  if (backup.suppressedMovementIds !== undefined && backup.suppressedMovementIds !== null) {
+    if (!Array.isArray(backup.suppressedMovementIds)) backupError('suppressedMovementIds 必须为数组');
+    const seen = new Set<string>();
+    for (const rawId of backup.suppressedMovementIds) {
+      if (typeof rawId !== 'string' || !rawId || rawId.length > 200) {
+        backupError('suppressedMovementIds 包含无效的流水 ID');
+      }
+      if (!seen.has(rawId)) {
+        seen.add(rawId);
+        suppressedMovementIds.push(rawId);
+      }
+    }
+  }
+  return { items, movements, operations, itemAliases, suppressedMovementIds };
 }
 
 function deterministicReversalOperationId(originalId: string): string {
@@ -820,21 +882,38 @@ export class InventoryRepository {
   }
 
   async loadSyncData(): Promise<SyncData> {
-    const [items, movements, operations, devices] = await Promise.all([
+    const [items, movements, operations, devices, aliasRow, suppressedRow] = await Promise.all([
       this.db.items.toArray(),
       this.db.movements.toArray(),
       this.db.operations.toArray(),
-      this.db.devices.toArray()
+      this.db.devices.toArray(),
+      this.db.meta.get(STORAGE_KEYS.itemAliases),
+      this.db.meta.get(STORAGE_KEYS.suppressedMovementIds)
     ]);
     const byId = <T extends { id: string }>(a: T, b: T) => textOf(a.id).localeCompare(textOf(b.id));
+    const rawSuppressed = Array.isArray(suppressedRow?.value) ? (suppressedRow.value as unknown[]) : [];
+    const suppressedMovementIds = Array.from(
+      new Set(
+        rawSuppressed.filter(
+          (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200
+        )
+      )
+    ).sort();
     return {
       schemaVersion: 1,
       generatedAt: new Date().toISOString(),
       items: items.sort(byId),
       movements: movements.sort(byId),
       operations: operations.sort(byId),
-      devices: devices.sort(byId)
+      devices: devices.sort(byId),
+      itemAliases: normalizeAliasMap(aliasRow?.value),
+      suppressedMovementIds
     };
+  }
+
+  async getItemAliases(): Promise<ItemAliasMap> {
+    const row = await this.db.meta.get(STORAGE_KEYS.itemAliases);
+    return normalizeAliasMap(row?.value);
   }
 
   /** 同步引擎专用：调用方已持有 runExclusive 锁。 */
@@ -861,6 +940,21 @@ export class InventoryRepository {
       if (staleItemIds.length) await this.db.items.bulkDelete(staleItemIds);
       if (staleMovementIds.length) await this.db.movements.bulkDelete(staleMovementIds);
       if (staleOperationIds.length) await this.db.operations.bulkDelete(staleOperationIds);
+      const aliases = normalizeAliasMap(data.itemAliases);
+      if (Object.keys(aliases).length > 0) await this.db.meta.put({ key: STORAGE_KEYS.itemAliases, value: aliases });
+      else await this.db.meta.delete(STORAGE_KEYS.itemAliases);
+      const suppressed = Array.from(
+        new Set(
+          (Array.isArray(data.suppressedMovementIds) ? data.suppressedMovementIds : []).filter(
+            (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200
+          )
+        )
+      ).sort();
+      if (suppressed.length > 0) {
+        await this.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
+      } else {
+        await this.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+      }
       const clock = await this.loadClock();
       for (const item of data.items) clock.observe(item.lww);
       await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
@@ -873,9 +967,31 @@ export class InventoryRepository {
    * 团队服务器模式专用：用服务器快照替换当前设备的本地缓存。
    * 保留本机设置、同步配置与团队服务器配置，并把当前设备登记到设备列表。
    */
-  async replaceLocalWithServerData(data: SyncData): Promise<void> {
+  async replaceLocalWithServerData(
+    data: SyncData,
+    expected?: Pick<ServerStorageConfig, 'serverUrl' | 'token'>
+  ): Promise<void> {
     await this.runExclusive(async () => {
+      const current = await this.getServerStorageConfig();
+      if (
+        !current?.enabled ||
+        (expected &&
+          (current.serverUrl !== expected.serverUrl || current.token !== expected.token))
+      ) {
+        const error = Object.assign(new Error('团队服务器已退出或连接已变更，已取消本次操作'), {
+          code: 'SYNC_ABORTED'
+        });
+        throw error;
+      }
       const clock = await this.loadClock();
+      const aliases = normalizeAliasMap(data.itemAliases);
+      const suppressed = Array.from(
+        new Set(
+          (Array.isArray(data.suppressedMovementIds) ? data.suppressedMovementIds : []).filter(
+            (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200
+          )
+        )
+      ).sort();
       await this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, this.db.meta, async () => {
         await this.db.items.clear();
         await this.db.movements.clear();
@@ -896,6 +1012,13 @@ export class InventoryRepository {
           lastSeenAt: now
         });
         await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
+        if (Object.keys(aliases).length > 0) await this.db.meta.put({ key: STORAGE_KEYS.itemAliases, value: aliases });
+        else await this.db.meta.delete(STORAGE_KEYS.itemAliases);
+        if (suppressed.length > 0) {
+          await this.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
+        } else {
+          await this.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+        }
       });
     });
     this.emitChange();
@@ -985,7 +1108,10 @@ export class InventoryRepository {
         if (existing) {
           stockBefore = existing.stock;
           const desc = existing.description || clampText(rawInput.description, 500);
-          const nextMpn = existing.mpn || mpn;
+          const existingMpn = typeof existing.mpn === 'string' ? existing.mpn : '';
+          // 初始用编号充当型号占位；后续补全真实型号时升级占位值，避免合并结果保留占位型号。
+          const placeholderMpn = !existingMpn || Boolean(code && normCode(existingMpn) === code);
+          const nextMpn = placeholderMpn && mpn ? mpn : existingMpn || mpn;
           const nextPkg = existing.pkg || clampText(rawInput.pkg, 80);
           const candidate: Item = {
             ...existing,
@@ -1241,6 +1367,7 @@ export class InventoryRepository {
           itemMeta: itemMeta(current),
           type: 'adjust',
           delta,
+          stockTarget: newStock,
           unitCost: current.unitCost,
           project: '',
           createdAt: nowIso,
@@ -1353,6 +1480,14 @@ export class InventoryRepository {
             unchanged += 1;
             continue;
           }
+          if (
+            update.expectedLcscCode !== undefined &&
+            normCode(existing.lcscCode) !== normCode(update.expectedLcscCode)
+          ) {
+            // 查询期间用户已改编号：旧编号的资料响应不得覆盖当前条目的手填字段。
+            unchanged += 1;
+            continue;
+          }
           const patch = update.patch;
           const candidate: Item = { ...existing };
           if (patch.brand !== undefined) candidate.brand = clampText(patch.brand, 80);
@@ -1432,6 +1567,14 @@ export class InventoryRepository {
         for (const update of updates) {
           const existing = byId.get(update.itemId);
           if (!existing || existing.deletedAt) {
+            skipped += 1;
+            continue;
+          }
+          if (
+            update.expectedLcscCode !== undefined &&
+            normCode(existing.lcscCode) !== normCode(update.expectedLcscCode)
+          ) {
+            // 价格查询结果属于旧编号，编号已变更时丢弃，避免写入旧价格。
             skipped += 1;
             continue;
           }
@@ -1682,6 +1825,27 @@ export class InventoryRepository {
    */
   async stocktakeRows(rows: ParsedInventoryRow[], opts: ImportOptions): Promise<StocktakeResult> {
     const settings = await this.getSettings();
+    const isDemo = Boolean(opts.isDemo);
+    const seenTargets = new Map<string, number>();
+    for (const row of rows) {
+      if (row.qtyProvided === false) continue;
+      const code = normCode(row.lcscCode);
+      const mpn = normMpn(row.mpn);
+      if (!code && !mpn) continue;
+      const targetKey = JSON.stringify([
+        isDemo,
+        code ? `code:${code}` : `mpn:${mpn}`,
+        cleanLine(row.location) || '默认库位',
+        cleanLine(row.batch)
+      ]);
+      const previousRow = seenTargets.get(targetKey);
+      if (previousRow !== undefined) {
+        throw new Error(
+          `盘点导入包含重复目标：第 ${previousRow} 行与第 ${row.rowNo} 行指向同一物料、库位与批次。请合并为一行后重试，避免覆盖顺序与撤销结果不确定`
+        );
+      }
+      seenTargets.set(targetKey, row.rowNo);
+    }
     const result = await this.runExclusive(async () => {
       const clock = await this.loadClock();
       const { iso: nowIso, ms: nowMs } = parseIsoOrNow(opts.createdAt);
@@ -1702,8 +1866,6 @@ export class InventoryRepository {
         let unchanged = 0;
         let skipped = 0;
         const messages: string[] = [];
-        const isDemo = Boolean(opts.isDemo);
-
         for (const row of rows) {
           if (row.qtyProvided === false) {
             // 缺列 / 空单元格与显式 0 不同：盘点覆盖模式绝不能把“未填写”当作实盘为 0。
@@ -1728,7 +1890,7 @@ export class InventoryRepository {
           const minStockIn = Number.isFinite(row.minStock) ? Math.max(0, Math.round(row.minStock)) : 0;
           const moqIn = Number.isFinite(row.moq) ? Math.max(0, Math.round(row.moq)) : 0;
           const rowUnitCost = Number.isFinite(row.unitCost) ? roundCost(Math.max(0, row.unitCost)) : 0;
-          const existing = findExistingItem(
+          const matches = matchExistingItems(
             workingItems.filter((i) => Boolean(i.isDemo) === isDemo),
             {
               lcscCode: code,
@@ -1737,6 +1899,18 @@ export class InventoryRepository {
               batch: row.batch
             }
           );
+          const candidates = new Map<string, Item>();
+          for (const item of [...matches.byCode, ...matches.byMpn]) candidates.set(item.id, item);
+          if (candidates.size > 1) {
+            skipped++;
+            messages.push(
+              `第 ${row.rowNo} 行匹配到多条库存（${Array.from(candidates.values())
+                .map((item) => `${item.mpn || item.lcscCode}`)
+                .join('、')}），无法唯一确定盘点目标，已跳过；请先合并重复条目或补充库位、批次后重试`
+            );
+            continue;
+          }
+          const existing = matches.byCode[0] ?? matches.byMpn[0];
           if (existing) {
             const candidate: Item = { ...existing };
             let metaChanged = false;
@@ -1818,6 +1992,7 @@ export class InventoryRepository {
                 itemMeta: itemMeta(current),
                 type: 'adjust',
                 delta,
+                stockTarget: qty,
                 unitCost: existing.unitCost,
                 project: '',
                 createdAt: nowIso,
@@ -2275,8 +2450,8 @@ export class InventoryRepository {
   }
 
   async clearDemoData(): Promise<{ items: number; movements: number; operations: number }> {
-    await this.assertLocalDataMutationAllowed('清除演示数据');
     const result = await this.runExclusive(async () => {
+      await this.assertLocalDataMutationAllowed('清除演示数据');
       const clock = await this.loadClock();
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -2359,13 +2534,15 @@ export class InventoryRepository {
 
   /** 清空本机的库存、流水、单据与设备记录；保留设置与同步绑定。注意：已同步到云端的记录会在下次同步时被拉回。 */
   async clearAllInventory(): Promise<void> {
-    await this.assertLocalDataMutationAllowed('清空库存数据');
     await this.runExclusive(async () => {
-      await this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, async () => {
+      await this.assertLocalDataMutationAllowed('清空库存数据');
+      await this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, this.db.meta, async () => {
         await this.db.items.clear();
         await this.db.movements.clear();
         await this.db.operations.clear();
         await this.db.devices.clear();
+        await this.db.meta.delete(STORAGE_KEYS.itemAliases);
+        await this.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
       });
       const s = await this.ensureSettingsRecord();
       const now = new Date().toISOString();
@@ -2384,31 +2561,43 @@ export class InventoryRepository {
     movements: number;
     operations: number;
   }> {
-    await this.assertLocalDataMutationAllowed('恢复备份');
     const normalized = normalizeBackupData(backup);
     const result = await this.runExclusive(async () => {
+      // 在真正持有写锁后复核团队模式：等待写锁期间可能已被另一请求启用团队连接。
+      await this.assertLocalDataMutationAllowed('恢复备份');
       const clock = await this.loadClock();
       return this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, this.db.meta, async () => {
-        const devices = await this.db.devices.toArray();
-        const nowIso = new Date().toISOString();
-        const source: SyncData = {
-          schemaVersion: 1,
-          generatedAt: nowIso,
-          items: normalized.items,
-          movements: normalized.movements,
-          operations: normalized.operations,
-          devices
-        };
-        const { merged } = mergeSyncData(source, emptySyncData(nowIso));
+        // 完整备份代表已确认的完整状态：直接写回校验后的记录，不做跨端合并/流水重放，
+        // 从而保留归档与后建条目的区分、历史单据归属和备份中的移动均价。
         await this.db.items.clear();
         await this.db.movements.clear();
         await this.db.operations.clear();
-        if (merged.items.length) await this.db.items.bulkPut(merged.items);
-        if (merged.movements.length) await this.db.movements.bulkPut(merged.movements);
-        if (merged.operations.length) await this.db.operations.bulkPut(merged.operations);
-        for (const item of merged.items) clock.observe(item.lww);
+        if (normalized.items.length) await this.db.items.bulkPut(normalized.items);
+        if (normalized.movements.length) await this.db.movements.bulkPut(normalized.movements);
+        if (normalized.operations.length) await this.db.operations.bulkPut(normalized.operations);
+        const itemIds = new Set(normalized.items.map((item) => item.id));
+        const itemAliases: ItemAliasMap = {};
+        for (const [oldId, targetId] of Object.entries(normalizeAliasMap(normalized.itemAliases))) {
+          if (!itemIds.has(oldId) && itemIds.has(targetId)) itemAliases[oldId] = targetId;
+        }
+        if (Object.keys(itemAliases).length > 0) {
+          await this.db.meta.put({ key: STORAGE_KEYS.itemAliases, value: itemAliases });
+        } else {
+          await this.db.meta.delete(STORAGE_KEYS.itemAliases);
+        }
+        const suppressed = normalized.suppressedMovementIds;
+        if (suppressed.length > 0) {
+          await this.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
+        } else {
+          await this.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+        }
+        for (const item of normalized.items) clock.observe(item.lww);
         await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
-        return { items: merged.items.length, movements: merged.movements.length, operations: merged.operations.length };
+        return {
+          items: normalized.items.length,
+          movements: normalized.movements.length,
+          operations: normalized.operations.length
+        };
       });
     });
     this.emitChange();

@@ -47,33 +47,50 @@ type PartIdentityInput = {
   defaultLocation?: string;
 };
 
-/** 在现有库存中寻找“同物料 + 同库位 + 同批次”的条目。 */
-export function findExistingItem(items: Item[], input: PartIdentityInput): Item | undefined {
+export type ExistingItemMatches = {
+  byCode: Item[];
+  byMpn: Item[];
+};
+
+/**
+ * 返回“同物料 + 同库位 + 同批次”的全部可能条目，编号匹配与型号匹配分别保留。
+ * 入库沿用编号优先；盘点等覆盖写入必须检查两组并集是否唯一，避免把实盘总数写给其中一条。
+ */
+export function matchExistingItems(items: Item[], input: PartIdentityInput): ExistingItemMatches {
   const code = normCode(input.lcscCode);
   const mkey = mpnKey(input.mpn);
-  if (!code && !mkey) return undefined;
+  if (!code && !mkey) return { byCode: [], byMpn: [] };
   const loc = cleanLine(input.location) || input.defaultLocation || '默认库位';
   const batch = cleanLine(input.batch);
   const candidates = items.filter(
     (item) => isActiveItem(item) && cleanLine(item.location) === loc && cleanLine(item.batch) === batch
   );
+  const sortCandidates = (list: Item[]): Item[] =>
+    list.sort(
+      (a, b) =>
+        safeText(a.createdAt).localeCompare(safeText(b.createdAt)) || safeText(a.id).localeCompare(safeText(b.id))
+    );
+  let byCode: Item[] = [];
   if (code) {
-    const exact = candidates
-      .filter((item) => item.lcscCode === code)
-      .sort((a, b) => safeText(a.createdAt).localeCompare(safeText(b.createdAt)) || safeText(a.id).localeCompare(safeText(b.id)));
-    if (exact.length) return exact[0];
+    byCode = sortCandidates(candidates.filter((item) => item.lcscCode === code));
   }
+  let byMpn: Item[] = [];
   if (mkey) {
-    const byMpn = candidates
-      .filter((item) => {
+    byMpn = sortCandidates(
+      candidates.filter((item) => {
         if (mpnKey(item.mpn) !== mkey) return false;
         // 型号相同但立创编号明确冲突时，不合并（可能是不同料号/替代料）
         return !code || !item.lcscCode || item.lcscCode === code;
       })
-      .sort((a, b) => safeText(a.createdAt).localeCompare(safeText(b.createdAt)) || safeText(a.id).localeCompare(safeText(b.id)));
-    if (byMpn.length) return byMpn[0];
+    );
   }
-  return undefined;
+  return { byCode, byMpn };
+}
+
+/** 在现有库存中寻找“同物料 + 同库位 + 同批次”的条目（编号优先，其次型号）。 */
+export function findExistingItem(items: Item[], input: PartIdentityInput): Item | undefined {
+  const matches = matchExistingItems(items, input);
+  return matches.byCode[0] ?? matches.byMpn[0];
 }
 
 /** 根据扫码内容或纯文本在库存里寻找有货的候选条目（FIFO 顺序）。 */

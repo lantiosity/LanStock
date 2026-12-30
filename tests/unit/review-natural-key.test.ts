@@ -275,7 +275,7 @@ describe('自然键归并：两端离线新建相同自然键的不同 UUID 条�
     expect(byId.items[0].id).toBe('item-a');
   });
 
-  it('规范化自然键：大小写/空白等价的 lcscCode、mpn、库位、批次归并；不同 isDemo、库位、批次、编号/型号、空键均不合并', () => {
+  it('规范化自然键：同编号不同型号文本仍归并；不同 isDemo、库位、批次、编号、空键均不合并', () => {
     // 规范化后等价 → 归并。
     const normalized = mergeSyncData(
       syncData({
@@ -285,11 +285,28 @@ describe('自然键归并：两端离线新建相同自然键的不同 UUID 条�
     ).merged;
     expect(normalized.items).toHaveLength(1);
 
+    // 与单机入库的“编号优先”一致：同一立创编号、同库位/批次，型号文本不同也属于同一物料。
+    const sameCodeDifferentMpn = mergeSyncData(
+      syncData({
+        items: [makeItem({ id: 'item-code-a', lcscCode: 'C8734', mpn: 'C8734' })],
+        movements: [makeMovement({ id: 'mv-code-a', itemId: 'item-code-a', delta: 10, operationId: 'op-code-a' })]
+      }),
+      syncData({
+        items: [makeItem({ id: 'item-code-b', lcscCode: 'C8734', mpn: 'STM32F103C8T6' })],
+        movements: [makeMovement({ id: 'mv-code-b', itemId: 'item-code-b', delta: 8, operationId: 'op-code-b' })]
+      })
+    ).merged;
+    expect(sameCodeDifferentMpn.items).toHaveLength(1);
+    expect(sameCodeDifferentMpn.items[0]).toMatchObject({
+      lcscCode: 'C8734',
+      mpn: 'STM32F103C8T6',
+      stock: 18
+    });
+
     const cases: Array<{ name: string; a: Partial<Item>; b: Partial<Item> }> = [
       { name: '不同库位', a: { location: 'A-01' }, b: { location: 'A-02' } },
       { name: '不同批次', a: { batch: '' }, b: { batch: 'B1' } },
       { name: '不同 lcscCode', a: { lcscCode: 'C8734' }, b: { lcscCode: 'C9999' } },
-      { name: '不同 mpn', a: { mpn: 'STM32F103C8T6' }, b: { mpn: 'STM32F103CBT6' } },
       { name: '不同 isDemo', a: { isDemo: undefined }, b: { isDemo: true } },
       { name: '空键（lcscCode 与 mpn 均为空）', a: { lcscCode: '', mpn: '' }, b: { lcscCode: '', mpn: '' } }
     ];

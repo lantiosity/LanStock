@@ -24,11 +24,12 @@ import { METHOD_LABELS } from '@/lib/constants';
 import { applyStockCost } from '@/lib/cost';
 import { formatMoney, formatNumber, formatUnitPrice, relativeTime } from '@/lib/format';
 import { itemStockState } from '@/lib/inventory';
+import { findItemByIdentity } from '@/lib/sync/aliases';
 import { parseQty } from '@/lib/normalize';
 import { buildOperationViews } from '@/lib/selectors';
 
 export default function QuickOutbound() {
-  const { items, movements, operations, settings, refresh } = useApp();
+  const { items, movements, operations, settings, itemAliases, refresh } = useApp();
   const toast = useToast();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -53,8 +54,8 @@ export default function QuickOutbound() {
 
   const activeItems = useMemo(() => items.filter((i) => !i.deletedAt), [items]);
   const selectedItem = useMemo(
-    () => activeItems.find((i) => i.id === selectedId) ?? null,
-    [activeItems, selectedId]
+    () => (selectedId ? findItemByIdentity(activeItems, selectedId, itemAliases) ?? null : null),
+    [activeItems, selectedId, itemAliases]
   );
   const qty = parseQty(qtyInput);
   const qtyError = !qtyInput.trim()

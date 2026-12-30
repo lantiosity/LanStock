@@ -19,6 +19,7 @@ import type {
   SyncLogEntry
 } from '@/types';
 import { repo } from '@/db/repository';
+import type { ItemAliasMap } from '@/lib/sync/aliases';
 import { syncServerStorageOnBoot } from '@/lib/storage/service';
 import { computeAppDataSignature, subscribeOtherTabDataChanges } from '@/lib/lock';
 import { BrandMark } from '@/components/layout/Logo';
@@ -32,6 +33,8 @@ export type AppData = {
   syncConfig: SyncConfig | null;
   syncLogs: SyncLogEntry[];
   serverStorage: ServerStorageConfig | null;
+  /** 自然键归并后的历史标签 ID → 当前主条目 ID。 */
+  itemAliases?: ItemAliasMap;
 };
 
 type AppContextValue = AppData & {
@@ -46,11 +49,12 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 async function loadEverything(): Promise<AppData> {
   const settings = await repo.init();
-  const [all, syncConfig, syncLogs, serverStorage] = await Promise.all([
+  const [all, syncConfig, syncLogs, serverStorage, itemAliases] = await Promise.all([
     repo.loadAll(),
     repo.getSyncConfig(),
     repo.getSyncLogs(),
-    repo.getServerStorageConfig()
+    repo.getServerStorageConfig(),
+    repo.getItemAliases()
   ]);
   return {
     settings,
@@ -60,7 +64,8 @@ async function loadEverything(): Promise<AppData> {
     devices: all.devices,
     syncConfig,
     syncLogs,
-    serverStorage
+    serverStorage,
+    itemAliases
   };
 }
 

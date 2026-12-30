@@ -26,6 +26,7 @@ import { QrScanner } from '@/components/inbound/QrScanner';
 import { InventoryItemPicker } from '@/components/inventory/ItemPicker';
 import { parseQrPayload, extractScanHint } from '@/lib/parsers/qr';
 import { findStockCandidates } from '@/lib/inventory';
+import { findItemByIdentity } from '@/lib/sync/aliases';
 import { formatNumber, formatUnitPrice } from '@/lib/format';
 
 const SAMPLE_OUTBOUND_CODE = '{pc:C8734,pm:STM32F103C8T6,qty:2,pdi:DEMO-OUT-0001}';
@@ -35,7 +36,7 @@ type ScanResult =
   | { kind: 'notfound'; message: string; raw: string; code: string; mpn: string };
 
 export default function ScanOutbound() {
-  const { items } = useApp();
+  const { items, itemAliases } = useApp();
   const toast = useToast();
   const navigate = useNavigate();
   const [scanning, setScanning] = useState(false);
@@ -79,7 +80,8 @@ export default function ScanOutbound() {
     const parsed = parseQrPayload(raw);
 
     if (parsed.kind === 'item-label') {
-      const item = items.find((i) => i.id === parsed.itemId);
+      // 标签可能在物料离线归并前打印；按持久化历史 ID 映射定位当前主条目。
+      const item = findItemByIdentity(items, parsed.itemId, itemAliases);
       if (!item) {
         setResult({ kind: 'notfound', raw, code: '', mpn: '', message: '没有找到这个 LanStock 标签对应的物料条目，可能来自其他设备或已被删除。' });
         return;
