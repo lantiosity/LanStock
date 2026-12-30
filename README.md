@@ -58,16 +58,16 @@ docker compose up -d --build
 # 访问 http://localhost:8787
 ```
 
-默认情况下 Web 版库存保存在浏览器本地 IndexedDB。服务端环境变量、Docker 数据卷与团队服务器部署说明见[用户指南 §8](docs/USER_GUIDE.md#8-团队服务器团队集中存储)与[发布说明](docs/RELEASE.md)；可参考 `.env.example`。
+默认情况下 Web 版库存保存在浏览器本地 IndexedDB。服务端环境变量、Docker 数据卷与团队服务器部署说明见[用户指南 §8](docs/USER_GUIDE.md#8-团队服务器团队集中存储)；可参考 `.env.example`。
 
 ## 主要能力
 
 - **入库**：立创 / 嘉立创订单导入、包装二维码扫码、立创商城在线搜索、手动录入；自动补全立创主图、规格参数、类目与商品信息。
-- **库存**：按物料 × 库位 × 批次管理，支持安全库存、移动加权成本、分类筛选、标签打印、归档恢复与立创资料补全。
+- **库存**：按物料 × 库位 × 批次管理，支持安全库存、移动加权成本、分类筛选、类目排序、每页 10/20/30/50 的分页显示、标签打印、归档恢复与立创资料补全。
 - **出库**：手动出库、扫码出库、BOM 配料（缺料分析、FIFO 分配、部分出库）、批量出库。
 - **流水与数据**：可追溯的入库 / 出库 / 盘点 / 调价流水，撤销使用冲正单保留审计记录；支持 CSV / Excel / JSON 导入导出、库存备份与完整备份恢复。
 - **多端同步**：Git 私有仓库端到端加密同步；全部文本字段、成本与主图资产跨设备同步；合并支持去重、成本重算与离线并发编辑。
-- **立创资料与更新**：立创主图、参数与价格按需补全；桌面与 Android 应用支持自动检查、下载并校验更新。
+- **立创资料与更新**：立创主图、参数与价格按需补全；桌面与 Android 应用支持按 Alpha / RC / Release 渠道自动检查、下载并校验更新。
 
 各流程的详细操作与注意事项见[用户指南](docs/USER_GUIDE.md)，数据模型、同步协议与安全设计见[架构说明](docs/ARCHITECTURE.md)。
 
@@ -81,7 +81,7 @@ docker compose up -d --build
 | Linux 桌面 | x64 / arm64 / armv7l | 解压 `.tar.xz` 后运行 `./LanStock` |
 | Android | universal | 安装 APK（Android 8.0+） |
 
-安装包可从 [GitHub Releases](https://github.com/lantiosity/LanStock/releases) 获取。桌面端未做商业代码签名，Windows 可能显示 SmartScreen 提示；Android 为本地发布密钥自签名，首次安装需允许未知来源。构建方法、签名说明与格式细节见[独立软件发布说明](docs/RELEASE.md)。
+安装包可从 [GitHub Releases](https://github.com/lantiosity/LanStock/releases) 获取。桌面端未做商业代码签名，Windows 可能显示 SmartScreen 提示；Android 为本地发布密钥自签名，首次安装需允许未知来源。
 
 ## 团队服务器存储
 
@@ -105,15 +105,14 @@ pnpm test:e2e        # Playwright 端到端测试（本机 Chrome）
 pnpm run build       # Web 生产构建
 ```
 
-在线立创及跨端用例依赖外部网络、模拟器或本机工具链。测试分层与覆盖范围见[架构说明 §7](docs/ARCHITECTURE.md#7-测试分层)。
+在线立创及跨端用例依赖外部网络、模拟器或本机工具链。
 
 ## 文档导航
 
 | 文档 | 内容 |
 | --- | --- |
 | [用户指南](docs/USER_GUIDE.md) | 安装使用、入库出库、库存维护、备份、多端同步、团队服务器与常见问题 |
-| [架构与同步协议](docs/ARCHITECTURE.md) | 系统结构、数据模型、库存规则、同步协议、服务端 API、安全模型与测试分层 |
-| [独立软件发布说明](docs/RELEASE.md) | 平台与运行时、安装、签名、从源码构建与发布产物说明 |
+| [架构与同步协议](docs/ARCHITECTURE.md) | 系统结构、数据模型、库存规则、同步协议、服务端 API 与安全模型 |
 | [文档中心](docs/README.md) | 阅读路径、文档清单、界面截图与术语表 |
 
 ## 注意事项

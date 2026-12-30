@@ -1,6 +1,6 @@
 # LanStock 架构与同步协议
 
-本文档面向开发与维护者，说明 LanStock 的总体架构、数据模型、库存规则、Git 同步协议、团队服务器存储、服务端 API、安全模型、独立软件封装与测试分层。使用步骤见[用户指南](USER_GUIDE.md)，独立软件安装与构建见[发布说明](RELEASE.md)，完整文档导航见[文档中心](README.md)。
+本文档面向开发与维护者，说明 LanStock 的总体架构、数据模型、库存规则、Git 同步协议、团队服务器存储、服务端 API、安全模型与独立软件封装。使用步骤见[用户指南](USER_GUIDE.md)，完整文档导航见[文档中心](README.md)。
 
 ## 目录
 
@@ -10,7 +10,6 @@
 - [4. 服务端 API](#4-服务端-api)
 - [5. 安全与威胁模型](#5-安全与威胁模型)
 - [6. 独立软件封装](#6-独立软件封装)
-- [7. 测试分层](#7-测试分层)
 
 ## 1. 总体架构
 
@@ -28,7 +27,7 @@ Web / PWA / 桌面 / Android（共用 React 前端与领域层）
        │
         ├──► /api/lcsc/*   ──► LCEDA 搜索 + query/product 快速价格 + 移动端详情 + 主图同源代理
         ├──► /api/git/*    ──► GitHub / Gitee / GitLab REST API（私有仓库）
-        └──► /api/update/* ──► GitHub / Gitee Releases + 官方校验清单（下载经 Gitee / GitHub / 镜像）
+        └──► /api/update/* ──► GitHub Releases + 官方校验清单（下载经 GitHub / 镜像；支持 Alpha / RC / Release 渠道）
 ```
 
 渲染进程负责：解析（订单 / BOM / 二维码 / 表格）、FIFO 规划、成本计算、加密合并、IndexedDB 读写。
@@ -53,7 +52,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 | 领域核心 | `src/lib/inventory.ts`, `src/lib/cost.ts`, `src/lib/selectors.ts` | 纯函数：条目匹配、FIFO 规划、成本、撤销判断、统计口径 |
 | 解析 / 导出 | `src/lib/parsers/*`, `src/lib/exporters.ts` | 二维码、订单、BOM、批量出库、库存导入、CSV / XLSX / JSON 导出 |
 | 立创补全 | `src/lib/lcsc-enrichment.ts`, `src/lib/lcsc-inventory-enrichment.ts`, `src/lib/lcsc-enrichment-runtime.ts`, `src/components/LcscInfoSyncHost.tsx` | 主图 / 参数 / 价格补全、现有库存立创信息补全与成本补全、后台空闲任务与全局任务互斥 |
-| 自动更新 | `shared/update.ts`, `server/update.ts`, `desktop/update-install.ts`, `src/lib/update-client.ts`, `src/components/UpdateHost.tsx`, `src/components/settings/UpdateSettingsCard.tsx` | GitHub / Gitee Releases 合并与版本选择、按 Electron 版本优先选择 OTA 增量包并回退完整包、新归档格式（7z / tar.xz）与旧格式兼容解压、Gitee / GitHub 镜像下载源测速（可用 → 未返回 → 失败）与失败回退、官方校验清单补全 SHA-256、URL 安全校验与逐跳重定向白名单、下载体积上限、后台下载、下载失败重试、桌面自替换 / Android 安装、安装失败日志、设置页与全局更新提示 |
+| 自动更新 | `shared/update.ts`, `server/update.ts`, `desktop/update-install.ts`, `src/lib/update-client.ts`, `src/components/UpdateHost.tsx`, `src/components/settings/UpdateSettingsCard.tsx` | GitHub Releases 读取与 Alpha / RC / Release 渠道选择、按 Electron 版本优先选择 OTA 增量包并回退完整包、新归档格式（7z / tar.xz）与旧格式兼容解压、Gitee / GitHub 镜像下载源测速（可用 → 未返回 → 失败）与失败回退、官方校验清单补全 SHA-256、URL 安全校验与逐跳重定向白名单、下载体积上限、后台下载、下载失败重试、桌面自替换 / Android 安装、安装失败日志、设置页与全局更新提示 |
 | 同步引擎 | `src/lib/sync/*` | HLC、AES-GCM + PBKDF2 与信封参数校验、同步数据严格校验、合并（重复冲正 / 重复扫码去重、归档自动恢复、真实成本优先的确定性重放）、负库存校正、冲突重试、上传期间 pending 检测、Git 代理客户端 |
 | PWA | `vite.config.ts`, `public/`, `src/lib/pwa-register-stub.ts` | 仅 Web 目标由 vite-plugin-pwa 生成 Service Worker / Manifest（`autoUpdate`）；Electron / Android 目标跳过 PWA 插件并把 `virtual:pwa-register` 替换为空实现，产物不包含 `sw.js`、`workbox-*.js`、`manifest.webmanifest` |
 
@@ -160,9 +159,8 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 ├─ android/                    Capacitor Android 工程（图标、Manifest、Gradle）
 ├─ shared/contracts.ts         前后端共享契约与类型
 ├─ tests/                      unit / server / e2e 测试与夹具
-├─ scripts/                    构建、模拟 Git 上游、跨端演练、发布校验与 API 冒烟
-├─ docs/                       文档中心、用户指南、架构、发布说明与截图
-├─ release/                    本地按版本归档的发布产物（Git 忽略）
+├─ scripts/                    构建、模拟 Git 上游、跨端演练与 API 冒烟
+├─ docs/                       文档中心、用户指南、架构与截图
 ├─ public/、build-resources/   PWA 静态资源与生成的桌面图标
 ├─ start-lanstock.*            一键启动脚本（Windows / PowerShell / Shell）
 └─ Dockerfile、docker-compose.yml
@@ -372,15 +370,18 @@ for attempt in 1..3:
 
 ### 3.10 应用自动更新
 
-源码与 GitHub Releases 位于公开仓库 `lantiosity/LanStock`；历史 Gitee 镜像仓库 `ytisoitnal/lanstock` 保留旧版本但不再同步新版本。自动更新读取 GitHub 官方公开元数据与校验清单，并兼容历史 Gitee 发行版来源，不需要也不嵌入任何访问令牌。GitHub 镜像只作为安装包下载加速器，不参与可信元数据与摘要来源。
+应用内更新只读取 GitHub 公开仓库 `lantiosity/LanStock` 的 Releases 与官方 `SHA256SUMS.txt`。GitHub 镜像（`gh-proxy.com`、`gh-proxy.org`、`ghproxy.net`）仅用于安装包下载加速与回退，不参与可信元数据或摘要来源，也不需要或嵌入任何访问令牌。
 
-- **更新源与版本选择**（`shared/update.ts`）：并行读取 GitHub `GET https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30` 与 Gitee `GET https://gitee.com/api/v5/repos/ytisoitnal/lanstock/releases?page=1&per_page=30`。两端 Releases 按版本与资产名合并：同版本安装包的可用来源包括 Gitee 附件、GitHub 官方与内置 GitHub 镜像（`gh-proxy.com`、`gh-proxy.org`、`ghproxy.net`）；仅接受白名单 HTTPS 地址（GitHub 官方下载前缀、Gitee 仓库发行版 / `attach_files` 前缀、镜像前缀 + GitHub 官方下载前缀）。URL 校验基于原始字符串与规范化 URI 组件：拒绝 userinfo、非 HTTPS、非默认端口、反斜杠、`.` / `..` 路径段（含多层编码与无法解码的百分号序列）；GitHub 资产必须落在 `https://github.com/lantiosity/LanStock/releases/download/` 下且带资产名，Gitee 必须落在 `https://gitee.com/ytisoitnal/lanstock/releases/download/` 或 `/attach_files/` 下，镜像必须命中内置前缀且内嵌的官方 GitHub 地址通过同样校验。`parseUpdateVersion` / `compareUpdateVersions` 实现 SemVer 比较（预发布标识按数字 / 字典序比较）；`selectUpdateReleaseFromChannels` 忽略草稿与非法标签，按语义化版本取最新（不按时间或接口顺序）：当前版本为预发布（含 `-alpha` 等）时接受预发布与正式版本，当前为正式版时只接受正式版本。只选择包含当前平台 / 架构可接受资产的版本，匹配按优先级进行、不依赖接口返回的资产顺序：传入与当前运行时精确匹配的 `electronVersion` 时，桌面端优先匹配 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`（仅含 `resources/app`，要求 Electron 版本完全一致）；否则回退完整包——Windows 优先 `windows-x64|arm64-portable.7z`、其次旧版 `-portable.zip` 兼容格式，Linux 优先 `linux-x64|arm64|armv7l.tar.xz`（Node `arm` 映射为 `armv7l`）、其次旧版 `.tar.gz`，Android 仍为 `android-universal.apk`。选中资产以 `AppUpdateAsset.packageKind` 标记 `'ota'` 或 `'full'`（旧协议缺失该字段时按完整包处理）；新版本只发布 7z / tar.xz 与 OTA，旧 zip / tar.gz 仅用于兼容历史版本。SHA-256 优先取 GitHub 资产 `digest`；若 Gitee 也提供摘要 / 大小且冲突，则丢弃该 Gitee 下载源；两端均无摘要时，从两端官方 Release 的 `SHA256SUMS.txt` 获取（同样只访问官方白名单地址），仍缺失则仍可发现更新但下载前拒绝。Gitee 当前发行版 API 的附件不含 size / digest，Gitee-only 版本通过校验清单补全摘要，大小可为 0。发布说明链接 `htmlUrl` 只接受对应平台官方域名（`github.com/lantiosity/LanStock/...` 或 `gitee.com/ytisoitnal/lanstock/...`）的 HTTPS 地址，其余（`javascript:`、任意域、非 https、带穿越路径等）一律回退到本仓库 tag 页地址。对旧协议只有单 `url` 的资产，仍可按白名单还原为单一来源。
-- **更新控制器**（`server/update.ts`）：`createUpdateController` 持有进程内状态 `{ platform, currentVersion, supported, installSupported, phase, update, progress, message, error, checkedAt }`，阶段为 `idle / checking / available / downloading / ready / installing / up-to-date / error`。选项同时接收 `electronVersion`；桌面主进程在启动内嵌服务时传入 `process.versions.electron`，`check()` 在候选筛选与宽限期判定中将其传给 `selectUpdateReleaseFromChannels`，从而以当前运行时版本决定是否优先选择匹配的 OTA 增量包。`check()` 并行请求两端官方元数据：首个成功后最多再等待 `metadataGraceMs`（默认 2000 ms）让另一来源补充下载源与摘要；若当前尚未能给出适配平台的新版本，则继续等待剩余来源，避免 Gitee 缺少桌面安装包时过早判定无更新。单源失败 / 超时不影响其他来源；已能确定结果时，宽限期结束后仍未返回的元数据请求会被中止，仅使用已返回的官方来源。只有全部来源失败时返回 `phase: 'error'` 并汇总中文提示（超时、网络、403/429、404、非法 JSON），部分来源失败且无更新时提示「部分更新源暂不可用」。不回传上游原始响应体或令牌。`download()` 启动后台下载并立即返回 `downloading`，由适配器回调更新进度；阶段守卫允许在 `available` 与 `error`（下载失败并保留 `update` / `asset`）时进入，重试前中止上一次残留的下载信号并新建 `AbortController`，因此下载失败后可原地重试；`install()` 调用适配器，失败时保留 `ready` 与 `error` 字段，允许用户修正权限 / 文件占用后重试；Android 安装成功后回到 `ready` 并提示已打开系统安装程序。Web 服务默认创建 `platform: 'web'` 控制器：`supported=false`，不访问更新源。
-- **桌面适配器**（`desktop/update-install.ts`，由 `desktop/main.ts` 注入内嵌服务）：`downloadUpdateAsset` 先对全部可信候选源并发发起小样本 `Range: bytes=0-65535` 测速（安装包更小时取较小值），首个成功后最多再等短暂宽限期即中止其余探测；`probeUpdateSources` 的输出顺序为 `[...okOrder, ...missingOrder, ...failOrder]`（可用 → 宽限期结束仍未返回 → 已确认失败），随后按此顺序完整流式下载，遇到 HTTP 错误、SHA-256 不匹配或大小不一致时删除文件并自动切换下一来源，全部失败时汇总各来源标签与错误。每个来源都必须通过来源白名单（Gitee / GitHub 官方 / 内置 GitHub 镜像）、资产大小与 SHA-256 校验；Gitee 忽略 Range 返回完整 200 时只读取样本并立即取消响应体。下载前校验格式：`.tar.xz` / `.7z` 需先确认 `sevenZipPath` 存在且可执行（缺失 / 不可执行在发起网络请求前失败）；单个下载包绝对上限 **512 MiB**（资产声明了 >0 的大小则取两者较小值），流式写盘过程中超限立即取消流并删除半成品。下载请求使用 `redirect: 'manual'` 逐跳跟随（最多 5 跳），每一跳必须是 HTTPS，且仅允许 `github.com`、`gitee.com`、`*.githubusercontent.com`、`*.gitee.com` 与内置镜像主机；缺少 Location 或超过跳数直接失败。`userData/updates/<version>/` 下保存下载包并解压到独立目录，按扩展名分派 `.zip` / `.tar.gz` / `.tar.xz` / `.7z`：`.zip` 用 `yauzl`、`.tar.gz` 用 `gunzip` + `tar-stream` 兼容解码；`.tar.xz` 由 `extractTarXzArchive` 调用随包 `7za x -so` 流式输出 tar 数据，再交给与 tar.gz 共用的安全 tar 解压逻辑；`.7z` 由 `extract7zArchive` 先用 `7za l -slt` 解析并校验条目，经 `7za x` 解压到临时目录，再递归 `lstat` 复核。新格式所需的 `7za(.exe)` 来自构建 devDependency `7zip-bin`，随桌面包放在 `resources/updater/`，并附带 `7zip-LICENSE.txt`（7za 本体，LGPL-2.1+，含 unRAR 限制）与 `7zip-bin-LICENSE.txt`（包装层，MIT）等第三方许可说明；由桌面主进程通过 `sevenZipPath` 选项传入适配器，仅用于本机解压、不联网，缺失时在下载前报错。`7za` 的 `stderr` 通过 `attachBoundedStderrTail` 持续排空并只保留末尾 8192 字符，避免输出较多警告 / 错误时写满管道缓冲区导致 `tar.xz` / `7z` 解压或列表死锁；诊断信息只取截断后的尾部。解压流程拒绝绝对路径、`..` 穿越、非法 / 控制字符路径、符号链接 / 硬链接 / 联接点 / 非常规类型与超过 1 GB 的解压体积并保留 Linux 权限位；7z 额外校验加密 / 反条目、链接属性与条目数量，且解压在临时目录完成后才原子替换目标目录，失败时清理临时目录。完整包定位包含 `LanStock.exe` / `LanStock` 与 `resources/app/package.json` 的应用根目录，并校验 `package.json.version` 与发布版本一致。
-- **安装与 OTA 增量更新**（`desktop/update-install.ts`）：选择阶段已按当前 Electron 版本精确匹配 OTA，版本不匹配时控制器回退完整包。适配器将 `packageKind: 'ota'`（或文件名带 `-ota-electron`）的 `.tar.xz` 识别为 OTA，其归档根为 `resources/app/...`：解压后校验 `resources/app/package.json` 的版本与发布版本一致且存在 `main.cjs`，仅替换当前安装目录下的 `resources/app`。安装前用 `probeDirectoryWritable` 在目标目录执行实际临时文件写删探针（OTA 检查 `targetDir/resources`，完整包检查 `dirname(targetDir)`；比 `fs.access(W_OK)` 在 Windows ACL 下可靠）；自替换脚本写入用户数据目录并作为独立进程启动，等待当前应用退出后执行：完整包沿用整目录替换（Windows PowerShell 先把旧目录移为备份，`Move-Item` 暂存目录失败时先清理残缺目标再以 `Copy-Item -Recurse` 回退并删除暂存目录，`Start-Process` 启动；Linux `/bin/sh` 使用 `mv` 或跨文件系统 `cp -a`，恢复可执行权限后 `nohup` 启动；两端回滚前都先清理残缺目标目录，再把备份移回原启动路径）；OTA 使用专用脚本，Windows 先备份 `resources/app` 到 `resources/app.old-<时间戳>`，以 `Move-Item`（失败时 `Copy-Item -Recurse`）替换，替换异常时先清理残缺目录再回滚备份并终止；Linux 用 `mv` 备份并以 `mv` / `cp -a` 替换，失败时回滚备份并退出。替换成功后再启动新版本（Windows `Start-Process`，Linux `nohup`）并清理备份。自替换脚本的任何未捕获失败都会把简要原因写入 `userData/updates/last-install-error.log`（截断到有限长度）；桌面主进程在下次启动时调用 `consumeInstallErrorLog` 读取并删除日志，通过对话框提示一次“上次更新未完成”及失败原因，读取失败不影响启动。平台映射 `resolveDesktopUpdatePlatform` 只接受 `win32` / `linux`，其他平台（如 macOS）返回不支持控制器，不再误映射为 Linux。OTA 方式不触碰 Electron 运行时、可执行文件及 README、桌面快捷脚本等运行时外文件；启动脚本后调用 `app.quit()`。仅 `app.isPackaged` 且 `win32` / `linux` 时 `installSupported=true`。桌面安装包未做商业代码签名，因此安全边界依赖 GitHub / Gitee 发布权限、HTTPS 官方摘要或 `SHA256SUMS.txt` 与包内版本校验；镜像只转发下载内容且无法改变官方元数据 / 摘要，仓库维护者需保护两端发布权限。
-- **Android 原生适配器**（`android/.../AppUpdaterPlugin.java` + `src/lib/native/android-bridge.ts`）：桥接内的控制器使用 `platform: 'android'`、`arch: 'universal'`，通过 Capacitor 插件 `AppUpdater` 下载 / 安装。下载前桥接通过原生 HTTP（`CapacitorHttp`，`application/octet-stream` 按二进制解码）以 `HEAD` 并发测量各候选来源延迟：原生适配会缓冲完整响应且 Gitee 附件忽略 Range，因此避免用 Range GET 探测整个 APK；排序后的完整 `urls` 交给 `AppUpdater.downloadApk`（兼容旧 `url` 参数）。插件要求所有初始地址通过 HTTPS 白名单（GitHub 官方下载前缀、Gitee 发行版 / `attach_files` 前缀、内置 GitHub 镜像前缀），校验基于严格解析后的 URI 组件：拒绝非 HTTPS、userinfo、非默认端口、反斜杠、控制字符、`.` / `..` 路径段（含多层编码）与镜像内嵌非官方地址；按顺序逐个尝试，失败时自动切换下一来源；手动处理最多 6 次重定向（`setInstanceFollowRedirects(false)`），重定向仅允许 GitHub / Gitee 官方及其 CDN（`*.githubusercontent.com`、`*.gitee.com`、`*.giteeusercontent.com`）与镜像主机的 HTTPS 地址且路径无穿越，限制 150 MB，边下载边计算 SHA-256 并与资产摘要比对，失败删除临时文件。下载过程通过 `downloadProgress` 事件约每 150 ms 上报已收字节 / 百分比，插件提供 `cancelDownload` 取消当前下载（终止活动连接并递增代际）；**当前前端界面尚无取消按钮**。`installApk` 仅接受缓存 `updates/` 内（规范化父目录必须等于 `cache/updates`）的 APK，校验 `REQUEST_INSTALL_PACKAGES` 权限（未授权时打开系统“安装未知应用”设置页，控制器保持 `ready` 供再次点击），通过既有 `FileProvider`（`${applicationId}.fileprovider`，`res/xml/file_paths.xml` 只暴露 `<cache-path name="updates" path="updates/" />`，即 `cache/updates/`）以 `application/vnd.android.package-archive` 打开系统安装程序。Android 系统强制同包名、同签名覆盖安装；不执行静默安装，用户需在系统界面确认。OTA 增量包仅面向桌面端，Android 每次更新均下载完整 APK。Android 控制器路由与桌面一致：`GET /api/update/status`、`POST /api/update/check`、`/api/update/download`、`/api/update/install`。
-- **前端自动更新**（`src/lib/update-client.ts`、`src/components/UpdateHost.tsx`、`src/components/settings/UpdateSettingsCard.tsx`）：模块级外部 store 封装 `/api/update/*` 与下载轮询（每 500ms，直到 `ready` / `error`）。`UpdateHost` 挂载于 `SyncProvider` 内，应用启动执行一次 `runAutoUpdateOnce`：读取状态 → 若支持安装且本机偏好开启（`localStorage['lanstock.update.auto.v1']`，默认开启）则检查更新 → 发现可用版本后自动调用下载；下载完成后 Toast 提示并显示右下角悬浮条（显示版本与“立即更新”，窄屏避开底部导航）。任何安装操作都必须经过确认对话框；`UpdateSettingsCard` 显示平台、当前版本、状态、可用下载源徽标（Gitee / GitHub 官方 / 镜像）、发布说明、资产大小、下载进度、检查 / 下载 / 安装按钮与自动更新开关；Web/PWA 显示部署更新说明与 GitHub Releases 链接；外部链接（发布说明、Releases 页）通过 `openExternalPage` 打开（Android 使用系统浏览器）。服务端安装失败保留 `phase='ready'` 并设置 `error`，界面以 `result?.error || result?.phase === 'error'` 判定失败并提示，Android 不再误报“系统安装程序已启动”；当 `phase === 'error'` 且存在可下载资产（含 `sha256`）时显示「重试下载」按钮，直接调用 `/api/update/download` 重试而无需重新检查更新。自动下载不会自动安装或重启。
-- **发布约定**：GitHub Release 资产包含 Windows / Linux 完整包、各 Windows / Linux 架构的 OTA 增量包、Android 通用 APK，以及 `manifest.json`、`SHA256SUMS.txt`；`manifest.json` 记录版本、平台、架构与校验摘要，GitHub 为资产提供 `digest`（`sha256:`）。`pnpm run verify:release` 校验清单、摘要、包结构与平台配置；Gitee 发行版提供适配其附件大小限制的安装包，客户端合并两端官方来源与 GitHub 镜像获取更新。
+- **更新源与版本选择**（`shared/update.ts`）：只请求 `GET https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30`。`parseUpdateVersion` / `compareUpdateVersions` 实现 SemVer 比较（含预发布标识）；更新渠道 `AppUpdateChannel = 'alpha' | 'rc' | 'release'`：
+  - Alpha 接受 Alpha / Beta / 其他预发布、RC 与正式版；
+  - RC 接受 RC 与正式版；
+  - Release 只接受正式版。
+  未保存渠道偏好时按当前版本类型选择默认值（正式版 → Release，RC → RC，Alpha / Beta 等 → Alpha）。`isAppUpdateChannel`、`defaultUpdateChannelForVersion`、`updateVersionChannel`、`isUpdateAllowedForChannel` 负责校验与判定。
+- **资产选择**：忽略草稿、非法标签与不含当前平台 / 架构资产的版本，按语义化版本选择最高版本。传入与当前运行时精确匹配的 `electronVersion` 时，桌面端优先匹配 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`（仅含 `resources/app`）；否则回退完整包：Windows 优先 `windows-x64|arm64-portable.7z`、旧 `.zip`，Linux 优先 `linux-x64|arm64|armv7l.tar.xz`（Node `arm` 映射为 `armv7l`）、旧 `.tar.gz`，Android 为 `android-universal.apk`。资产标记 `packageKind: 'ota' | 'full'`。
+- **可信来源与摘要**：下载源只允许 GitHub 官方 `releases/download/` 前缀与内置 GitHub 镜像前缀内嵌的同一官方地址；校验拒绝非 HTTPS、userinfo、非默认端口、反斜杠、路径穿越 / 编码绕过与不安全百分号序列。SHA-256 优先取资产 `digest`；缺失时请求 GitHub 官方 Release 的 `SHA256SUMS.txt` 补全，仍缺失则下载前拒绝。发布说明链接 `htmlUrl` 只接受本仓库 GitHub 地址，其余回退到本仓库 tag 页地址。对旧协议只有单 `url` 的资产，按同一白名单还原为单一来源。
+- **更新控制器**（`server/update.ts`）：`createUpdateController` 持有进程内状态 `{ platform, currentVersion, supported, installSupported, phase, update, progress, message, error, checkedAt }`，阶段为 `idle / checking / available / downloading / ready / installing / up-to-date / error`。`check(channel?)` 读取 GitHub 元数据，`channel` 缺省或非法时按当前版本选择默认渠道；`electronVersion` 参与 OTA 筛选。桌面主进程在启动内嵌服务时传入 `process.versions.electron`；Android 桥接与 Web 服务共用控制器，Web 默认 `platform: 'web'` 且 `supported=false`，不访问更新源。元数据 / 网络 / 403 / 429 / 404 / 超时等错误映射为中文提示，不向上游暴露原始响应或令牌。
+- **下载与安装**：`download()` 允许在 `available` 或可重试的 `error` 状态发起，失败时保留 `update` 与 `asset` 以支持原地「重试下载」；`install()` 失败时保留 `ready` 与错误原因，便于修正权限或文件占用后重试。桌面适配器先对 GitHub 官方与镜像源并发小样本 Range 测速并按“可用 → 未返回 → 失败”排序，完整流式下载时校验大小与 SHA-256，失败自动回退下一来源；仅允许 HTTPS 重定向到 GitHub 官方 / `*.githubusercontent.com` / 内置镜像主机，逐跳校验最多 5 跳。归档解压拒绝绝对路径、穿越、链接与异常类型并校验包内版本；完整包更新替换整个程序目录，OTA 只替换 `resources/app`；安装前做目录写探针，失败回滚并记录 `last-install-error.log`。Android 原生适配器仅信任 GitHub 官方与内置镜像地址，支持 HEAD 测速、下载进度事件与取消，安装通过系统安装程序完成（需 `REQUEST_INSTALL_PACKAGES` 权限）。
+- **前端自动更新**（`src/lib/update-client.ts`、`src/components/UpdateHost.tsx`、`src/components/settings/UpdateSettingsCard.tsx`）：模块级外部 store 封装 `/api/update/*`；自动更新偏好保存在 `localStorage['lanstock.update.auto.v1']`（默认开启），更新渠道偏好保存在 `localStorage['lanstock.update.channel.v1']` 并随 `POST /api/update/check` 的 `{ channel }` 发送。应用启动自动检查并后台下载，下载完成后显示悬浮条与 Toast，但安装前必须由用户确认；设置页提供渠道选择（Alpha / RC / Release）、状态、下载源、发布说明、进度及检查 / 下载 / 重试 / 安装操作。切换渠道会清除旧的可用提示并按新渠道重新检查；下载中、已就绪或安装中禁用渠道切换。Web/PWA 显示部署更新说明与 GitHub Releases 链接。
 
 ## 4. 服务端 API
 
@@ -418,7 +419,7 @@ for attempt in 1..3:
 | POST | `/api/git/oauth/poll` | `{ provider, deviceCode, clientId? }` | `{ status: 'pending' \| 'slow_down' \| 'success' \| 'expired' \| 'denied', token?, refreshToken?, expiresIn?, refreshTokenExpiresIn?, interval? }` |
 | POST | `/api/git/oauth/refresh` | `{ provider: 'github', refreshToken, clientId? }` | `{ token, refreshToken?, expiresIn?, refreshTokenExpiresIn? }`；刷新令牌失效 401 `AUTH`；仅 GitHub App |
 | GET | `/api/update/status` | — | `AppUpdateStatus`：平台、当前版本、支持标记、阶段、更新信息、下载进度、提示 / 错误、检查时间 |
-| POST | `/api/update/check` | — | 并行检查 GitHub / Gitee 官方发布，合并下载源并在缺失摘要时读取官方 `SHA256SUMS.txt`，返回更新后的 `AppUpdateStatus`；全部来源失败时 `phase: 'error'` |
+| POST | `/api/update/check` | `{ channel?: 'alpha' \| 'rc' \| 'release' }`（可省略） | 读取 GitHub 官方发布并在缺失摘要时读取官方 `SHA256SUMS.txt`，按渠道返回更新后的 `AppUpdateStatus`；缺少或非法渠道按当前版本类型选择默认渠道；读取失败时 `phase: 'error'` |
 | POST | `/api/update/download` | — | 启动后台下载与校验并立即返回 `phase: 'downloading'`；在 `available` 或下载失败的 `error` 状态都可调用（重试）；通过 status 查询进度与 `ready` / `error` |
 | POST | `/api/update/install` | — | 启动桌面重启替换或 Android 系统安装程序，返回更新后的 `AppUpdateStatus`；失败时保留 `phase: 'ready'` 并设置 `error`；桌面 Web 服务默认 `supported:false` |
 
@@ -446,15 +447,6 @@ for attempt in 1..3:
 - 仅静态资源（非 `/api`）响应设置页面 CSP：`default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; worker-src 'self' blob:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'`；`/api/lcsc/image` 单独设置 `Content-Security-Policy: default-src 'none'; sandbox`（成功与错误响应均带），其他 API 响应不下发页面 CSP；标签打印预览不再写入内联脚本，以兼容 `script-src 'self'`；
 - 静态缓存：`assets/*` 一年 immutable；`index.html` / Service Worker / manifest 不缓存；其它 1 小时；
 - 非 `/api` 的 HTML 导航请求回落 `index.html`（要求 GET/HEAD 且 `Accept` 包含 `text/html`，带扩展名路径不回落）；API 未匹配始终 JSON 404。
-
-### 4.3 Docker 部署（`Dockerfile` / `docker-compose.yml` / `.dockerignore`）
-
-- **多阶段构建**：`build` 阶段（`node:24-bookworm-slim`）启用 corepack 固定 pnpm 12.31.0，安装完整依赖并执行 `pnpm run build` 产出 `dist` 与 `dist-server`；`prod-deps` 阶段只执行 `pnpm install --prod --frozen-lockfile --ignore-scripts`；最终 `runtime` 阶段只复制 `package.json`、生产 `node_modules`、`dist` 与 `dist-server`，不携带 Electron、Playwright、`7zip-bin` 等开发依赖。
-- **非 root 运行**：镜像预创建 `/data` 并 `chown -R node:node /data`，以 Node 镜像内置的非 root 用户 `node`（uid/gid 1000）运行；环境变量默认 `NODE_ENV=production`、`PORT=8787`、`HOST=0.0.0.0`、`LANSTOCK_STORAGE_DIR=/data`、`LANSTOCK_IMAGE_MAX_FILES=10000`、`LANSTOCK_IMAGE_MAX_TOTAL_BYTES=536870912`。
-- **健康检查**：`HEALTHCHECK` 通过 Node 的 `fetch` 读取运行时 `process.env.PORT || 8787` 请求 `/api/health`，自定义 `PORT` 时不会误判；`EXPOSE 8787`、`VOLUME ["/data"]`。
-- **持久化与属主**：`docker-compose.yml` 使用命名卷 `lanstock-data:/data`（首次挂载继承镜像中 `/data` 的 `node` 属主），并把 `LANSTOCK_STORAGE_TOKEN`、`LANSTOCK_STORAGE_NAME`、`LANSTOCK_IMAGE_MAX_FILES`、`LANSTOCK_IMAGE_MAX_TOTAL_BYTES` 传入容器。若改为宿主机目录 bind mount（如 `./data:/data`），需先在宿主机执行 `chown -R 1000:1000 ./data`。`Dockerfile` 镜像内安装阶段使用 `--ignore-scripts` 避免执行依赖安装脚本。
-- **构建上下文**：`.dockerignore` 排除 `node_modules`、`dist*`、`build*`、`release`、`cache`、`coverage`、测试报告、`.git`、`.github`、`android`、`docs`、`third_party`、`research`、`.env*`、各类证书 / 密钥 / 凭据文件、`data`、日志及本地启动脚本，避免把开发产物与密钥带入镜像。
-- **部署**：首次部署请在目标环境执行 `docker compose up -d --build` 并核对健康检查与 `/data` 写入。
 
 ## 5. 安全与威胁模型
 
@@ -486,17 +478,14 @@ for attempt in 1..3:
 
 ## 6. 独立软件封装
 
-### 6.1 桌面（Electron：`desktop/main.ts`、`scripts/build-desktop.mjs`）
+### 6.1 桌面（Electron：`desktop/main.ts`）
 
-- **打包**：`esbuild` 将 `desktop/main.ts`、`server/app.ts`、`server/git.ts`、`server/lcsc.ts` 及 Express 依赖打成单个 `main.cjs`（仅 `electron` 外部化）；`@electron/packager` 以非 ASAR 目录方式放入 `resources/app/{main.cjs,package.json,dist,icon.png}`，无需在安装包中携带 `node_modules`。构建 devDependency `7zip-bin` 提供 `7za` 用于生成 7z 高压缩归档，并把 `7za(.exe)` 及相应第三方许可说明（`7zip-LICENSE.txt`、`7zip-bin-LICENSE.txt`）放入 `resources/updater/`，供客户端自动更新在本机解压（第三方解压组件仅本机使用、不联网）。`electron-builder` 已从依赖中移除；非 Web 目标不再打包 PWA 产物（见下文“路由与 PWA”）。
-- **发布归档与 OTA**：Windows 完整包使用 `7za` 生成 `LanStock-<version>-windows-<arch>-portable.7z`（原生 7z，LZMA2 最高档），Linux 完整包生成 `LanStock-<version>-linux-<arch>.tar.xz`（LZMA2）；各 Windows / Linux 架构另生成 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`，仅包含 `resources/app` 应用代码（约 10 MiB），仅供应用内自动更新。历史 `.zip` / `.tar.gz` 不再作为新版本发布格式，但旧版本资产与客户端解码兼容保留。
 - **稳定来源与数据持久化**：Electron 启动时在 `127.0.0.1:0` 启动内嵌 Express；界面不直接访问随机端口，而是加载 `lanstock://app/`（注册为 `standard/secure/supportFetchAPI/corsEnabled/stream`）。协议处理器把 `lanstock://app/*` 转发到内嵌服务并附加进程级随机令牌。来源不随端口变化，因此 Chromium IndexedDB 在多次启动间保持同一 origin，库存/同步配置自然持久。
 - **系统身份默认值**：主进程启动内嵌服务时传入 `systemIdentity: getLocalSystemIdentity()`；渲染页通过同源 `GET /api/system/identity`（经协议处理器附带随机令牌）读取当前计算机名与系统用户名，用于首次默认设置。
 - **安全**：内嵌端口只监听回环地址，且所有路径（含静态与 API）均要求 `X-LanStock-Client`；令牌仅保存在主进程闭包与发起转发的请求头中，不暴露给渲染进程。自定义协议只接受 host `app`。页面加载禁用 Node 集成、开启 `contextIsolation` 与 `sandbox`。主窗口、`window.open` 子窗口及后续创建的 `webContents` 统一由 `configureWebContents` 加固：外部 `http/https/mailto` 链接由 `shell.openExternal` 交给系统浏览器；`will-navigate` 与 `will-redirect` 同时拦截主框架与子窗口离开应用来源的导航；应用内只允许 `lanstock://app` 与 `about:blank`（标签打印本地弹窗），子窗口同样启用 `contextIsolation` / `sandbox` 并关闭 Node 集成。
 - **权限与导出**：权限请求只对 `lanstock://app` 来源放行相机（`media`）与剪贴板净化写入；下载通过 `will-download` 弹出系统“另存为”；应用菜单提供复制/粘贴/缩放/全屏/退出等角色。
 - **单实例**：`requestSingleInstanceLock()` 保证同一用户数据目录只运行一个实例，第二次启动会聚焦已有窗口；退出时优雅关闭内嵌 HTTP 服务。`LANSTOCK_USER_DATA_DIR` 可用于测试隔离用户数据。
 - **路由与 PWA**：Electron/Android 构建通过 `.env.electron` / `.env.android` 设置 `VITE_TARGET`，`src/main.tsx` 在这两种目标下改用 `HashRouter`，并跳过 Service Worker 注册；`vite.config.ts` 仅在非 `electron` / `android` 模式启用 `VitePWA`，并把 `virtual:pwa-register` 别名到空实现 `src/lib/pwa-register-stub.ts`，因此壳产物不包含 `sw.js`、`workbox-*.js` 与 `manifest.webmanifest`；Web/PWA 仍使用 `BrowserRouter` 与 SW。
-- **目标矩阵**：Windows x64/arm64、Linux x64/arm64 使用 Electron 45.8.2；Linux armv7l 使用仍提供预编译包的 Electron 40.10.6。打包脚本从镜像下载 ZIP（`ELECTRON_MIRROR` 可替换镜像），校验和只从 GitHub 官方 Releases 的 `SHASUMS256.txt` 获取；`armv7l` 使用的 `electron-v40.10.6-linux-armv7l.zip` 另在脚本中固化 SHA-256，不信任镜像提供的校验清单。
 
 ### 6.2 Android（Capacitor 9：`android/`、`src/lib/native/`）
 
@@ -506,54 +495,17 @@ for attempt in 1..3:
   - `GET /api/health`、`GET /api/system/identity`、`GET /api/lcsc/search`、`GET /api/lcsc/product/:code`、`/api/lcsc/detail/:code`、`/api/lcsc/price/:code`、`/api/lcsc/item/:id`、`/api/lcsc/image`；
   - `POST /api/git/verify`、`/api/git/repo/create`、`/api/git/repo/get`、`/api/git/file/get`、`/api/git/file/put`。
   - `GET /api/git/oauth/status`、`POST /api/git/oauth/start`、`POST /api/git/oauth/poll`、`POST /api/git/oauth/refresh`。
-  - `GET /api/update/status`、`POST /api/update/check`、`POST /api/update/download`、`POST /api/update/install`（控制器使用 `platform: 'android'`，由 `AppUpdater` 插件下载并打开系统安装程序）。
+  - `GET /api/update/status`、`POST /api/update/check`（可携带 `{ channel }`）、`POST /api/update/download`、`POST /api/update/install`（控制器使用 `platform: 'android'`，由 `AppUpdater` 插件下载并打开系统安装程序）。
   `GET /api/system/identity` 调用 `SystemIdentity` 原生插件返回设备名与系统用户名，插件不可用时静默返回 `available:false`，不影响启动。`installAndroidBridge()` 在渲染 React 前替换 `window.fetch`，只接管同源 `/api`（`https://localhost/api/*`），其它请求原样交给 WebView。错误统一为 `{ error: { code, message } }`，不泄露令牌。因直接复用 `server/git.ts`，三平台协议、加密前合并、冲突重试与桌面/Web 完全一致。
 - **浏览器授权页**：Android 发起设备授权后先展示设备码并提示复制，不自动拉起浏览器；用户手动点击「打开授权页面」后才通过 `@capacitor/browser` 的 `Browser.open` 打开 GitHub/GitLab 官方授权页（不用 WebView 内嵌登录），移动浏览器同样不自动打开新页面。Web/桌面保持自动使用 `window.open` / Electron 外部浏览器；授权完成后回到应用自动轮询换令牌。Android 发布构建把内置 Client ID 编入延迟加载的桥接 chunk，界面不读取也不展示该值。
 - **外部链接**：`src/lib/external-browser.ts` 的 `openExternalPage` 统一打开外部页面并校验仅允许 HTTP(S) URL：Android 使用 `@capacitor/browser` 的 `Browser.open`，Web / 桌面使用 `window.open`（桌面再由 Electron 主进程 `setWindowOpenHandler` 交给系统浏览器）。同步页的 GitHub App 安装链接、OAuth 帮助 / 授权页链接、访问令牌创建链接与已连接仓库链接、库存详情的规格书 / 商品链接、立创搜索外链以及软件更新卡片的发布说明 / Releases 链接均通过该函数打开；Android 点击外链会直接拉起系统浏览器而不是在应用 WebView 内导航，打开失败时提示用户复制链接。Capacitor 插件代理会把任意属性访问（包括 `then`）当作原生方法调用，因此必须先 `await import('@capacitor/browser')` 取得模块，再读取 `Browser` 并调用 `open`；不能把 `Browser` 代理本身作为 Promise 链的返回值 `await`（否则触发 `Browser.then() is not implemented on android`，点击表现为无响应）。
 - **移动端安全区**：`index.html` 使用 `viewport-fit=cover`；`capacitor.config.json` 配置 `SystemBars` 采用 `native` 安全区处理、`initialViewportFitValueHint: cover` 与 `LIGHT` 深色状态栏图标，兼容 WebView 140+ 的边到边 `env(safe-area-inset-*)` 与旧版 WebView 的原生内边距。全局样式以 `--safe-top / --safe-bottom` 映射安全区：`.app-shell` 顶部避让，`.app-status-bar-scrim` 固定遮住状态栏区域防止滚动内容透出；顶栏、侧栏、Toast、抽屉、弹窗、全局搜索面板、移动端底部导航与更多面板分别避让安全区，Web / 桌面无安全区时变量为 `0px`，不改变原布局。
-- **硬件返回键**：`src/main.tsx` 监听 `@capacitor/app` 的 `backButton` 并派发 `lanstock:android-back` 事件；`AndroidBackHandler` 与 `src/lib/android-back.ts` 统一决策：存在打开的 Radix 对话框/抽屉/菜单时派发 `Escape` 关闭最上层；否则按路由层级导航——`/inbound/*` → `/inbound`、`/outbound/*` → `/outbound`，其余非首页页面 → `/`，首页再返回则派发 `lanstock:android-back-exit` 并调用 `App.exitApp()`。该逻辑不读取 `window.history`，因此不会回到任意上一访问页面。
+- **硬件返回键**：`src/main.tsx` 监听 `@capacitor/app` 的 `backButton` 并派发 `lanstock:android-back` 事件；`AndroidBackHandler` 与 `src/lib/android-back.ts` 统一决策：存在打开的 Radix 对话框/抽屉/菜单时派发 `Escape` 关闭最上层；否则按路由层级导航——`/inbound/*` → `/inbound`、`/outbound/*` → `/outbound`、`/settings/*` → `/settings`，其余非首页页面 → `/`，首页再返回则派发 `lanstock:android-back-exit` 并调用 `App.exitApp()`。该逻辑不读取 `window.history`，因此不会回到任意上一访问页面。
 - **系统打印**：`LabelPrinterPlugin` 在 `MainActivity` 注册；标签打印走 `PrintManager` 系统服务，不使用弹窗或 `@capacitor/browser`。
-- **应用更新插件**：`AppUpdaterPlugin` 提供 `getInstallPermission`、`openInstallPermissionSettings`、`downloadApk`、`cancelDownload`、`installApk`。`UrlPolicy` 基于严格解析后的 URI 组件校验初始下载地址：仅 HTTPS、默认端口、无 userinfo、无反斜杠 / 控制字符、无 `.` / `..` 路径段（含多层编码），只允许 GitHub / Gitee 官方仓库对应资产路径与内置镜像（镜像内嵌官方地址也复核）；重定向手动处理最多 6 次且只允许官方主机、官方 CDN（`*.githubusercontent.com`、`*.gitee.com`、`*.giteeusercontent.com`）与镜像主机。下载流式累计受限 150 MB，边下载边计算 SHA-256 并与资产摘要比对；约每 150 ms 触发 `downloadProgress` 事件，`cancelDownload` 可终止当前连接并取消本次下载（**前端界面尚未提供取消按钮**）。文件只写入应用私有缓存 `updates/`，`res/xml/file_paths.xml` 仅暴露 `<cache-path name="updates" path="updates/" />`；`installApk` 校验文件规范化父目录为 `cache/updates` 后经 `${applicationId}.fileprovider` 打开系统安装程序，不执行静默安装。
+- **应用更新插件**：`AppUpdaterPlugin` 提供 `getInstallPermission`、`openInstallPermissionSettings`、`downloadApk`、`cancelDownload`、`installApk`。`UrlPolicy` 基于严格解析后的 URI 组件校验初始下载地址：仅 HTTPS、默认端口、无 userinfo、无反斜杠 / 控制字符、无 `.` / `..` 路径段（含多层编码），只允许 GitHub 官方仓库资产路径与内置镜像（镜像内嵌官方地址同样复核）；重定向手动处理最多 6 次且只允许官方主机、官方 CDN（`*.githubusercontent.com`）与镜像主机。下载流式累计受限 150 MB，边下载边计算 SHA-256 并与资产摘要比对；约每 150 ms 触发 `downloadProgress` 事件，`cancelDownload` 可终止当前连接并取消本次下载（前端界面尚未提供取消按钮）。文件只写入应用私有缓存 `updates/`，`res/xml/file_paths.xml` 仅暴露 `<cache-path name="updates" path="updates/" />`；`installApk` 校验文件规范化父目录为 `cache/updates` 后经 `${applicationId}.fileprovider` 打开系统安装程序，不执行静默安装。
 - **可移植性改造**：`server/git.ts` 的 `decodeBase64Utf8` 改为 `atob` + `TextDecoder`，不再依赖 Node `Buffer`；`server/lcsc.ts` 本就只依赖标准 `fetch` / `AbortController` / `URL` 与注入的 `fetchImpl`。Android 生产构建不设置任何 Git 基址覆盖，所有请求直连官方 API。
 - **权限与清单**：`INTERNET`、`CAMERA`、`REQUEST_INSTALL_PACKAGES`，`android.hardware.camera` 声明为 `required=false`；`allowBackup=false`；正式包不含 `usesCleartextTraffic`，不开启 `webContentsDebuggingEnabled`；原生层默认拒绝从 `http://` 访问上游。安装未知应用权限由用户在系统设置中授予，首次未授权时更新卡片会引导打开设置页并保留已下载的更新包。
-- **构建与签名**：`scripts/build-android.mjs` 串联图标生成 → Vite（android 模式）→ `cap sync android` → `./gradlew assembleRelease` → 复制并 `apksigner` 校验。首次构建用 `keytool` 生成 RSA 2048 / PKCS12 发布密钥与随机口令，保存在被 Git 忽略的 `android/keystore/` 与 `android/keystore.properties`；随机口令只通过环境变量传给 `keytool`（`-storepass:env` / `-keypass:env`），不出现在命令行参数或日志中，`keystore.properties` 以 `0600` 权限写入（仍保存口令供 Gradle 读取）。正式构建前断言未开启 WebView 调试与明文流量，并检查 `.env.android.local` 只包含允许的 OAuth Client ID 覆盖键（`VITE_GITHUB_OAUTH_CLIENT_ID` / `VITE_GITLAB_OAUTH_CLIENT_ID`），出现联调上游键即拒绝构建；构建后用 `aapt2` 校验 APK `applicationId` 为 `cn.lanstock.app`。联调构建（`--e2e`，Gradle 属性 `-PlanstockE2e=true`）使用 `applicationId cn.lanstock.app.e2e`，临时写入测试配置并在结束后恢复（包括原有的 `.env.android.local` 内容），产物输出到 `build/android-e2e/lanstock-e2e-debug.apk`，不进入 `release/`。R8 开启。
-- **品牌资源**：`scripts/generate-android-assets.mjs` 从 `public/icons/icon-512.png` 生成各密度 launcher / round / adaptive foreground 图标与各方向启动屏，并覆盖 Capacitor 默认模板资源；启动屏背景与主题色为品牌深绿 / 琥珀。
-
-### 6.3 测试专用开关
-
-`createGitService({ baseUrls })` 与 Android 桥接的 `gitBaseUrls` 允许把 Git REST 上游指向本地 `scripts/fake-git-server.mjs`（GitHub 兼容最小实现）。桌面打包测试通过环境变量 `LANSTOCK_GIT_API_BASE_GITHUB` 注入；Android 联调测试包通过 Vite `VITE_GIT_API_BASE_GITHUB` 注入。**生产构建不设置这些值**；`scripts/build-android.mjs --e2e` 会临时开启 WebView 调试与本地明文 HTTP 并写入 `.env.android.local`（原始文件若存在则在构建后恢复原内容），构建后同时恢复 `capacitor.config.json` 与 `AndroidManifest.xml`；正式脚本在打包前断言这些测试配置均未生效且 `.env.android.local` 只含允许的 OAuth 覆盖键。`scripts/e2e-cross-device.mjs` 使用这些开关完成 Windows Electron ↔ Android 的双端加密同步演练：联调 APK 的 `applicationId` 为 `cn.lanstock.app.e2e`，脚本安装前校验 APK 包名、安装后确认目标包存在，之后只对 `cn.lanstock.app.e2e` 执行安装 / `pm clear` / 启动 / 强制停止，不触碰正式包 `cn.lanstock.app`；默认要求 adb 目标为模拟器，物理机必须显式设置 `LANSTOCK_E2E_ALLOW_PHYSICAL=1`。
-
-## 7. 测试分层
-
-| 层 | 工具 | 位置 | 覆盖重点 |
-| --- | --- | --- | --- |
-| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密与信封参数边界（KDF / GCM / 盐 / IV）、同步数据字段 / 时间 / URL 校验、合并与重复冲正 / 重复扫码去重、归档后补货自动恢复、真实成本优先的零差额重放、零库存元数据改价写 `delta: 0` 流水、合并导入单事务、盘点缺数量跳过、演示数据隔离、备份恢复先校验后替换、CSV 公式注入转义、`delta = 0` 调价展示、纯型号扫码出库、多标签页写锁与跨标签广播、同步上传期间 pending、演示数据、系统身份回退/旧默认迁移/自定义保留、批量资料补全、零价格成本调整与重放撤销、补全任务互斥与抢占、同步提交设备身份、主图缓存 LRU / 惰性加载、主图同步 OAuth 续期与 401/403/429 退避、自动更新版本选择 / OTA 与新完整包及旧完整包优先级 / 多源元数据合并 / 校验清单 / 测速排序 / URL 与路径穿越防护 / 控制器状态机 / 下载失败重试与 `error` 字段、7z / tar.xz / 旧格式安全解压与 `stderr` 排空、OTA 替换与回滚、Windows 跨盘复制回退、安装写探针与失败日志、自替换脚本 |
-| 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、立创主图位图白名单 / 流式 2 MB 上限 / 逐跳重定向校验 / 独立 CSP、Git 三平台请求 / 错误 / 冲突 / GitLab `encoding=base64` 往返 / GitHub 大文件 raw 回退、OAuth 设备授权开始/轮询/刷新/错误映射/Client ID 优先级/内置默认/超时、分桶限流（429、Retry-After、分桶隔离、health 豁免、可关闭）、按路由请求体上限（1 MB / 25 MB）、团队存储配额与严格 Base64 / 字节校验、快照外部变更感知、系统身份接口与本机回环/代理防护、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
-| 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、默认设备名/用户名自动获取与手动修改保留、Android 返回键层级导航与覆盖层关闭、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索、库存立创资料后台 / 主动补全、跳过剩余价格与成本调整撤销、设置页软件更新状态 / 自动检查下载 / 手动更新 / 安装失败提示与重试下载入口、生产 CSP 下标签预览自动打印与按钮点击（断言无 CSP 违规） |
-| 团队服务器存储 | Vitest（临时文件目录 / 内存传输）与 Playwright（独立临时服务器） | `tests/server/storage.test.ts`、`tests/server/review-storage-hardening.test.ts`、`tests/unit/server-storage.test.ts`、`tests/e2e/serverStorage.spec.ts` | 服务端持久化、令牌认证、乐观锁并发冲突、原子写与损坏保护、格式 / 演示数据校验、快照外部替换感知、主图配额与严格校验、路由与 CORS；客户端合并重试、拉取不丢失本地改动、拉取等待期间本机新增数据的 pending 判定、上传等待期间新增数据的 pending 判定、会话代次 / 退出后旧任务失效、Web 跨源 HTTPS 拒绝、清除本地数据后从服务器恢复、本地破坏性操作保护、与 Git 同步互斥、退出回本地模式 |
-| 桌面内嵌 / Android 桥接 | Vitest + 注入假 HTTP 客户端 | `tests/unit/android-bridge.test.ts`、`tests/server/app-token.test.ts` | 原生 `fetch` 适配（JSON/表单/HTML/204/Abort / octet-stream 二进制）、同源 `/api` 拦截、系统身份桥接与失败回退、立创搜索/详情/快速价格参数、立创图片代理 CSP、Git 验证与文件读取、OAuth 状态/开始/轮询/刷新、内置默认与显式覆盖、令牌自动续期、手机端手动打开策略、Base64 UTF-8、401 脱敏、校验错误、`gitBaseUrls` 覆盖、桌面令牌拒绝/放行、Android 自动更新插件路由与接口、多源测速顺序、下载进度事件、安装权限流程 |
-| 桌面打包后运行 | Electron 打包应用 / 解压产物运行 | 人工与脚本检查（流程见 `docs/RELEASE.md`） | 打包应用启动、在线立创搜索、演示数据写入与重启持久化；其他架构检查二进制与归档结构（含 OTA 增量包仅包含 `resources/app`） |
-| 跨端真实同步 | Playwright Electron + CDP(Android WebView) + 模拟 GitHub 上游 | `scripts/e2e-cross-device.mjs` | Windows ↔ Android：创建仓库、加密上传、第二设备拉取、离线各自新增、双向合并、远端密文、设备列表、Android 强制重启持久化；仅操作独立联调包 `cn.lanstock.app.e2e`，默认只面向模拟器（物理机需 `LANSTOCK_E2E_ALLOW_PHYSICAL=1`） |
-| 发布产物 | Node（`7za`、yauzl / tar-stream 等）+ `apksigner` | `scripts/verify-release.mjs`、`scripts/build-android.mjs` | SHA-256/大小、完整包 PE/ELF 架构与 Linux 权限位、新归档格式（7z / tar.xz）、OTA 内容（仅应用代码、版本一致）、APK 签名与正式配置、桥接路由完整性 |
-
-静态检查与自动化命令：
-
-```powershell
-pnpm run typecheck   # tsc --noEmit
-pnpm run lint        # ESLint 10（flat config：eslint.config.mjs）
-pnpm test            # Vitest：单元 + 服务端
-pnpm test:e2e        # Playwright 端到端（本机 Chrome）
-pnpm run build       # Web 构建（tsc + vite build + tsup server）
-```
-
-`pnpm run typecheck`、`pnpm run lint`、`pnpm test` 与 `pnpm run build` 会由 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `push` / `pull_request` 时以 Node.js 24、pnpm 12.31.0 自动执行。在线立创与跨端演练依赖外网、模拟器或本地工具链，开发与测试命令见 [README · 测试与验证](../README.md#测试与验证)。
-
-已知限制：
-
-- 主图 Git 同步仍为每张图片一个提交（1.5 秒节流仅为缓解限流与历史膨胀）；Android 原生插件已有 `cancelDownload` 能力，但设置页暂无取消按钮。
-- 限流状态为单进程内存计数，多实例部署需在上层网关统一限流；置于反向代理后按代理地址计数。
-- `tsconfig.json` 已开启 `noUnusedLocals` / `noUnusedParameters`（未使用项与参数会阻断 `typecheck`）；ESLint 的 `no-unused-vars` 保持关闭以避免与 TypeScript 重复报告，Lint 侧重高价值正确性规则并在 CI 中以 `--max-warnings=0` 语义执行。
 
 ---
 
-相关文档：[项目 README](../README.md) · [用户指南](USER_GUIDE.md) · [独立软件发布说明](RELEASE.md) · [文档中心](README.md)
+相关文档：[项目 README](../README.md) · [用户指南](USER_GUIDE.md) · [文档中心](README.md)
