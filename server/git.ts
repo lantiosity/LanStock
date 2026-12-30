@@ -796,6 +796,197 @@ function isGitHubContentsEnvelope(data: Record<string, unknown>): boolean {
   );
 }
 
+/** GitHub 文件读取的一致性校验重试次数（含首次读取）。 */
+const GITHUB_FILE_READ_ATTEMPTS = 3;
+/** GitHub Contents API 对文件返回的 sha 是 40 位十六进制的 git blob SHA-1。 */
+const GITHUB_BLOB_SHA_RE = /^[0-9a-f]{40}$/i;
+const FILE_READ_CONFLICT_MESSAGE = '远程文件在读取期间发生变化，请稍后重试';
+
+/** 纯 JS 的 SHA-1（不依赖 node:crypto，让同一份代码可被 Android WebView 桥接复用）。 */
+function sha1Hex(bytes: Uint8Array): string {
+  const paddedLength = (((bytes.length + 8) >> 6) + 1) << 6;
+  const padded = new Uint8Array(paddedLength);
+  padded.set(bytes, 0);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLength - 8, Math.floor(bytes.length / 0x20000000), false);
+  view.setUint32(paddedLength - 4, (bytes.length << 3) >>> 0, false);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const words = new Uint32Array(80);
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i += 1) words[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 80; i += 1) {
+      const x = words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16];
+      words[i] = ((x << 1) | (x >>> 31)) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    for (let i = 0; i < 80; i += 1) {
+      let f: number;
+      let k: number;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      const temp = ((((a << 5) | (a >>> 27)) >>> 0) + f + e + k + words[i]) >>> 0;
+      e = d;
+      d = c;
+      c = ((b << 30) | (b >>> 2)) >>> 0;
+      b = a;
+      a = temp;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map((value) => value.toString(16).padStart(8, '0')).join('');
+}
+
+/**
+ * 计算 git blob 对象的 SHA-1（"blob <字节数>\0" + 正文）。GitHub Contents API 返回的文件 sha 即该值，
+ * 因此可以用它直接确认 raw 正文与元数据版本是否对应。仅依赖 TextEncoder 等 Web API。
+ */
+function gitBlobSha1(content: string): string {
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(content);
+  const header = encoder.encode(`blob ${bytes.length}\0`);
+  const blob = new Uint8Array(header.length + bytes.length);
+  blob.set(header, 0);
+  blob.set(bytes, header.length);
+  return sha1Hex(blob);
+}
+
+type GitHubFileMetadata = { missing: true } | { missing: false; sha: string | null };
+
+async function getGitHubFileMetadata(ctx: GitContext, token: string, url: string): Promise<GitHubFileMetadata> {
+  const res = await callGitApi(ctx, 'github', token, {
+    method: 'GET',
+    url,
+    headers: githubHeaders(token, false, GITHUB_OBJECT_ACCEPT)
+  });
+  if (res.status === 404) return { missing: true };
+  if (!res.ok) throw mapGitHttpStatus('github', res.status, res.message);
+  const data = asRecord(res.data);
+  return { missing: false, sha: (data && text(data.sha).trim()) || null };
+}
+
+type GitHubContentCheck = 'matched' | 'mismatch' | 'missing';
+
+/**
+ * 确认 raw 正文与版本标识对应：
+ * - 标准 40 位 git blob SHA：直接对正文计算 git blob SHA-1 比较（同一 sha 必然对应同一正文）；
+ * - 非标准 sha（自建 / 模拟服务）：读取正文后再取一次元数据，要求前后版本一致。
+ */
+async function verifyGitHubRawContent(
+  ctx: GitContext,
+  token: string,
+  url: string,
+  version: string | null,
+  content: string
+): Promise<GitHubContentCheck> {
+  if (!version) return 'mismatch';
+  if (GITHUB_BLOB_SHA_RE.test(version)) {
+    return gitBlobSha1(content) === version.toLowerCase() ? 'matched' : 'mismatch';
+  }
+  const meta = await getGitHubFileMetadata(ctx, token, url);
+  if (meta.missing) return 'missing';
+  return meta.sha !== null && meta.sha === version ? 'matched' : 'mismatch';
+}
+
+/**
+ * 读取 GitHub Contents API 文件，并保证返回的正文与 version / revision 严格对应。
+ *
+ * 首次 JSON 请求即可得到 base64 正文时，正文与 sha 来自同一个响应，天然一致。
+ * 大文件（>1MB）或 JSON 媒体类型被 403 / 415 拒绝时需改用 raw 媒体类型读取正文：
+ * - 版本未知时，先在读取正文前取一次元数据作为“读取前版本”；
+ * - raw 正文返回后按版本类型校验（git blob SHA-1，或读取后元数据与读取前版本一致）；
+ * - 不一致说明读取期间远端被更新或缓存不同步：丢弃正文并重读，多次仍不一致则返回 409 CONFLICT。
+ *   绝不把旧正文与新版本号配对返回，避免后续 putFile 拿新版本号把旧快照写回。
+ */
+async function readGitHubRepositoryFile(ctx: GitContext, token: string, url: string): Promise<GitGetFileResponse> {
+  for (let attempt = 0; attempt < GITHUB_FILE_READ_ATTEMPTS; attempt += 1) {
+    const res = await callGitApi(ctx, 'github', token, { method: 'GET', url, headers: githubHeaders(token) });
+    if (res.status === 404) return { file: { ...MISSING_FILE } };
+
+    let version: string | null = null;
+    if (res.ok) {
+      const data = ensureOk('github', res);
+      const base64 = githubContentsBase64(data);
+      version = text(data.sha).trim() || null;
+      if (base64 !== null) {
+        // 正文与 sha 来自同一个响应；缺少 sha 时无法作为可安全写回的基线。
+        if (!version) throw upstreamFormatError('github');
+        return { file: { exists: true, content: decodeBase64Utf8(base64), version, revision: version } };
+      }
+      // 正文未随 JSON 返回（>1MB 的 GitHub 大文件）：保留 sha，改用 raw 媒体类型读取正文并校验。
+    } else if (res.status !== 403 && res.status !== 415) {
+      throw mapGitHttpStatus('github', res.status, res.message);
+    }
+
+    // 首响应未携带 sha（如 415）时，先取“读取前版本”。非标准 sha 无法用正文哈希校验，
+    // 因此 raw 之后还会再取一次元数据，要求前后版本一致。
+    if (!version) {
+      const before = await getGitHubFileMetadata(ctx, token, url);
+      if (before.missing) return { file: { ...MISSING_FILE } };
+      version = before.sha;
+    }
+
+    const rawRes = await callGitApi(ctx, 'github', token, {
+      method: 'GET',
+      url,
+      headers: githubHeaders(token, false, GITHUB_RAW_ACCEPT)
+    });
+    if (rawRes.status === 404) return { file: { ...MISSING_FILE } };
+    if (!rawRes.ok) throw mapGitHttpStatus('github', rawRes.status, rawRes.message);
+
+    const rawData = asRecord(rawRes.data);
+    if (rawData && isGitHubContentsEnvelope(rawData)) {
+      // 上游忽略了 raw Accept，仍返回 JSON 信封：只接受可解码的 Base64 正文，绝不把信封 JSON 当文件正文。
+      const base64 = githubContentsBase64(rawData);
+      if (base64 === null) throw upstreamFormatError('github');
+      const content = decodeBase64Utf8(base64);
+      const envelopeVersion = text(rawData.sha).trim() || null;
+      if (envelopeVersion) {
+        // 正文与 sha 来自同一个响应，天然一致。
+        return { file: { exists: true, content, version: envelopeVersion, revision: envelopeVersion } };
+      }
+      // 信封没有 sha：仅在已知版本能校验正文时接受。
+      if (version && GITHUB_BLOB_SHA_RE.test(version) && gitBlobSha1(content) === version.toLowerCase()) {
+        return { file: { exists: true, content, version, revision: version } };
+      }
+      continue;
+    }
+
+    const content = rawRes.raw;
+    const check = await verifyGitHubRawContent(ctx, token, url, version, content);
+    if (check === 'missing') return { file: { ...MISSING_FILE } };
+    if (check === 'matched' && version) {
+      return { file: { exists: true, content, version, revision: version } };
+    }
+    // 正文与版本不一致：丢弃本次正文，重新读取（最多 GITHUB_FILE_READ_ATTEMPTS 次）。
+  }
+  throw new GitServiceError(409, 'CONFLICT', FILE_READ_CONFLICT_MESSAGE);
+}
+
 async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitGetFileResponse> {
   const req = requireObject(rawReq);
   const provider = normalizeProvider(req.provider);
@@ -806,54 +997,7 @@ async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitG
 
   if (provider === 'github') {
     const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}?ref=${encodeURIComponent(repo.branch)}`;
-    const res = await callGitApi(ctx, provider, token, { method: 'GET', url, headers: githubHeaders(token) });
-    if (res.status === 404) return { file: { ...MISSING_FILE } };
-
-    let version: string | null = null;
-    if (res.ok) {
-      const data = ensureOk(provider, res);
-      const base64 = githubContentsBase64(data);
-      version = text(data.sha).trim() || null;
-      if (base64 !== null) {
-        return { file: { exists: true, content: decodeBase64Utf8(base64), version, revision: version } };
-      }
-      // 正文未随 JSON 返回（>1MB 的 GitHub 大文件）：保留 sha，改用 raw 媒体类型重试读取。
-    } else if (res.status !== 403 && res.status !== 415) {
-      throw mapGitHttpStatus(provider, res.status, res.message);
-    }
-
-    const rawRes = await callGitApi(ctx, provider, token, {
-      method: 'GET',
-      url,
-      headers: githubHeaders(token, false, GITHUB_RAW_ACCEPT)
-    });
-    if (rawRes.status === 404) return { file: { ...MISSING_FILE } };
-    if (!rawRes.ok) throw mapGitHttpStatus(provider, rawRes.status, rawRes.message);
-
-    const rawData = asRecord(rawRes.data);
-    if (rawData && isGitHubContentsEnvelope(rawData)) {
-      // 上游忽略了 raw Accept，仍返回 JSON 信封：只接受可解码的 Base64 正文，绝不把信封 JSON 当文件正文。
-      const base64 = githubContentsBase64(rawData);
-      if (base64 === null) throw upstreamFormatError(provider);
-      version = text(rawData.sha).trim() || version;
-      return { file: { exists: true, content: decodeBase64Utf8(base64), version, revision: version } };
-    }
-
-    if (!version) {
-      // JSON 因大小 / 媒体类型被拒时未携带 sha：尝试用 object 媒体类型补取元数据。
-      // 补取失败不影响正文读取，仅 version / revision 为 null。
-      const metaRes = await callGitApi(ctx, provider, token, {
-        method: 'GET',
-        url,
-        headers: githubHeaders(token, false, GITHUB_OBJECT_ACCEPT)
-      });
-      if (metaRes.ok) {
-        const metaData = asRecord(metaRes.data);
-        version = (metaData && text(metaData.sha).trim()) || null;
-      }
-    }
-
-    return { file: { exists: true, content: rawRes.raw, version, revision: version } };
+    return readGitHubRepositoryFile(ctx, token, url);
   }
 
   if (provider === 'gitee') {

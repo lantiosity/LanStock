@@ -600,17 +600,51 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
   };
 }
 
+declare global {
+  interface ImportMetaEnv {
+    /**
+     * 仅 Android 联调构建（scripts/build-android.mjs --e2e）为 'true'：允许读取 VITE_GIT_API_BASE_* 覆盖。
+     * 正式发布构建由构建脚本显式置空；这里仍要求严格等于 'true'，避免 .env* 文件或进程环境意外开启覆盖。
+     */
+    readonly VITE_LANSTOCK_E2E?: string;
+  }
+}
+
+/**
+ * 解析 Git API 基址覆盖：只有联调构建显式设置 VITE_LANSTOCK_E2E=true 时才生效。
+ * 正式发布构建不设置该标志（build-android.mjs 会显式置空并清除 VITE_GIT_API_BASE_*），
+ * 因此即使环境变量或 .env* 文件里残留覆盖地址，正式桥接也只会使用官方 API 基址。
+ * 参数按位置传入（联调标志、GitHub 基址、Gitee 基址、GitLab 基址），避免正式产物里残留
+ * 环境变量名字面量，也便于构建时被静态折叠。
+ */
+export function resolveGitBaseUrls(
+  e2eFlag: string | undefined,
+  githubBase?: string,
+  giteeBase?: string,
+  gitlabBase?: string
+): Partial<Record<GitProviderId, string>> {
+  if (e2eFlag !== 'true') return {};
+  return {
+    ...(githubBase ? { github: githubBase } : {}),
+    ...(giteeBase ? { gitee: giteeBase } : {}),
+    ...(gitlabBase ? { gitlab: gitlabBase } : {})
+  };
+}
+
 /**
  * 在 Android WebView 中安装 fetch 拦截器：仅接管同源 /api 请求，其余请求保持原样。
  * 必须在渲染 React 应用之前调用。
  */
 export function installAndroidBridge(deps: AndroidBridgeDeps = {}): void {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
-  const gitBaseUrls: Partial<Record<GitProviderId, string>> = {
-    ...(import.meta.env.VITE_GIT_API_BASE_GITHUB ? { github: import.meta.env.VITE_GIT_API_BASE_GITHUB } : {}),
-    ...(import.meta.env.VITE_GIT_API_BASE_GITEE ? { gitee: import.meta.env.VITE_GIT_API_BASE_GITEE } : {}),
-    ...(import.meta.env.VITE_GIT_API_BASE_GITLAB ? { gitlab: import.meta.env.VITE_GIT_API_BASE_GITLAB } : {})
-  };
+  // 逐项读取 import.meta.env 以便 Vite 在构建时静态替换：正式构建中联调标志为 ""，
+  // 覆盖地址会被折叠/忽略，不会编入正式桥接。
+  const gitBaseUrls = resolveGitBaseUrls(
+    import.meta.env.VITE_LANSTOCK_E2E,
+    import.meta.env.VITE_GIT_API_BASE_GITHUB,
+    import.meta.env.VITE_GIT_API_BASE_GITEE,
+    import.meta.env.VITE_GIT_API_BASE_GITLAB
+  );
   const oauthClientIds: Partial<Record<GitOAuthProviderId, string>> = {
     ...(import.meta.env.VITE_GITHUB_OAUTH_CLIENT_ID ? { github: import.meta.env.VITE_GITHUB_OAUTH_CLIENT_ID } : {}),
     ...(import.meta.env.VITE_GITLAB_OAUTH_CLIENT_ID ? { gitlab: import.meta.env.VITE_GITLAB_OAUTH_CLIENT_ID } : {})

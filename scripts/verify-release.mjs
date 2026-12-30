@@ -625,7 +625,17 @@ async function verifyAndroid(artifact, abs, issues) {
     ) {
       issues.push('桥接 chunk 未包含完整 API 路由');
     }
-    if (bridgeText.includes('127.0.0.1:19555')) issues.push('APK 仍包含联调测试地址');
+    // 正式包必须使用官方 Git API 基址，且不得残留联调构建开关 / Git 基址覆盖配置。
+    // Vite 会在构建时静态替换 import.meta.env.VITE_*：若产物里仍出现这些变量名，说明构建未按发布配置完成。
+    if (!bridgeText.includes('https://api.github.com')) issues.push('桥接 chunk 未包含官方 Git API 基址');
+    for (const [token, label] of [
+      ['VITE_LANSTOCK_E2E', '联调构建开关'],
+      ['VITE_GIT_API_BASE_', 'Git API 基址覆盖配置'],
+      ['127.0.0.1:19555', '联调测试地址'],
+      ['localhost:19555', '联调测试地址']
+    ]) {
+      if (bridgeText.includes(token)) issues.push(`APK 桥接 chunk 仍包含${label}（${token}）`);
+    }
   }
   const configText = buffers.get('assets/capacitor.config.json')?.toString('utf8') ?? '{}';
   try {

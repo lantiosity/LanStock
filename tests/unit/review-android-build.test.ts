@@ -19,6 +19,9 @@ interface CommandOptions {
 type RunCommand = (command: string, commandArgs: string[], options?: CommandOptions) => void;
 
 interface BuildAndroidScript {
+  GIT_BASE_OVERRIDE_ENV_KEYS: string[];
+  E2E_BUILD_FLAG_KEY: string;
+  E2E_GIT_BASE_URL: string;
   redactCommandArgs(commandArgs: Array<string | number>): string[];
   validateLocalAndroidEnv(text: string): { ok: boolean; problems: string[] };
   assertSafeLocalAndroidEnv(envFile?: string): void;
@@ -35,6 +38,11 @@ interface BuildAndroidScript {
     envLocal?: string;
     checkLocalEnv?: boolean;
   }): void;
+  buildWebEnv(baseEnv?: NodeJS.ProcessEnv, options?: { e2e?: boolean }): NodeJS.ProcessEnv;
+  webBuildInvocation(options?: {
+    e2e?: boolean;
+    env?: NodeJS.ProcessEnv;
+  }): { command: string; args: string[]; options: { env: NodeJS.ProcessEnv } };
   run(command: string, commandArgs: string[], options?: CommandOptions): void;
 }
 
@@ -346,6 +354,7 @@ describe('validateLocalAndroidEnv：仅允许 OAuth Client ID 覆盖键', () => 
   it.each([
     'VITE_GIT_API_BASE_GITHUB',
     'VITE_GIT_API_BASE_GITEE',
+    'VITE_LANSTOCK_E2E',
     'VITE_LANSTOCK_DEVICE',
     'VITE_LANSTOCK_GIT_API_BASE_GITHUB',
     'VITE_GITHUB_OAUTH_CLIENT_SECRET',
@@ -413,7 +422,7 @@ describe('assertSafeLocalAndroidEnv：只使用临时文件，不触碰真实 .e
     expect(() => buildAndroid.assertSafeLocalAndroidEnv(file)).not.toThrow();
   });
 
-  it.each(['VITE_GIT_API_BASE_GITHUB', 'VITE_GIT_API_BASE_GITEE', 'VITE_LANSTOCK_DEVICE'])(
+  it.each(['VITE_GIT_API_BASE_GITHUB', 'VITE_GIT_API_BASE_GITEE', 'VITE_LANSTOCK_E2E', 'VITE_LANSTOCK_DEVICE'])(
     '含 %s 时抛错，错误信息只含允许键名与被拒绝的键名，不回显值',
     async (key) => {
       const dir = await makeTempDir('env-reject-key');
@@ -524,7 +533,7 @@ describe('assertReleaseHardening：正式构建前的安全加固断言（临时
     expect(() => buildAndroid.assertReleaseHardening(fixtures)).toThrowError(/明文流量/);
   });
 
-  it.each(['VITE_GIT_API_BASE_GITHUB', 'VITE_GIT_API_BASE_GITEE', 'VITE_LANSTOCK_DEVICE'])(
+  it.each(['VITE_GIT_API_BASE_GITHUB', 'VITE_GIT_API_BASE_GITEE', 'VITE_LANSTOCK_E2E', 'VITE_LANSTOCK_DEVICE'])(
     '拒绝含 %s 的临时环境文件，错误信息不回显值',
     async (key) => {
       const dir = await makeTempDir('hardening-env');
@@ -560,6 +569,100 @@ describe('assertReleaseHardening：正式构建前的安全加固断言（临时
     expect(() => buildAndroid.assertReleaseHardening({ ...debugFixtures, checkLocalEnv: false })).toThrowError(
       /WebView 调试/
     );
+  });
+});
+
+describe('Android 构建环境：正式构建不可能启用 Git 基址覆盖（N14）', () => {
+  const FAKE_GITHUB = 'https://git-override.example.invalid';
+  const FAKE_GITEE = 'https://gitee-override.example.invalid';
+  const FAKE_GITLAB = 'https://gitlab-override.example.invalid';
+  const OVERRIDE_KEYS = ['VITE_GIT_API_BASE_GITHUB', 'VITE_GIT_API_BASE_GITEE', 'VITE_GIT_API_BASE_GITLAB'];
+
+  function pollutedEnv(): NodeJS.ProcessEnv {
+    return {
+      PATH: process.env.PATH,
+      VITE_LANSTOCK_E2E: 'true',
+      VITE_GIT_API_BASE_GITHUB: FAKE_GITHUB,
+      VITE_GIT_API_BASE_GITEE: FAKE_GITEE,
+      VITE_GIT_API_BASE_GITLAB: FAKE_GITLAB,
+      VITE_TARGET: 'android',
+      UNRELATED: 'keep-me'
+    };
+  }
+
+  it('导出的键名与桥接约定一致', () => {
+    expect(buildAndroid.E2E_BUILD_FLAG_KEY).toBe('VITE_LANSTOCK_E2E');
+    expect(buildAndroid.E2E_GIT_BASE_URL).toBe('http://127.0.0.1:19555');
+    expect(buildAndroid.GIT_BASE_OVERRIDE_ENV_KEYS).toEqual(OVERRIDE_KEYS);
+  });
+
+  it('正式构建：显式置空联调标志与全部 Git 基址覆盖，即使外层进程环境已污染', () => {
+    const base = pollutedEnv();
+    const env = buildAndroid.buildWebEnv(base, { e2e: false });
+    expect(env.VITE_LANSTOCK_E2E).toBe('');
+    for (const key of OVERRIDE_KEYS) expect(env[key]).toBe('');
+    expect(env.VITE_TARGET).toBe('android');
+    expect(env.UNRELATED).toBe('keep-me');
+    // 不修改调用方传入的环境对象。
+    expect(base.VITE_LANSTOCK_E2E).toBe('true');
+    expect(base.VITE_GIT_API_BASE_GITHUB).toBe(FAKE_GITHUB);
+  });
+
+  it('默认参数即正式构建：buildWebEnv() 读取 process.env 时同样清除覆盖，且不修改真实 process.env', () => {
+    const before = { ...process.env };
+    const env = buildAndroid.buildWebEnv();
+    expect(env.VITE_LANSTOCK_E2E).toBe('');
+    for (const key of OVERRIDE_KEYS) expect(env[key]).toBe('');
+    expect(process.env).toEqual(before);
+  });
+
+  it('联调构建：只开启联调标志与本地 GitHub 模拟地址，其余平台覆盖被清空', () => {
+    const env = buildAndroid.buildWebEnv(pollutedEnv(), { e2e: true });
+    expect(env.VITE_LANSTOCK_E2E).toBe('true');
+    expect(env.VITE_GIT_API_BASE_GITHUB).toBe('http://127.0.0.1:19555');
+    expect(env.VITE_GIT_API_BASE_GITEE).toBe('');
+    expect(env.VITE_GIT_API_BASE_GITLAB).toBe('');
+    expect(env.UNRELATED).toBe('keep-me');
+  });
+
+  it('webBuildInvocation：正式构建交给 Vite 的环境不含任何覆盖地址，联调构建才带联调标志', () => {
+    const release = buildAndroid.webBuildInvocation({ e2e: false, env: pollutedEnv() });
+    expect(release.command).toBe(process.execPath);
+    expect(release.args).toEqual(expect.arrayContaining(['build', '--mode', 'android', '--outDir', 'dist-android', '--emptyOutDir']));
+    expect(release.args[0]).toMatch(/vite[\\/]bin[\\/]vite\.js$/);
+    expect(release.options.env.VITE_LANSTOCK_E2E).toBe('');
+    for (const key of OVERRIDE_KEYS) expect(release.options.env[key]).toBe('');
+    expect(JSON.stringify(release.options.env)).not.toContain('override.example.invalid');
+    expect(JSON.stringify(release.options.env)).not.toContain('127.0.0.1:19555');
+
+    const e2e = buildAndroid.webBuildInvocation({ e2e: true, env: pollutedEnv() });
+    expect(e2e.options.env.VITE_LANSTOCK_E2E).toBe('true');
+    expect(e2e.options.env.VITE_GIT_API_BASE_GITHUB).toBe('http://127.0.0.1:19555');
+    expect(e2e.options.env.VITE_GIT_API_BASE_GITEE).toBe('');
+    expect(e2e.options.env.VITE_GIT_API_BASE_GITLAB).toBe('');
+    expect(JSON.stringify(e2e.options.env)).not.toContain('override.example.invalid');
+  });
+
+  it('主流程接线：Vite 构建使用 webBuildInvocation（携带正式/联调环境），不再直接调用裸 Vite', () => {
+    const source = fs.readFileSync(new URL('../../scripts/build-android.mjs', import.meta.url), 'utf8');
+    expect(source).toContain('const viteBuild = webBuildInvocation({ e2e: isE2e });');
+    expect(source).toContain('run(viteBuild.command, viteBuild.args, viteBuild.options);');
+    expect(source).not.toContain("run(process.execPath, [VITE_CLI, 'build'");
+  });
+
+  it('桥接读取覆盖前必须检查联调标志，正式构建的 Git 基址只来自官方默认值', () => {
+    const source = fs.readFileSync(new URL('../../src/lib/native/android-bridge.ts', import.meta.url), 'utf8');
+    expect(source).toContain("if (e2eFlag !== 'true') return {};");
+    expect(source).toContain('import.meta.env.VITE_LANSTOCK_E2E,');
+    expect(source).toContain('import.meta.env.VITE_GIT_API_BASE_GITHUB,');
+  });
+
+  it('verify-release：Android 包校验拒绝联调开关与 Git 基址覆盖残留，并要求官方基址', () => {
+    const source = fs.readFileSync(new URL('../../scripts/verify-release.mjs', import.meta.url), 'utf8');
+    expect(source).toContain("['VITE_LANSTOCK_E2E', '联调构建开关']");
+    expect(source).toContain("['VITE_GIT_API_BASE_', 'Git API 基址覆盖配置']");
+    expect(source).toContain("['localhost:19555', '联调测试地址']");
+    expect(source).toContain("bridgeText.includes('https://api.github.com')");
   });
 });
 

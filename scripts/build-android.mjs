@@ -9,6 +9,8 @@
  *   不出现在命令行参数、日志或异常信息中。
  *   `.env.android.local` 可保留 OAuth Client ID 覆盖（VITE_GITHUB_OAUTH_CLIENT_ID /
  *   VITE_GITLAB_OAUTH_CLIENT_ID）；包含联调测试覆盖键（如 VITE_GIT_API_BASE_*）时拒绝正式构建。
+ *   正式构建还会把 VITE_LANSTOCK_E2E 与全部 VITE_GIT_API_BASE_* 显式置空后交给 Vite（进程环境优先于
+ *   .env / .env.local / .env.android 等文件），桥接只在联调标志严格为 'true' 时才读取 Git 基址覆盖。
  *
  * 跨端联调模式（仅用于自动化测试，产物不进入 release/）：
  *   node scripts/build-android.mjs --e2e
@@ -39,6 +41,15 @@ const E2E_APPLICATION_ID = 'cn.lanstock.app.e2e';
 const E2E_GRADLE_PROPERTY = 'lanstockE2e';
 /** 正式构建的 .env.android.local 仅允许这些 OAuth 公开 Client ID 覆盖键。 */
 const SAFE_LOCAL_ANDROID_ENV_KEYS = new Set(['VITE_GITHUB_OAUTH_CLIENT_ID', 'VITE_GITLAB_OAUTH_CLIENT_ID']);
+/** Git API 基址覆盖键：仅 Android 联调构建（--e2e）允许生效，正式构建一律显式置空。 */
+export const GIT_BASE_OVERRIDE_ENV_KEYS = [
+  'VITE_GIT_API_BASE_GITHUB',
+  'VITE_GIT_API_BASE_GITEE',
+  'VITE_GIT_API_BASE_GITLAB'
+];
+/** 联调构建标志：桥接仅在严格等于 'true' 时读取 Git 基址覆盖；正式构建显式置空。 */
+export const E2E_BUILD_FLAG_KEY = 'VITE_LANSTOCK_E2E';
+export const E2E_GIT_BASE_URL = 'http://127.0.0.1:19555';
 // keytool 支持 storepass/keypass 以及 importkeystore 的 src*/dest* 变体；
 // 这些参数的值可能是明文口令、口令文件路径或环境变量名，日志中都只显示 ***。
 const SECRET_FLAG_PATTERN = /^--?(?:(?:src|dest)?(?:store|key)pass)(?::(?:env|file|value))?$/i;
@@ -270,6 +281,34 @@ export function assertReleaseHardening(options = {}) {
   if (checkLocalEnv) assertSafeLocalAndroidEnv(envLocal);
 }
 
+/**
+ * 计算交给 Vite 的子进程环境。
+ *
+ * 正式构建必须把这些键显式设为空字符串（而不是删除）：Vite 的 loadEnv 中进程环境优先于
+ * .env / .env.local / .env.android / .env.android.local。置空后，即使这些文件或外层进程环境里
+ * 残留 VITE_GIT_API_BASE_* / VITE_LANSTOCK_E2E，Vite 静态替换进桥接的也只有空字符串，覆盖不会生效。
+ * 联调构建仅开启联调标志与本地 GitHub 模拟地址，其余平台覆盖同样置空。
+ */
+export function buildWebEnv(baseEnv = process.env, options = {}) {
+  const e2e = options.e2e === true;
+  const env = { ...baseEnv };
+  for (const key of GIT_BASE_OVERRIDE_ENV_KEYS) env[key] = '';
+  env[E2E_BUILD_FLAG_KEY] = e2e ? 'true' : '';
+  if (e2e) env.VITE_GIT_API_BASE_GITHUB = E2E_GIT_BASE_URL;
+  return env;
+}
+
+/** 生成 Android Web 资源构建（Vite）的命令与环境；正式构建与联调构建只在环境上有差别。 */
+export function webBuildInvocation(options = {}) {
+  const e2e = options.e2e === true;
+  const baseEnv = options.env ?? process.env;
+  return {
+    command: process.execPath,
+    args: [VITE_CLI, 'build', '--mode', 'android', '--outDir', 'dist-android', '--emptyOutDir'],
+    options: { env: buildWebEnv(baseEnv, { e2e }) }
+  };
+}
+
 async function main() {
   if (!fs.existsSync(ANDROID_DIR)) throw new Error('缺少 android/ 工程，请先运行 pnpm exec cap add android。');
   assertReleaseHardening({ checkLocalEnv: !isE2e });
@@ -305,7 +344,8 @@ async function main() {
 
     if (!skipWeb) {
       run(process.execPath, [path.join(ROOT, 'scripts', 'generate-android-assets.mjs')]);
-      run(process.execPath, [VITE_CLI, 'build', '--mode', 'android', '--outDir', 'dist-android', '--emptyOutDir']);
+      const viteBuild = webBuildInvocation({ e2e: isE2e });
+      run(viteBuild.command, viteBuild.args, viteBuild.options);
     }
     run(process.execPath, [CAP_CLI, 'sync', 'android']);
     if (!skipGradle) runGradle();

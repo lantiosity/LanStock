@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import type { HttpOptions, HttpResponse } from '@capacitor/core';
 import type { LcscProduct } from '@shared/contracts';
 import { APP_VERSION } from '@shared/version';
-import { createAndroidBridge, downloadApkViaPlugin } from '@/lib/native/android-bridge';
+import {
+  createAndroidBridge,
+  downloadApkViaPlugin,
+  installAndroidBridge,
+  resolveGitBaseUrls
+} from '@/lib/native/android-bridge';
 import { createCapacitorFetch } from '@/lib/native/native-http';
 
 function nativeResponse(
@@ -964,6 +969,102 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
     const health = await bridge.handle('https://localhost/api/health');
     expect(health?.status).toBe(200);
     await expect(health!.json()).resolves.toMatchObject({ ok: true, version: APP_VERSION });
+  });
+});
+
+describe('Android 原生 API 桥接：Git 基址覆盖仅限联调构建（N14）', () => {
+  const GITHUB_OVERRIDE = 'http://127.0.0.1:19555';
+  const GITEE_OVERRIDE = 'https://gitee-override.example.invalid';
+  const GITLAB_OVERRIDE = 'https://gitlab-override.example.invalid';
+
+  it('联调标志严格为 true 时才启用 Git 基址覆盖', () => {
+    expect(resolveGitBaseUrls('true', GITHUB_OVERRIDE, GITEE_OVERRIDE, GITLAB_OVERRIDE)).toEqual({
+      github: GITHUB_OVERRIDE,
+      gitee: GITEE_OVERRIDE,
+      gitlab: GITLAB_OVERRIDE
+    });
+  });
+
+  it.each([
+    ['没有联调标志', undefined],
+    ['联调标志为空字符串（正式构建显式置空）', ''],
+    ['联调标志为 1', '1'],
+    ['联调标志为 TRUE', 'TRUE'],
+    ['联调标志带空白', ' true ']
+  ])('非联调构建（%s）忽略全部覆盖地址，返回空覆盖', (_label, flag) => {
+    expect(
+      resolveGitBaseUrls(flag, 'https://evil.example.invalid', 'https://evil.example.invalid', 'https://evil.example.invalid')
+    ).toEqual({});
+  });
+
+  it('联调标志为 true 但未配置地址时不产生覆盖项', () => {
+    expect(resolveGitBaseUrls('true')).toEqual({});
+  });
+
+  it('installAndroidBridge：正式构建残留覆盖环境变量时，Git 请求仍发往官方 api.github.com', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'https://api.github.com/user') {
+        return nativeResponse(200, { login: 'release-user', html_url: 'https://github.com/release-user' });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const globalScope = globalThis as unknown as { window?: unknown };
+    const originalWindow = globalScope.window;
+    globalScope.window = {
+      fetch: vi.fn(async () => new Response('{}', { status: 404 })),
+      location: { origin: 'https://localhost' }
+    };
+    try {
+      vi.stubEnv('VITE_LANSTOCK_E2E', '');
+      vi.stubEnv('VITE_GIT_API_BASE_GITHUB', 'https://evil.example.invalid');
+      installAndroidBridge({ http });
+      const installedFetch = (globalScope.window as { fetch: (input: string, init?: RequestInit) => Promise<Response> })
+        .fetch;
+      const response = await installedFetch(
+        'https://localhost/api/git/verify',
+        jsonRequest('/api/git/verify', { provider: 'github', token: 'ghp_valid_token_123456' })[1]
+      );
+      expect(response.status).toBe(200);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe('https://api.github.com/user');
+    } finally {
+      vi.unstubAllEnvs();
+      if (originalWindow === undefined) delete globalScope.window;
+      else globalScope.window = originalWindow;
+    }
+  });
+
+  it('installAndroidBridge：联调构建（VITE_LANSTOCK_E2E=true）才把 Git 请求指向本地模拟上游', async () => {
+    const { http, calls } = makeHttp((options) => {
+      if (options.url === 'http://127.0.0.1:19555/user') {
+        return nativeResponse(200, { login: 'e2e-user', html_url: 'https://github.com/e2e-user' });
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const globalScope = globalThis as unknown as { window?: unknown };
+    const originalWindow = globalScope.window;
+    globalScope.window = {
+      fetch: vi.fn(async () => new Response('{}', { status: 404 })),
+      location: { origin: 'https://localhost' }
+    };
+    try {
+      vi.stubEnv('VITE_LANSTOCK_E2E', 'true');
+      vi.stubEnv('VITE_GIT_API_BASE_GITHUB', 'http://127.0.0.1:19555');
+      installAndroidBridge({ http });
+      const installedFetch = (globalScope.window as { fetch: (input: string, init?: RequestInit) => Promise<Response> })
+        .fetch;
+      const response = await installedFetch(
+        'https://localhost/api/git/verify',
+        jsonRequest('/api/git/verify', { provider: 'github', token: 'ghp_valid_token_123456' })[1]
+      );
+      expect(response.status).toBe(200);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe('http://127.0.0.1:19555/user');
+    } finally {
+      vi.unstubAllEnvs();
+      if (originalWindow === undefined) delete globalScope.window;
+      else globalScope.window = originalWindow;
+    }
   });
 });
 

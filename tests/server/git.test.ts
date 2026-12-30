@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   GitServiceError,
@@ -75,6 +76,12 @@ function formBody(call: RecordedCall): URLSearchParams {
 
 function base64(text: string): string {
   return Buffer.from(text, 'utf8').toString('base64');
+}
+
+/** 与 GitHub Contents API 的文件 sha 一致：git blob 对象的 SHA-1。 */
+function gitBlobSha(content: string): string {
+  const bytes = Buffer.from(content, 'utf8');
+  return crypto.createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 }
 
 /** 模拟站点返回的 base64 内容：每 20 个字符插入换行。 */
@@ -164,7 +171,7 @@ describe('GitHub provider', () => {
     expect(call.method).toBe('GET');
     expect(call.url).toBe('https://api.github.com/user');
     expect(call.body).toBeUndefined();
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(call.headers['authorization']).toBe(`Bearer ${GH_TOKEN}`);
     expect(call.headers['accept']).toBe('application/vnd.github+json');
     expect(call.headers['x-github-api-version']).toBe('2022-11-28');
@@ -204,7 +211,7 @@ describe('GitHub provider', () => {
     expect(call.headers['authorization']).toBe(`Bearer ${GH_TOKEN}`);
     expect(call.headers['accept']).toBe('application/vnd.github+json');
     expect(call.headers['x-github-api-version']).toBe('2022-11-28');
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(parseJsonBody(call)).toEqual({
       name: 'lanstock-data',
       description: 'LanStock 同步仓库',
@@ -389,7 +396,8 @@ describe('GitHub provider', () => {
       file: { exists: true, content: largeText, version: 'large-file-sha', revision: 'large-file-sha' }
     });
     expect(JSON.parse(result.file.content ?? '')).toEqual(JSON.parse(largeText));
-    expect(calls).toHaveLength(2);
+    // 非 40 位 git blob sha（模拟端）无法用正文哈希校验：raw 之后需再取一次元数据确认版本未变。
+    expect(calls).toHaveLength(3);
     expect(calls[0].method).toBe('GET');
     expect(calls[0].headers['accept']).toBe('application/vnd.github+json');
     expect(calls[1].method).toBe('GET');
@@ -398,6 +406,9 @@ describe('GitHub provider', () => {
     expect(calls[1].headers['authorization']).toBe(`Bearer ${GH_TOKEN}`);
     expect(calls[1].headers['x-github-api-version']).toBe('2022-11-28');
     expect(calls[1].body).toBeUndefined();
+    expect(calls[2].method).toBe('GET');
+    expect(calls[2].url).toBe(calls[0].url);
+    expect(calls[2].headers['accept']).toBe('application/vnd.github.object+json');
   });
 
   it.each([
@@ -429,8 +440,10 @@ describe('GitHub provider', () => {
     expect(result).toEqual({
       file: { exists: true, content: largeText, version: 'object-sha', revision: 'object-sha' }
     });
+    // 首次 JSON 被拒且版本未知：先取读取前版本（object），再读 raw，最后取读取后版本确认前后一致。
     expect(calls.map((call) => call.headers['accept'])).toEqual([
       'application/vnd.github+json',
+      'application/vnd.github.object+json',
       'application/vnd.github.raw+json',
       'application/vnd.github.object+json'
     ]);
@@ -439,7 +452,7 @@ describe('GitHub provider', () => {
     expect(calls.every((call) => call.headers['authorization'] === `Bearer ${GH_TOKEN}`)).toBe(true);
   });
 
-  it('getFile：raw 回退成功但 object 元数据补取失败时仍返回正文（version / revision 为 null）', async () => {
+  it('getFile：无法取得版本元数据时拒绝读取正文（502 UPSTREAM），不返回没有版本的正文', async () => {
     const largeText = '{"schemaVersion":1}';
     const { git, calls } = gitWith((call) => {
       const accept = call.headers['accept'];
@@ -452,10 +465,18 @@ describe('GitHub provider', () => {
       return jsonResponse({ message: 'File is too large for JSON response' }, 403);
     });
 
-    const result = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+    const error = await catchGitError(() =>
+      git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' })
+    );
 
-    expect(result).toEqual({ file: { exists: true, content: largeText, version: null, revision: null } });
-    expect(calls).toHaveLength(3);
+    expect(error).toBeInstanceOf(GitServiceError);
+    expect(error.status).toBe(502);
+    expect(error.code).toBe('UPSTREAM');
+    // 拿不到版本就不读取正文：避免返回没有版本、后续 putFile 会无条件覆盖远端的正文。
+    expect(calls.map((call) => call.headers['accept'])).toEqual([
+      'application/vnd.github+json',
+      'application/vnd.github.object+json'
+    ]);
   });
 
   it.each([
@@ -466,11 +487,22 @@ describe('GitHub provider', () => {
     'getFile：JSON 403 后 raw 回退失败（上游 %s）映射为 %s %s，且不泄露令牌',
     async (upstream, status, code) => {
       const detail = `raw rejected token=${GH_TOKEN}&x=1 (Bearer ${GH_TOKEN})`;
-      const { git, calls } = gitWith((call) =>
-        call.headers['accept'] === 'application/vnd.github.raw+json'
-          ? jsonResponse({ message: detail }, upstream)
-          : jsonResponse({ message: 'File is too large for JSON response' }, 403)
-      );
+      const { git, calls } = gitWith((call) => {
+        const accept = call.headers['accept'];
+        if (accept === 'application/vnd.github.raw+json') return jsonResponse({ message: detail }, upstream);
+        if (accept === 'application/vnd.github.object+json') {
+          return jsonResponse({
+            type: 'file',
+            name: 'sync.json',
+            path: 'lanstock/sync.json',
+            sha: 'large-file-sha',
+            size: 1_500_000,
+            encoding: 'none',
+            content: ''
+          });
+        }
+        return jsonResponse({ message: 'File is too large for JSON response' }, 403);
+      });
 
       const error = await catchGitError(() =>
         git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' })
@@ -486,6 +518,7 @@ describe('GitHub provider', () => {
       expect(JSON.stringify(error)).not.toContain(GH_TOKEN);
       expect(calls.map((call) => call.headers['accept'])).toEqual([
         'application/vnd.github+json',
+        'application/vnd.github.object+json',
         'application/vnd.github.raw+json'
       ]);
     }
@@ -603,13 +636,156 @@ describe('GitHub provider', () => {
     });
 
     expect(put).toEqual({ version: 'next-sha', revision: 'next-sha', commit: 'commit-sha' });
-    expect(calls).toHaveLength(3);
-    expect(calls[2].method).toBe('PUT');
-    expect(parseJsonBody(calls[2])).toMatchObject({
+    // 读取阶段：JSON 信封 → raw → 读取后元数据确认版本未变；随后才是 PUT。
+    expect(calls).toHaveLength(4);
+    expect(calls[2].headers['accept']).toBe('application/vnd.github.object+json');
+    expect(calls[3].method).toBe('PUT');
+    expect(parseJsonBody(calls[3])).toMatchObject({
       message: 'sync: update large file',
       content: UPLOAD_B64,
       branch: 'main',
       sha: 'large-file-sha'
+    });
+  });
+
+  describe('N12：GitHub 正文与版本一致性（受控模拟端，不访问真实网络）', () => {
+    const contentA = '{"schemaVersion":1,"items":[{"id":"a","name":"10kΩ 电阻"}]}';
+    const contentB = '{"schemaVersion":1,"items":[{"id":"a","name":"10kΩ 电阻"},{"id":"b","name":"新增物料"}]}';
+    const shaA = gitBlobSha(contentA);
+    const shaB = gitBlobSha(contentB);
+    const JSON_ACCEPT = 'application/vnd.github+json';
+    const RAW_ACCEPT = 'application/vnd.github.raw+json';
+    const OBJECT_ACCEPT = 'application/vnd.github.object+json';
+
+    function objectEnvelope(sha: string) {
+      return {
+        type: 'file',
+        name: 'sync.json',
+        path: 'lanstock/sync.json',
+        sha,
+        size: 1_500_000,
+        encoding: 'none',
+        content: ''
+      };
+    }
+
+    it('首次 415、元数据读取后远端插入 B：A 正文不会被配上 B 版本，重读后返回 B 正文与 B 版本', async () => {
+      let remote = contentA;
+      let objectCalls = 0;
+      const { git, calls } = gitWith((call) => {
+        const accept = call.headers['accept'];
+        if (accept === RAW_ACCEPT) {
+          return textResponse(remote, 200, 'application/vnd.github.raw+json; charset=utf-8');
+        }
+        if (accept === OBJECT_ACCEPT) {
+          objectCalls += 1;
+          const sha = gitBlobSha(remote);
+          // 元数据响应发出后、raw 请求前，另一设备把远端从 A 更新为 B。
+          if (objectCalls === 1) remote = contentB;
+          return jsonResponse(objectEnvelope(sha));
+        }
+        return jsonResponse({ message: 'Unsupported media type' }, 415);
+      });
+
+      const result = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+
+      // 第一次读取拿到的 raw 正文是 B，而读取前版本是 A：校验不一致后丢弃并重读，最终返回 B 与 B 的版本。
+      expect(result.file).toEqual({ exists: true, content: contentB, version: shaB, revision: shaB });
+      expect(result.file.content).not.toBe(contentA);
+      expect(calls.map((call) => call.headers['accept'])).toEqual([
+        JSON_ACCEPT,
+        OBJECT_ACCEPT,
+        RAW_ACCEPT,
+        JSON_ACCEPT,
+        OBJECT_ACCEPT,
+        RAW_ACCEPT
+      ]);
+    });
+
+    it('首次 415、raw 正文返回后远端插入 B：旧正文只带旧版本，putFile 被远端以冲突拒绝，B 不被覆盖', async () => {
+      let remote = contentA;
+      let rawCalls = 0;
+      const { git, calls } = gitWith((call) => {
+        const accept = call.headers['accept'];
+        if (call.method === 'PUT') {
+          const body = parseJsonBody(call);
+          if (body.sha !== gitBlobSha(remote)) {
+            return jsonResponse(
+              { message: `sync.json is at ${gitBlobSha(remote)} but expected ${String(body.sha)}` },
+              409
+            );
+          }
+          remote = Buffer.from(String(body.content), 'base64').toString('utf8');
+          return jsonResponse({ content: { sha: gitBlobSha(remote) }, commit: { sha: 'commit-after-put' } });
+        }
+        if (accept === RAW_ACCEPT) {
+          rawCalls += 1;
+          const body = remote;
+          // raw 响应发出后、元数据请求前，另一设备把远端从 A 更新为 B（审阅 N12 的原始时序）。
+          if (rawCalls === 1) remote = contentB;
+          return textResponse(body, 200, 'application/vnd.github.raw+json; charset=utf-8');
+        }
+        if (accept === OBJECT_ACCEPT) {
+          return jsonResponse(objectEnvelope(gitBlobSha(remote)));
+        }
+        return jsonResponse({ message: 'Unsupported media type' }, 415);
+      });
+
+      const read = await git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' });
+
+      // 读到的 A 正文与读取前版本 A 一致，可以安全返回；绝不能把远端已经变成的 B 版本配给 A 正文。
+      expect(read.file).toEqual({ exists: true, content: contentA, version: shaA, revision: shaA });
+      expect(read.file.version).not.toBe(shaB);
+
+      const error = await catchGitError(() =>
+        git.putFile({
+          provider: 'github',
+          token: GH_TOKEN,
+          repo: ghRepo,
+          path: 'lanstock/sync.json',
+          message: 'sync: stale write attempt',
+          contentBase64: base64(contentA),
+          version: read.file.version,
+          revision: read.file.revision
+        })
+      );
+      expect(error.status).toBe(409);
+      expect(error.code).toBe('CONFLICT');
+      expect(remote).toBe(contentB);
+      expect(calls.some((call) => call.method === 'PUT')).toBe(true);
+    });
+
+    it('远端版本已是 B 但 raw 持续返回旧正文 A：重试后返回 409 CONFLICT，不返回未校验的正文', async () => {
+      const { git, calls } = gitWith((call) => {
+        const accept = call.headers['accept'];
+        if (accept === RAW_ACCEPT) {
+          return textResponse(contentA, 200, 'application/vnd.github.raw+json; charset=utf-8');
+        }
+        if (accept === OBJECT_ACCEPT) {
+          return jsonResponse(objectEnvelope(shaB));
+        }
+        return jsonResponse({ message: 'Unsupported media type' }, 415);
+      });
+
+      const error = await catchGitError(() =>
+        git.getFile({ provider: 'github', token: GH_TOKEN, repo: ghRepo, path: 'lanstock/sync.json' })
+      );
+
+      expect(error).toBeInstanceOf(GitServiceError);
+      expect(error.status).toBe(409);
+      expect(error.code).toBe('CONFLICT');
+      expect(error.message).toContain('读取期间发生变化');
+      expect(calls.map((call) => call.headers['accept'])).toEqual([
+        JSON_ACCEPT,
+        OBJECT_ACCEPT,
+        RAW_ACCEPT,
+        JSON_ACCEPT,
+        OBJECT_ACCEPT,
+        RAW_ACCEPT,
+        JSON_ACCEPT,
+        OBJECT_ACCEPT,
+        RAW_ACCEPT
+      ]);
     });
   });
 
@@ -784,7 +960,7 @@ describe('Gitee provider', () => {
     expect(call.url).toBe(`https://gitee.com/api/v5/user?access_token=${encodeURIComponent(token)}`);
     expect(call.url).toContain('access_token=gitee_tok%2Ben%2F%3D');
     expect(new URL(call.url).searchParams.get('access_token')).toBe(token);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(call.headers['accept']).toBe('application/json');
     expect(call.headers['authorization']).toBeUndefined();
     expect(call.body).toBeUndefined();
@@ -814,7 +990,7 @@ describe('Gitee provider', () => {
     expect(call.url).toBe('https://gitee.com/api/v5/user/repos');
     expect(call.url).not.toContain(GITEE_TOKEN);
     expect(call.headers['content-type']).toBe('application/x-www-form-urlencoded');
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(call.headers['accept']).toBe('application/json');
     expect(call.headers['authorization']).toBeUndefined();
     const form = formBody(call);
@@ -883,7 +1059,7 @@ describe('Gitee provider', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe('GET');
     expect(calls[0].url).toBe(`https://gitee.com/api/v5/repos/ns-owner/lanstock-data?access_token=${GITEE_TOKEN}`);
-    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(calls[0].body).toBeUndefined();
     expect(result.repo).toEqual({
       provider: 'gitee',
@@ -926,7 +1102,7 @@ describe('Gitee provider', () => {
     expect(calls[0].url).toBe(
       `https://gitee.com/api/v5/repos/gitee-user/lanstock-data/contents/lanstock/sync%20%E6%95%B0%E6%8D%AE.json?access_token=${GITEE_TOKEN}&ref=master`
     );
-    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(calls[0].body).toBeUndefined();
   });
 
@@ -956,7 +1132,7 @@ describe('Gitee provider', () => {
     expect(call.url).toBe('https://gitee.com/api/v5/repos/gitee-user/lanstock-data/contents/lanstock/sync.json');
     expect(call.url).not.toContain(GITEE_TOKEN);
     expect(call.headers['content-type']).toBe('application/x-www-form-urlencoded');
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     const form = formBody(call);
     expect([...form.keys()].sort()).toEqual(['access_token', 'branch', 'content', 'message']);
     expect(form.get('access_token')).toBe(GITEE_TOKEN);
@@ -1103,7 +1279,7 @@ describe('GitLab provider', () => {
     expect(call.method).toBe('GET');
     expect(call.url).toBe('https://gitlab.com/api/v4/user');
     expect(call.headers['private-token']).toBe(GL_TOKEN);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(call.headers['accept']).toBe('application/json');
     expect(call.headers['authorization']).toBeUndefined();
     expect(call.body).toBeUndefined();
@@ -1139,7 +1315,7 @@ describe('GitLab provider', () => {
     expect(call.url).toBe('https://gitlab.com/api/v4/projects');
     expect(call.headers['content-type']).toBe('application/json');
     expect(call.headers['private-token']).toBe(GL_TOKEN);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     expect(parseJsonBody(call)).toEqual({
       name: 'lanstock-data',
       path: 'lanstock-data',
@@ -1300,7 +1476,7 @@ describe('GitLab provider', () => {
     expect(call.url).toBe('https://gitlab.com/api/v4/projects/4242/repository/files/lanstock%2Fsync.json');
     expect(call.headers['content-type']).toBe('application/json');
     expect(call.headers['private-token']).toBe(GL_TOKEN);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.2');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-rc.3');
     const body = parseJsonBody(call);
     expect(body).toEqual({
       branch: 'main',
