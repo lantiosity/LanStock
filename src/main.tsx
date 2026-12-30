@@ -22,6 +22,7 @@ import { applyThemePreference, readThemePreference } from '@/lib/theme';
 
 const target = import.meta.env.VITE_TARGET ?? 'web';
 const isNativeShell = target === 'android' || target === 'electron';
+document.documentElement.dataset.target = target;
 // 独立桌面（自定义协议）与 Android WebView 使用 Hash 路由，避免本地资源服务器的深层路径回落差异；
 // Web / PWA 保持 BrowserRouter，不改变现有地址与 PWA 行为。
 const Router = isNativeShell ? HashRouter : BrowserRouter;

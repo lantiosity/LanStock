@@ -1,0 +1,56 @@
+/*
+ * Android WebView 性能降级：玻璃模糊和整页入场动画在移动 GPU / 软件合成下开销较高，
+ * 在原生 Android 目标中改用不透明背景与直接切换，保持同一布局与交互。
+ */
+html[data-target='android'] .topbar,
+html[data-target='android'] .mobile-nav,
+html[data-target='android'] .modal-overlay,
+html[data-target='android'] .btn-hero-ghost,
+html[data-target='android'] .about-hero-tags .badge,
+html[data-target='android'] .about-float-card > span:last-child,
+html[data-target='android'] .qr-live-badge {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-target='android'] body {
+  background-image: none;
+  background-attachment: scroll;
+}
+
+html[data-target='android'] {
+  scroll-behavior: auto;
+}
+
+html[data-target='android'] .topbar,
+html[data-target='android'] .mobile-nav {
+  background: var(--surface);
+}
+
+html[data-target='android'] .page-transition {
+  animation: none !important;
+}
+
+html[data-target='android'] .modal-overlay,
+html[data-target='android'] .modal-content,
+html[data-target='android'] .drawer-overlay,
+html[data-target='android'] .drawer-panel,
+html[data-target='android'] .mobile-more-sheet,
+html[data-target='android'] .qr-laser,
+html[data-target='android'] .live-dot,
+html[data-target='android'] .skeleton {
+  animation: none !important;
+}
+
+html[data-target='android'] .inv-card {
+  box-shadow: none;
+}
+
+html[data-target='android'] .inv-card.needs-attention {
+  background: var(--surface-hover);
+}
+
+html[data-target='android'] .inv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 156px;
+}

@@ -6,6 +6,7 @@ import { imageAssetId, type CachedImageRecord } from '@/lib/image-assets';
 import { ItemGlyph } from '@/components/ui/ItemGlyph';
 import { syncImageAsset } from '@/lib/image-sync';
 import {
+  claimImageAutoLoad,
   cacheImageRecord,
   collectLcscImageUrls,
   configureImageCacheLru,
@@ -132,6 +133,16 @@ describe('立创主图本机缓存', () => {
     expect(getImageCacheMemoryStats()).toMatchObject({ dataEntries: 1, dataBytes: 9 });
     configureImageCacheLru({ maxEntries: 100, maxBytes: 1024 });
     expect(getImageCacheMemoryStats().maxBytes).toBe(1024);
+  });
+
+  it('同一图片地址只允许自动惰性加载一次，避免 LRU 淘汰后反复重载', () => {
+    resetImageCacheMemoryForTests();
+    expect(claimImageAutoLoad(IMAGE_URL)).toBe(true);
+    expect(claimImageAutoLoad(IMAGE_URL)).toBe(false);
+    expect(claimImageAutoLoad(IMAGE_URL_B)).toBe(true);
+    // 清空进程内缓存状态后才会重新获得一次自动加载机会。
+    resetImageCacheMemoryForTests();
+    expect(claimImageAutoLoad(IMAGE_URL)).toBe(true);
   });
 
   it('hydrate 不读取非法记录；未缓存的地址不会给出本地数据（调用方回退远端）', async () => {

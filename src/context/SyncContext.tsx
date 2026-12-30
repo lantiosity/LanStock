@@ -243,7 +243,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     // 同步结束（syncing 变回 false）后需要重新评估签名并安排下一次同步（R08）。
   }, [signature, ready, syncing, syncConfig?.token, syncConfig?.autoSync, syncConfig?.repo, syncConfig?.provider, serverStorage?.enabled, syncNow]);
 
-  return <SyncContext.Provider value={{ syncing, syncNow }}>{children}</SyncContext.Provider>;
+  const contextValue = useMemo(() => ({ syncing, syncNow }), [syncing, syncNow]);
+
+  return <SyncContext.Provider value={contextValue}>{children}</SyncContext.Provider>;
 }
 
 export function useSync(): SyncContextValue {

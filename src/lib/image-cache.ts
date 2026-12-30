@@ -39,6 +39,11 @@ const metas = new Map<string, CachedImageMeta>();
 const dataEntries = new Map<string, DataEntry>();
 const listeners = new Set<() => void>();
 const inflightLoads = new Map<string, Promise<CachedImageRecord | undefined>>();
+/**
+ * 每个缓存键在当前页面会话内最多触发一次显示层的自动惰性加载。
+ * LRU 淘汰后仅剩元数据，若组件继续自动重载会「淘汰 → 通知 → 重载 → 再淘汰」持续抖动。
+ */
+const autoLoadAttempts = new Set<string>();
 let lruOptions: ImageCacheLruOptions = { ...DEFAULT_IMAGE_CACHE_LRU_OPTIONS };
 let dataBytes = 0;
 let hydratePromise: Promise<void> | null = null;
@@ -212,13 +217,13 @@ function toMeta(record: CachedImageRecord): CachedImageMeta {
 export function hydrateImageCache(db: LanStockDB = getDb()): Promise<void> {
   if (hydratePromise) return hydratePromise;
   hydratePromise = (async () => {
-    const rows = await db.images.toArray();
     let changed = false;
-    for (const row of rows) {
-      if (!validCachedRecord(row)) continue;
+    // 逐条游标校验，避免启动时把全部记录（含 Base64 dataUrl）同时载入内存造成峰值。
+    await db.images.each((row) => {
+      if (!validCachedRecord(row)) return;
       const existing = metas.get(row.url);
       const meta = toMeta(row);
-      if (existing && row.cachedAt < existing.cachedAt) continue;
+      if (existing && row.cachedAt < existing.cachedAt) return;
       const metaChanged =
         !existing ||
         existing.cachedAt !== meta.cachedAt ||
@@ -231,7 +236,7 @@ export function hydrateImageCache(db: LanStockDB = getDb()): Promise<void> {
         if (lruDelete(row.url)) changed = true;
       }
       if (metaChanged) changed = true;
-    }
+    });
     hydrated = true;
     if (changed) notify();
   })().catch((error) => {
@@ -402,6 +407,17 @@ function snapshotOf(key: string): string | null {
 }
 
 /**
+ * 申请某个主图地址的一次显示层自动惰性加载机会。
+ * 同一地址在本次页面会话内只会成功申请一次，后续可显式调用 loadCachedImageData 重新读取。
+ */
+export function claimImageAutoLoad(url: string): boolean {
+  const key = normalizeLcscImageUrl(url);
+  if (!key || autoLoadAttempts.has(key)) return false;
+  autoLoadAttempts.add(key);
+  return true;
+}
+
+/**
  * ItemGlyph 等显示组件使用的主图 Hook：
  * - 命中内存 LRU 时同步返回 dataUrl；
  * - 仅常驻元数据时异步从 IndexedDB 惰性加载，加载完成后通过订阅通知重新渲染；
@@ -418,6 +434,7 @@ export function useCachedImageData(url?: string | null): string | null {
   useEffect(() => {
     if (!key || dataUrl) return;
     if (!metas.has(key)) return;
+    if (!claimImageAutoLoad(key)) return;
     void loadCachedImageData(key).catch(() => undefined);
   }, [key, dataUrl, snapshot]);
   return dataUrl;
@@ -429,6 +446,7 @@ export function resetImageCacheMemoryForTests(): void {
   dataEntries.clear();
   listeners.clear();
   inflightLoads.clear();
+  autoLoadAttempts.clear();
   dataBytes = 0;
   lruOptions = { ...DEFAULT_IMAGE_CACHE_LRU_OPTIONS };
   hydratePromise = null;

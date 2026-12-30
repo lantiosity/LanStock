@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Archive,
@@ -49,6 +49,7 @@ import {
   type InventoryLcscEnrichmentProgress
 } from '@/lib/lcsc-inventory-enrichment';
 import { beginLcscEnrichment, preemptForForeground } from '@/lib/lcsc-enrichment-runtime';
+import { useMediaQuery } from '@/lib/use-media-query';
 
 type StatusFilter = 'all' | 'restock' | 'ok' | 'archived';
 type SortKey = InventorySortKey;
@@ -61,6 +62,9 @@ const SORT_LABELS: Record<SortKey, string> = {
   'value-desc': '估值从高到低',
   name: '按型号 A → Z'
 };
+
+/** 单次最多渲染的库存条目数：筛选仍针对全部库存，更多结果按批追加，避免长列表阻塞移动端主线程。 */
+const INVENTORY_PAGE_SIZE = 60;
 
 function matchesQuery(item: Item, query: string): boolean {
   if (!query) return true;
@@ -146,6 +150,8 @@ export default function Inventory() {
   const [lcscStopping, setLcscStopping] = useState(false);
   const lcscCancelRef = useRef<(() => void) | null>(null);
   const serverMode = Boolean(serverStorage?.enabled);
+  const compactView = useMediaQuery('(max-width: 860px)');
+  const deferredQuery = useDeferredValue(query.trim());
 
   const statusParam = searchParams.get('status') ?? 'all';
   const status: StatusFilter = ['all', 'restock', 'ok', 'archived'].includes(statusParam) ? (statusParam as StatusFilter) : 'all';
@@ -154,6 +160,13 @@ export default function Inventory() {
   const sortParam = searchParams.get('sort') ?? 'smart';
   const sort: SortKey = sortParam in SORT_LABELS ? (sortParam as SortKey) : 'smart';
   const drawerId = searchParams.get('item');
+  const filterKey = `${status}\u0000${category}\u0000${location}\u0000${deferredQuery}\u0000${sort}`;
+  const [listWindow, setListWindow] = useState({ key: filterKey, limit: INVENTORY_PAGE_SIZE });
+  // 筛选条件变化时在当次渲染就回到首批结果，不先提交一次“旧上限 + 新筛选”的大列表。
+  if (listWindow.key !== filterKey) {
+    setListWindow({ key: filterKey, limit: INVENTORY_PAGE_SIZE });
+  }
+  const visibleLimit = listWindow.key === filterKey ? listWindow.limit : INVENTORY_PAGE_SIZE;
 
   const totals = useMemo(() => inventoryTotals(items), [items]);
   const lcscSummary = useMemo(() => summarizeLcscEnrichment(items), [items]);
@@ -180,10 +193,11 @@ export default function Inventory() {
       }
       if (category !== 'all' && item.category !== category) return false;
       if (location !== 'all' && item.location !== location) return false;
-      return matchesQuery(item, query.trim());
+      return matchesQuery(item, deferredQuery);
     });
     return sortInventoryItems(list, sort, status === 'archived');
-  }, [items, status, category, location, query, sort]);
+  }, [items, status, category, location, deferredQuery, sort]);
+  const visibleItems = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
 
   const selectedVisible = useMemo(() => filtered.filter((i) => selected.has(i.id)), [filtered, selected]);
   const allVisibleSelected = filtered.length > 0 && filtered.every((i) => selected.has(i.id));
@@ -192,6 +206,7 @@ export default function Inventory() {
     () => filtered.reduce((sum, item) => sum + (item.deletedAt ? 0 : item.stock * item.unitCost), 0),
     [filtered]
   );
+  const filteredUnits = useMemo(() => filtered.reduce((sum, item) => sum + item.stock, 0), [filtered]);
 
   // 清理失效的 drawer 参数（例如物料已不存在）
   useEffect(() => {
@@ -203,29 +218,49 @@ export default function Inventory() {
   }, [drawerId, items, searchParams, setSearchParams]);
 
   const updateParam = (key: string, value: string, defaultValue = 'all') => {
-    const next = new URLSearchParams(searchParams);
-    if (!value || value === defaultValue) next.delete(key);
-    else next.set(key, value);
-    setSearchParams(next, { replace: true });
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        if (!value || value === defaultValue) next.delete(key);
+        else next.set(key, value);
+        return next;
+      },
+      { replace: true }
+    );
   };
 
   const openDrawer = (itemId: string) => {
-    const next = new URLSearchParams(searchParams);
-    next.set('item', itemId);
-    setSearchParams(next, { replace: true });
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.set('item', itemId);
+        return next;
+      },
+      { replace: true }
+    );
   };
   const closeDrawer = () => {
-    const next = new URLSearchParams(searchParams);
-    next.delete('item');
-    setSearchParams(next, { replace: true });
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete('item');
+        return next;
+      },
+      { replace: true }
+    );
   };
 
   const resetFilters = () => {
     setQuery('');
-    const next = new URLSearchParams();
-    const id = searchParams.get('item');
-    if (id) next.set('item', id);
-    setSearchParams(next, { replace: true });
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams();
+        const id = previous.get('item');
+        if (id) next.set('item', id);
+        return next;
+      },
+      { replace: true }
+    );
   };
 
   const toggleSelected = (id: string) => {
@@ -657,8 +692,9 @@ export default function Inventory() {
         <>
           <div className="inventory-result-meta">
             <span>
-              显示 <strong>{filtered.length}</strong> / {status === 'archived' ? totals.archivedCount : totals.skuCount} 条
-              {status !== 'archived' && <> · 合计 {formatNumber(filtered.reduce((s, i) => s + i.stock, 0))} 件 · 估值 {formatMoney(filteredValue)}</>}
+              显示 <strong>{visibleItems.length}</strong> / {filtered.length} 条
+              {filtered.length !== (status === 'archived' ? totals.archivedCount : totals.skuCount) && <>（共 {status === 'archived' ? totals.archivedCount : totals.skuCount} 条）</>}
+              {status !== 'archived' && <> · 合计 {formatNumber(filteredUnits)} 件 · 估值 {formatMoney(filteredValue)}</>}
             </span>
             {selected.size > 0 && (
               <button type="button" className="text-link" onClick={() => setSelected(new Set())}>
@@ -668,7 +704,71 @@ export default function Inventory() {
           </div>
 
           <div className="card inventory-table-card">
-            <div className="inventory-table-wrap">
+            {compactView ? (
+              <div className="inventory-cards">
+                {visibleItems.map((item) => {
+                  const state = itemStockState(item);
+                  return (
+                    <article
+                      key={item.id}
+                      className={cn('inv-card', item.deletedAt && 'is-archived', state !== 'ok' && !item.deletedAt && 'needs-attention')}
+                      onClick={() => openDrawer(item.id)}
+                    >
+                      <div className="inv-card-head">
+                        <span onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            aria-label={`选择 ${item.mpn}`}
+                            checked={selected.has(item.id)}
+                            onChange={() => toggleSelected(item.id)}
+                          />
+                        </span>
+                        <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="md" />
+                        <div className="inv-card-title">
+                          <strong>{item.mpn}</strong>
+                          <span>{item.lcscCode || '无编号'} · {item.brand || '未知品牌'}</span>
+                        </div>
+                        <span onClick={(e) => e.stopPropagation()}>
+                          <ItemRowMenu
+                            compact
+                            item={item}
+                            onOpen={() => openDrawer(item.id)}
+                            onPrint={() => void handlePrintOne(item)}
+                            onArchive={() => void handleArchive(item)}
+                            onRestore={() => void handleRestore(item)}
+                            onCopy={() => void handleCopyCode(item)}
+                          />
+                        </span>
+                      </div>
+                      <div className="inv-card-mid">
+                        <div>
+                          <span>当前库存</span>
+                          <strong className={cn(state === 'out' && 'is-out', state === 'low' && 'is-low')}>
+                            {formatNumber(item.stock)} <small>件</small>
+                          </strong>
+                        </div>
+                        <div>
+                          <span>安全库存</span>
+                          <strong>{item.minStock > 0 ? `${formatNumber(item.minStock)} 件` : '未设置'}</strong>
+                        </div>
+                        <div>
+                          <span>库存估值</span>
+                          <strong>{formatMoney(item.stock * item.unitCost)}</strong>
+                        </div>
+                      </div>
+                      <div className="inv-card-foot">
+                        <span className="inv-card-category" title={item.category || '其他'}>{item.category || '其他'}</span>
+                        <span className="location-chip">{item.location}</span>
+                        {item.batch && <span className="mono">{item.batch}</span>}
+                        <span className="inv-card-spacer" />
+                        <StockStatusBadge item={item} short />
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="inventory-table-wrap">
               <table className="inventory-table">
                 <thead>
                   <tr>
@@ -690,7 +790,7 @@ export default function Inventory() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.map((item) => {
+                  {visibleItems.map((item) => {
                     const state = itemStockState(item);
                     return (
                       <tr
@@ -782,70 +882,26 @@ export default function Inventory() {
                   })}
                 </tbody>
               </table>
-            </div>
+              </div>
+            )}
 
-            <div className="inventory-cards">
-              {filtered.map((item) => {
-                const state = itemStockState(item);
-                return (
-                  <article
-                    key={item.id}
-                    className={cn('inv-card', item.deletedAt && 'is-archived', state !== 'ok' && !item.deletedAt && 'needs-attention')}
-                    onClick={() => openDrawer(item.id)}
-                  >
-                    <div className="inv-card-head">
-                      <span onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          aria-label={`选择 ${item.mpn}`}
-                          checked={selected.has(item.id)}
-                          onChange={() => toggleSelected(item.id)}
-                        />
-                      </span>
-                      <ItemGlyph category={item.category} imageUrl={item.imageUrl} iconMode={item.iconMode} size="md" />
-                      <div className="inv-card-title">
-                        <strong>{item.mpn}</strong>
-                        <span>{item.lcscCode || '无编号'} · {item.brand || '未知品牌'}</span>
-                      </div>
-                      <span onClick={(e) => e.stopPropagation()}>
-                        <ItemRowMenu
-                          compact
-                          item={item}
-                          onOpen={() => openDrawer(item.id)}
-                          onPrint={() => void handlePrintOne(item)}
-                          onArchive={() => void handleArchive(item)}
-                          onRestore={() => void handleRestore(item)}
-                          onCopy={() => void handleCopyCode(item)}
-                        />
-                      </span>
-                    </div>
-                    <div className="inv-card-mid">
-                      <div>
-                        <span>当前库存</span>
-                        <strong className={cn(state === 'out' && 'is-out', state === 'low' && 'is-low')}>
-                          {formatNumber(item.stock)} <small>件</small>
-                        </strong>
-                      </div>
-                      <div>
-                        <span>安全库存</span>
-                        <strong>{item.minStock > 0 ? `${formatNumber(item.minStock)} 件` : '未设置'}</strong>
-                      </div>
-                      <div>
-                        <span>库存估值</span>
-                        <strong>{formatMoney(item.stock * item.unitCost)}</strong>
-                      </div>
-                    </div>
-                    <div className="inv-card-foot">
-                      <span className="inv-card-category" title={item.category || '其他'}>{item.category || '其他'}</span>
-                      <span className="location-chip">{item.location}</span>
-                      {item.batch && <span className="mono">{item.batch}</span>}
-                      <span className="inv-card-spacer" />
-                      <StockStatusBadge item={item} short />
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+            {filtered.length > visibleItems.length && (
+              <div className="inventory-load-more">
+                <span>已显示 {visibleItems.length} / {filtered.length} 条</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    setListWindow((current) => ({
+                      key: filterKey,
+                      limit: (current.key === filterKey ? current.limit : INVENTORY_PAGE_SIZE) + INVENTORY_PAGE_SIZE
+                    }))
+                  }
+                >
+                  加载更多（剩余 {filtered.length - visibleItems.length} 条）
+                </Button>
+              </div>
+            )}
           </div>
         </>
       )}

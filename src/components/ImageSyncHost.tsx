@@ -60,6 +60,9 @@ async function sleepInterruptible(ms: number, shouldStop: () => boolean): Promis
 
 type FailedImageState = { attempts: number; retryAt: number; kind: ImageSyncFailureKind };
 
+/** Android WebView 上放宽本机下载 / 团队上传的间隔，给滚动和页签切换让出主线程。 */
+const ANDROID_LOCAL_IMAGE_SYNC_INTERVAL_MS = 240;
+
 /**
  * 空闲主图同步器：
  * 1. 启动时仅把 IndexedDB 中缓存的主图元数据载入内存，dataUrl 由 ItemGlyph / 上传逻辑按需惰性读取；
@@ -77,6 +80,9 @@ export function ImageSyncHost() {
   const [cacheReady, setCacheReady] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine !== false);
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+  );
   const failedRef = useRef(new Map<string, FailedImageState>());
   const batchPausedUntilRef = useRef(0);
   const authBackoffUntilRef = useRef(0);
@@ -153,6 +159,13 @@ export function ImageSyncHost() {
   }, []);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => setPageVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  useEffect(() => {
     // 切换同步仓库或团队服务器后，重新尝试此前失败的主图。
     failedRef.current.clear();
     rateLimitStopsRef.current = 0;
@@ -165,11 +178,16 @@ export function ImageSyncHost() {
   }, [binding]);
 
   useEffect(() => {
-    if (!ready || !cacheReady || blocked || !online || urls.length === 0) return;
+    if (!ready || !cacheReady || blocked || !online || !pageVisible || urls.length === 0) return;
     const passToken = ++passTokenRef.current;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const shouldStop = () => cancelled || passTokenRef.current !== passToken || blockedRef.current || !onlineRef.current;
+    const shouldStop = () =>
+      cancelled ||
+      passTokenRef.current !== passToken ||
+      blockedRef.current ||
+      !onlineRef.current ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden');
     const known = new Set(urls);
     for (const url of failedRef.current.keys()) {
       if (!known.has(url)) failedRef.current.delete(url);
@@ -214,6 +232,10 @@ export function ImageSyncHost() {
         ? IMAGE_SYNC_LOCAL_MIN_INTERVAL_MS
         : imageSyncIntervalMs(effectiveBinding);
       const throttledGit = !localOnly && isGitImageAssetBinding(effectiveBinding);
+      const syncInterval =
+        !throttledGit && import.meta.env.VITE_TARGET === 'android'
+          ? Math.max(interval, ANDROID_LOCAL_IMAGE_SYNC_INTERVAL_MS)
+          : interval;
       let nextWakeAt: number | null = null;
 
       for (const url of urls) {
@@ -274,8 +296,8 @@ export function ImageSyncHost() {
           if (throttledGit) lastGitActivityAtRef.current = Date.now();
         }
         if (shouldStop()) return null;
-        if (!throttledGit && interval > 0) {
-          await sleepInterruptible(interval, shouldStop);
+        if (!throttledGit && syncInterval > 0) {
+          await sleepInterruptible(syncInterval, shouldStop);
           if (shouldStop()) return null;
         }
       }
@@ -324,7 +346,7 @@ export function ImageSyncHost() {
     // urls 仅在 urlsKey 变化时使用新值；不要把 items/urls 的引用变化直接作为依赖，
     // 否则数据刷新（如写入 syncedStore / cachedAt）会不断打断正在进行的队列。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, cacheReady, syncing, serverSyncing, online, binding, connection, commitIdentity, urlsKey, retryTick]);
+  }, [ready, cacheReady, syncing, serverSyncing, online, pageVisible, binding, connection, commitIdentity, urlsKey, retryTick]);
 
   return null;
 }

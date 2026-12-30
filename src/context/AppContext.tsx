@@ -1,5 +1,6 @@
 import {
   createContext,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -105,12 +106,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!cancelled) setBootError(err instanceof Error ? err.message : '本地数据库初始化失败');
       }
     })();
+    let localTimer: ReturnType<typeof setTimeout> | null = null;
+    let localQueued = false;
+    let localRefreshing = false;
+    const runLocalRefresh = () => {
+      if (cancelled) return;
+      localTimer = null;
+      localQueued = false;
+      localRefreshing = true;
+      void refresh()
+        .catch(() => undefined)
+        .finally(() => {
+          localRefreshing = false;
+          // 刷新期间又有写入时，等这一轮读取结束再合并做一次尾随刷新。
+          if (cancelled || !localQueued || localTimer !== null) return;
+          localTimer = setTimeout(runLocalRefresh, 60);
+        });
+    };
     const unsubscribe = repo.subscribe(() => {
-      void refresh().catch(() => undefined);
+      if (cancelled) return;
+      localQueued = true;
+      // 首次写入立即刷新，保持抽屉 / 表单等交互的即时反馈；批量导入 / 演示数据 / 后台补全
+      // 在短时间内连续写入时，只做一次尾随刷新，避免 Android WebView 反复重载整库与列表。
+      if (localRefreshing || localTimer !== null) return;
+      runLocalRefresh();
     });
     return () => {
       cancelled = true;
       mounted.current = false;
+      if (localTimer !== null) clearTimeout(localTimer);
       unsubscribe();
     };
   }, [refresh, bootAttempt]);
@@ -130,8 +154,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (signature === signatureRef.current) return;
         appliedSeq.current = mySeq;
         signatureRef.current = signature;
-        setData(next);
-        setRevision((r) => r + 1);
+        startTransition(() => {
+          setData(next);
+          setRevision((r) => r + 1);
+        });
       } catch {
         // 其它标签页的广播触发的刷新失败不打断当前页面；下一次写入/广播会再次尝试
       }
