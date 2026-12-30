@@ -64,6 +64,51 @@ async function seedLargeInventory(page: Page, count: number): Promise<void> {
   );
 }
 
+/** 在库存页保持打开时直接增删一条 IndexedDB 记录，并广播一次数据变化触发界面刷新。 */
+async function setInventoryItemPresent(page: Page, id: string, present: boolean): Promise<void> {
+  await page.evaluate(
+    async ({ itemId, shouldPresent }) => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('lanstock');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const helper = window as unknown as { __lanstockE2eRemovedItem?: unknown };
+      try {
+        const read = db.transaction('items', 'readonly');
+        const getRequest = read.objectStore('items').get(itemId);
+        const item = await new Promise<unknown>((resolve, reject) => {
+          getRequest.onsuccess = () => resolve(getRequest.result);
+          getRequest.onerror = () => reject(getRequest.error);
+        });
+        if (!shouldPresent) {
+          helper.__lanstockE2eRemovedItem = item;
+        }
+        const write = db.transaction('items', 'readwrite');
+        const store = write.objectStore('items');
+        if (shouldPresent) {
+          if (helper.__lanstockE2eRemovedItem !== undefined) {
+            store.put(helper.__lanstockE2eRemovedItem);
+          }
+        } else {
+          store.delete(itemId);
+        }
+        await new Promise<void>((resolve, reject) => {
+          write.oncomplete = () => resolve();
+          write.onerror = () => reject(write.error);
+          write.onabort = () => reject(write.error);
+        });
+      } finally {
+        db.close();
+      }
+      const channel = new BroadcastChannel('lanstock-data-sync');
+      channel.postMessage({ type: 'lanstock:data-changed', source: 'e2e-seed-helper', at: Date.now() });
+      channel.close();
+    },
+    { itemId: id, shouldPresent: present }
+  );
+}
+
 test.describe('库存列表分页与类目排序', () => {
   test.use({ viewport: { width: 1440, height: 1000 } });
 
@@ -130,6 +175,29 @@ test.describe('库存列表分页与类目排序', () => {
     await expect(pagination).toContainText('第 1 / 4 页 · 共 200 条');
     await expect(page.locator('.inventory-row')).toHaveCount(50);
   });
+
+  test('末页因数据减少回退后，数据恢复/新增时保持当前页而不自动跳回旧末页', async ({ page }) => {
+    test.setTimeout(120_000);
+    const total = 41;
+    await seedLargeInventory(page, total);
+    const pagination = page.locator('.inventory-pagination');
+    await expect(page.locator('.inventory-row')).toHaveCount(20);
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 2 / 3 页');
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 3 / 3 页');
+    await expect(page.locator('.inventory-row')).toHaveCount(1);
+
+    await setInventoryItemPresent(page, 'perf-item-40', false);
+    await expect(pagination).toContainText('第 2 / 2 页');
+    await expect(page.locator('.inventory-row')).toHaveCount(20);
+
+    await setInventoryItemPresent(page, 'perf-item-40', true);
+    await expect(pagination).toContainText('第 2 / 3 页');
+    await expect(page.locator('.inventory-row')).toHaveCount(20);
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 3 / 3 页');
+  });
 });
 
 test.describe('库存列表移动端分页', () => {
@@ -168,5 +236,25 @@ test.describe('库存列表移动端分页', () => {
     await expect(pagination).toContainText('第 1 / 8 页 · 共 400 条');
     await expect(page.locator('.inv-card')).toHaveCount(50);
     await expect(page.locator('.inventory-table-card')).toBeVisible();
+  });
+
+  test('移动端末页消失并恢复后保持回退后的当前页', async ({ page }) => {
+    test.setTimeout(120_000);
+    await seedLargeInventory(page, 41);
+    const pagination = page.locator('.inventory-pagination');
+    await expect(page.locator('.inv-card')).toHaveCount(20);
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 2 / 3 页');
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 3 / 3 页');
+    await expect(page.locator('.inv-card')).toHaveCount(1);
+
+    await setInventoryItemPresent(page, 'perf-item-40', false);
+    await expect(pagination).toContainText('第 2 / 2 页');
+    await expect(page.locator('.inv-card')).toHaveCount(20);
+
+    await setInventoryItemPresent(page, 'perf-item-40', true);
+    await expect(pagination).toContainText('第 2 / 3 页');
+    await expect(page.locator('.inv-card')).toHaveCount(20);
   });
 });

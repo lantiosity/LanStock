@@ -311,7 +311,7 @@ for attempt in 1..3:
 - 用户端只能通过本机代理访问平台，代理不存储任何请求数据；
 - 客户端仅接受 `private === true` 的仓库，公开仓库拒绝绑定；
 - 客户端在创建前允许指定仓库名；同名仓库存在时返回「同名仓库已存在，可直接绑定已有仓库」提示，引导切换绑定已有仓库。
-- **GitHub 大文件回退**：读取文件时先按默认 JSON 请求；若正文未随 JSON 返回（`encoding` 不是 `base64`、`content` 为空且 `size > 0`，或 JSON 媒体类型被 403 / 415 拒绝），保留已拿到的 `sha` 并改用 `Accept: application/vnd.github.raw+json` 重试同一 Contents URL。若 raw 响应仍被忽略并返回 JSON 信封，只接受可解码的 Base64 正文，否则报 502 `UPSTREAM`，绝不把信封 JSON 当文件正文；原始响应仍缺少 `sha` 时补取 `application/vnd.github.object+json` 元数据（失败不影响正文，仅 `version` / `revision` 为空）。404 仍表示文件不存在；401 等非大小 / 媒体类型相关错误不触发重试。
+- **GitHub 大文件回退**：读取文件时先按默认 JSON 请求；若正文未随 JSON 返回（`encoding` 不是 `base64`、`content` 为空且 `size > 0`，或 JSON 媒体类型被 403 / 415 拒绝），改用 `Accept: application/vnd.github.raw+json` 读取同一 Contents URL。若 raw 响应仍被忽略并返回 JSON 信封，只接受可解码的 Base64 正文，否则报 502 `UPSTREAM`，绝不把信封 JSON 当文件正文。回退读取会校验正文与版本一致：标准 40 位 blob `sha` 直接比对正文的 git blob 哈希；自建或模拟服务的非标准 `sha` 在读取前后各取一次元数据并要求版本未变化。版本不一致时丢弃正文重读，多次仍不一致返回 409 `CONFLICT`，不会把旧正文配上新版本号写回；缺少版本元数据且无法校验时报 502。404 仍表示文件不存在；401 等非大小 / 媒体类型相关错误不触发重试。
 - **GitLab Base64 写入**：新建（`POST`）与更新（`PUT`）的 Repository Files 请求体都显式声明 `encoding: 'base64'`，读取接口返回一次解码后的原文，避免首次上传成功后第二次同步读到 Base64 文本而无法解析快照；`getFile` 按 `encoding: 'base64'` 解码一次。
 
 **提交身份（设备名）**：`putFile` 支持可选 `identity: { name, email }`。客户端 `gitCommitIdentityForDevice` 用当前设备的 `DeviceInfo` 生成：`name` 为设置中的「本机设备名称」（去除控制字符、空白归一化、最多 80 字符，空值回退「LanStock 设备」）；`email` 为 `lanstock+<设备ID>@lanstock.local`（设备 ID 仅保留安全字符，最多 64 字符），稳定且不暴露真实邮箱。`runSync` 的同步提交与 `createGitImageAssetStore` 的主图资产提交都携带该身份。服务端校验 `identity`（名称 1–80 字符且无控制字符、邮箱为非空合法单地址）后：
