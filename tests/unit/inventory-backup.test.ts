@@ -159,7 +159,7 @@ describe('多表库存备份导入（components / inventory_items / storage_loca
     });
   });
 
-  it('兼容只包含物料主数据（无库存明细）的衍生工作簿，数量按 0 导入并提示', async () => {
+  it('兼容只包含物料主数据（无库存明细）的衍生工作簿，数量标记为未填写并提示', async () => {
     const buffer = await workbookBuffer([
       {
         name: 'components',
@@ -175,7 +175,13 @@ describe('多表库存备份导入（components / inventory_items / storage_loca
     expect(raw.warnings.join(' ')).toContain('未找到库存明细工作表');
     const result = applyInventoryMapping(raw, raw.mapping, DEFAULTS);
     expect(result.errors).toEqual([]);
-    expect(result.rows[0]).toMatchObject({ lcscCode: 'C3001', mpn: 'ONLY-CATALOG', qty: 0, location: 'A-01' });
+    expect(result.rows[0]).toMatchObject({
+      lcscCode: 'C3001',
+      mpn: 'ONLY-CATALOG',
+      qty: 0,
+      qtyProvided: false,
+      location: 'A-01'
+    });
   });
 
   it('缺少库位表时不会把物料名称误当库位，库存记录使用导入默认库位', async () => {

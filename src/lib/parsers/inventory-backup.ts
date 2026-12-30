@@ -9,7 +9,7 @@
  *
  * 本模块把这些关联表展开为库存导入向导使用的标准清单，并兼容：
  * - 工作表顺序、名称变体或中英文列名；
- * - 缺少部分可选工作表（缺少库存明细时按 0 数量导入物料；缺少库位表时使用默认库位）；
+ * - 缺少部分可选工作表（缺少库存明细或数量单元格为空时按“未填写库存数量”标记物料，只建档不改库存；缺少库位表时使用默认库位）；
  * - 一个物料对应多条库存记录（不同库位 / 批次）；
  * - 已展平的单表衍生格式（保留 partNumber / packageName / specJson / sourceUrl 等特征列）。
  */
@@ -315,6 +315,9 @@ function buildInventoryRow(
     specs ? `规格参数：${specs}` : '',
     inv.notes
   );
+  // 数量缺失时保留为空字符串，由 applyInventoryMapping 标记为 qtyProvided=false：
+  // 盘点覆盖模式会标错并跳过，合并/仅更新信息模式也不会改动已有库存；显式 0 才按 0 处理。
+  const qty = inv.quantity !== undefined ? cleanLine(inv.quantity) : '';
   return makeRow({
     lcscCode: component.lcscCode,
     mpn: component.mpn,
@@ -322,7 +325,7 @@ function buildInventoryRow(
     pkg: component.pkg,
     category: component.category,
     description: component.description,
-    qty: inv.quantity !== undefined && cleanLine(inv.quantity) !== '' ? inv.quantity : '0',
+    qty,
     unitCost: inv.unitCost || component.unitCost || '',
     location: locationLabel || inv.location || '',
     batch: inv.batch || component.batch || '',
@@ -418,7 +421,9 @@ function parseRelational(
 
   if (inventoryAnalysis) {
     if (!inventoryAnalysis.fields.has('quantity')) {
-      warnings.push('库存明细工作表缺少数量列，库存数量将按 0 处理。');
+      warnings.push(
+        '库存明细工作表缺少数量列，相关行将标记为未填写库存数量（盘点覆盖模式会标错并跳过，不会按 0 清空库存；合并/仅更新信息模式不会改动已有库存）。'
+      );
     }
     for (const row of inventoryAnalysis.data) {
       const values = extract(row, inventoryAnalysis.fields);
@@ -441,7 +446,9 @@ function parseRelational(
       inventoryByComponent.set(componentKey, list);
     }
   } else {
-    warnings.push('未找到库存明细工作表，物料数量按 0 导入。');
+    warnings.push(
+      '未找到库存明细工作表，物料将按“未填写库存数量”导入（合并模式仅建档、不改库存；盘点覆盖模式会标错并跳过）。'
+    );
   }
 
   if (missingComponentRefs > 0) warnings.push(`有 ${missingComponentRefs} 条库存记录缺少物料 ID，已跳过。`);
@@ -466,7 +473,9 @@ function parseRelational(
     }
   }
   if (componentsWithoutInventory > 0) {
-    warnings.push(`有 ${componentsWithoutInventory} 个物料没有库存记录，库存数量按 0 导入。`);
+    warnings.push(
+      `有 ${componentsWithoutInventory} 个物料没有库存记录，已按“未填写库存数量”标记（合并模式仅建档、不改库存；盘点覆盖模式会标错并跳过）。`
+    );
   }
   return rawTableFromRows(rows, warnings);
 }
@@ -485,6 +494,11 @@ function parseFlat(
 ): RawInventoryTable {
   if (analysis.data.length === 0) throw new Error('库存备份表格中只有表头，没有可导入的数据行');
   const warnings: string[] = [];
+  if (!analysis.fields.has('quantity')) {
+    warnings.push(
+      '库存备份表格缺少数量列，相关行将标记为未填写库存数量（盘点覆盖模式会标错并跳过，不会按 0 清空库存；合并/仅更新信息模式不会改动已有库存）。'
+    );
+  }
   let unresolvedLocations = 0;
   const rows: Array<Record<InventoryField, string>> = [];
 

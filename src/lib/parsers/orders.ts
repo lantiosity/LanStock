@@ -152,12 +152,30 @@ export function parseOrderMatrix(matrix: Matrix, opts: { fileName?: string } = {
     const description = cleanLine(cell(header.columns.description));
     if (!lcscCode && !mpn && !description) return;
 
-    const qtyShipped = header.columns.qtyShipped !== undefined ? parseQty(cell(header.columns.qtyShipped)) : null;
-    const qtyOrdered = header.columns.qtyOrdered !== undefined ? parseQty(cell(header.columns.qtyOrdered)) : null;
+    const shippedRaw = header.columns.qtyShipped !== undefined ? cell(header.columns.qtyShipped) : '';
+    const orderedRaw = header.columns.qtyOrdered !== undefined ? cell(header.columns.qtyOrdered) : '';
+    const qtyShipped = shippedRaw !== '' ? parseQty(shippedRaw) : null;
+    const qtyOrdered = orderedRaw !== '' ? parseQty(orderedRaw) : null;
     let qty: number | null = null;
-    if (qtyShipped !== null && qtyShipped > 0) qty = qtyShipped;
-    else if (qtyOrdered !== null && qtyOrdered > 0) qty = qtyOrdered;
-    if (qty === null) {
+    if (shippedRaw !== '') {
+      // 发货数量列有显式值时必须按它判断：0 表示尚未发货，不能回退到订购数量，否则会把未收到的货当已入库。
+      if (qtyShipped === null) {
+        warnings.push(`第 ${rowNo} 行：发货数量“${shippedRaw}”无效，应为非负整数，已跳过`);
+        return;
+      }
+      if (qtyShipped === 0) {
+        warnings.push(`第 ${rowNo} 行：发货数量为 0（尚未发货），不会按订购数量入库，已跳过`);
+        return;
+      }
+      qty = qtyShipped;
+    } else if (orderedRaw !== '') {
+      // 仅当发货数量列缺失或单元格为空时，才按订购数量作为入库数量。
+      if (qtyOrdered === null || qtyOrdered <= 0) {
+        warnings.push(`第 ${rowNo} 行：数量为空、为 0 或不是正整数，已跳过`);
+        return;
+      }
+      qty = qtyOrdered;
+    } else {
       warnings.push(`第 ${rowNo} 行：数量为空或不是正整数，已跳过`);
       return;
     }
@@ -187,7 +205,9 @@ export function parseOrderMatrix(matrix: Matrix, opts: { fileName?: string } = {
     });
   });
 
-  if (lines.length === 0) return null;
+  // 已识别到订单表头时始终返回结果（即使没有可入库明细），避免调用方回落到自由文本解析，
+  // 把“发货数量为 0”等被跳过的表格行误读成订购数量。
+  if (lines.length === 0 && warnings.length === 0) warnings.push('表格中没有可入库的订单明细行');
 
   if (!orderNo && opts.fileName) orderNo = extractOrderNoFromText(opts.fileName);
   if (!orderNo) {
@@ -219,8 +239,7 @@ export function parseOrderText(text: string, opts: { fileName?: string } = {}): 
   if (!clean) return null;
   const matrix = parseDelimitedText(clean);
   if (hasOrderHeader(matrix)) {
-    const parsed = parseOrderMatrix(matrix, opts);
-    if (parsed) return parsed;
+    return parseOrderMatrix(matrix, opts);
   }
   return parseOrderFreeform(clean);
 }

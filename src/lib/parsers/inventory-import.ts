@@ -129,6 +129,101 @@ export type InventoryParseResult = {
   warnings: string[];
 };
 
+export type DuplicateInventoryTargetGroup = {
+  /** 规范化后的目标说明，用于错误提示。 */
+  label: string;
+  rows: ParsedInventoryRow[];
+};
+
+function inventoryTargetLabel(row: ParsedInventoryRow): string {
+  const material = [row.mpn, row.lcscCode].filter(Boolean).join(' / ') || '未命名物料';
+  const location = row.location ? `库位 ${row.location}` : '默认库位';
+  return row.batch ? `${material}（${location}，批次 ${row.batch}）` : `${material}（${location}）`;
+}
+
+/**
+ * 查找同一“物料 + 库位 + 批次”目标下的重复行。
+ * 立创编号相同，或型号相同且至少一行没有立创编号（findExistingItem 会按编号优先、型号兜底匹配到同一条目），
+ * 都视为同一目标；不同库位/批次、不同物料的合法多行不受影响。
+ * 未填写数量（qtyProvided === false）的行不会写入库存（盘点模式跳过、合并模式只更新档案），不参与重复判定。
+ */
+export function findDuplicateInventoryTargets(rows: ParsedInventoryRow[]): DuplicateInventoryTargetGroup[] {
+  const eligible = rows.filter((row) => row.qtyProvided !== false);
+  if (eligible.length < 2) return [];
+  const parent = eligible.map((_, index) => index);
+  const find = (index: number): number => {
+    let root = index;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[index] !== index) {
+      const next = parent[index];
+      parent[index] = root;
+      index = next;
+    }
+    return root;
+  };
+  const union = (a: number, b: number) => {
+    const rootA = find(a);
+    const rootB = find(b);
+    if (rootA !== rootB) parent[Math.max(rootA, rootB)] = Math.min(rootA, rootB);
+  };
+
+  // 只有库位与批次相同的行才可能指向同一条库存记录。
+  const buckets = new Map<string, number[]>();
+  eligible.forEach((row, index) => {
+    const key = `${cleanLine(row.location)}\u0000${cleanLine(row.batch)}`;
+    const list = buckets.get(key);
+    if (list) list.push(index);
+    else buckets.set(key, [index]);
+  });
+
+  for (const indices of buckets.values()) {
+    if (indices.length < 2) continue;
+    const codeOwner = new Map<string, number>();
+    const mpnGroups = new Map<string, number[]>();
+    for (const index of indices) {
+      const row = eligible[index];
+      const code = normCode(row.lcscCode);
+      const mpn = normMpn(row.mpn);
+      if (code) {
+        const previous = codeOwner.get(code);
+        if (previous === undefined) codeOwner.set(code, index);
+        else union(previous, index);
+      }
+      if (mpn) {
+        const list = mpnGroups.get(mpn);
+        if (list) list.push(index);
+        else mpnGroups.set(mpn, [index]);
+      }
+    }
+    for (const list of mpnGroups.values()) {
+      if (list.length < 2) continue;
+      for (let a = 0; a < list.length; a += 1) {
+        for (let b = a + 1; b < list.length; b += 1) {
+          const codeA = normCode(eligible[list[a]].lcscCode);
+          const codeB = normCode(eligible[list[b]].lcscCode);
+          // 两个不同的立创编号各自指向自己的条目；只要有一行缺少编号，型号匹配就可能落到同一条目。
+          if (!codeA || !codeB || codeA === codeB) union(list[a], list[b]);
+        }
+      }
+    }
+  }
+
+  const groups = new Map<number, number[]>();
+  eligible.forEach((_, index) => {
+    const root = find(index);
+    const list = groups.get(root);
+    if (list) list.push(index);
+    else groups.set(root, [index]);
+  });
+  return Array.from(groups.values())
+    .filter((indices) => indices.length > 1)
+    .sort((a, b) => eligible[a[0]].rowNo - eligible[b[0]].rowNo)
+    .map((indices) => {
+      const members = indices.map((index) => eligible[index]).sort((a, b) => a.rowNo - b.rowNo);
+      return { label: inventoryTargetLabel(members[0]), rows: members };
+    });
+}
+
 function canonicalKeyToField(key: string): InventoryField | null {
   const k = key.trim();
   const lower = k.toLowerCase();
@@ -292,7 +387,7 @@ export function applyInventoryMapping(
   mapping: Array<InventoryField | null>,
   defaults: InventoryImportDefaults
 ): InventoryParseResult {
-  const rows: ParsedInventoryRow[] = [];
+  let rows: ParsedInventoryRow[] = [];
   const errors: Array<{ rowNo: number; message: string }> = [];
   const warnings: string[] = [...table.warnings];
   const mappedFields = new Set(mapping.filter(Boolean) as InventoryField[]);
@@ -377,6 +472,30 @@ export function applyInventoryMapping(
     warnings.push(
       `有 ${qtyMissingCount} 行未填写库存数量（缺少数量列或单元格为空）；解析结果标记为未提供数量（qtyProvided=false），盘点覆盖模式会标错并跳过这些行，不会按 0 清空库存`
     );
+  }
+  const duplicateTargets = findDuplicateInventoryTargets(rows);
+  if (duplicateTargets.length > 0) {
+    const detail = duplicateTargets
+      .slice(0, 5)
+      .map((group) => `第 ${group.rows.map((row) => row.rowNo).join('、')} 行均指向 ${group.label}`)
+      .join('；');
+    const more = duplicateTargets.length > 5 ? `；另有 ${duplicateTargets.length - 5} 组重复目标` : '';
+    errors.push({
+      rowNo: 0,
+      message: `表格中存在重复目标行：${detail}${more}。同一目标（物料 + 库位 + 批次）只能出现一行，请合并为一行后重试；为避免盘点覆盖与撤销顺序不确定，本次导入已被拒绝`
+    });
+    const duplicateRows = new Set<ParsedInventoryRow>();
+    for (const group of duplicateTargets) {
+      for (const row of group.rows) {
+        duplicateRows.add(row);
+        const otherRowNos = group.rows.filter((other) => other !== row).map((other) => other.rowNo).join('、');
+        errors.push({
+          rowNo: row.rowNo,
+          message: `与第 ${otherRowNos} 行指向同一目标（${group.label}），属于重复目标行，已拒绝；请合并为一行后重试`
+        });
+      }
+    }
+    rows = rows.filter((row) => !duplicateRows.has(row));
   }
   if (rows.length === 0 && errors.length === 0) errors.push({ rowNo: 0, message: '没有可导入的数据行' });
   return { rows, errors, warnings };
