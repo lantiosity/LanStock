@@ -51,7 +51,7 @@ test.describe('外观主题与关于页面', () => {
     await expect(page).toHaveURL(/\/about$/);
     await expect(page.getByRole('heading', { level: 1, name: '关于 LanStock' })).toBeVisible();
     await expect(page.locator('.about-hero')).toBeVisible();
-    await expect(page.locator('.about-info-list')).toContainText('v0.2.0-alpha.5');
+    await expect(page.locator('.about-info-list')).toContainText('v0.2.0-rc.1');
     await expect(page.locator('[data-testid="about-runtime"]')).toContainText('Web / PWA');
     await expect(page.locator('[data-testid="about-theme"]')).toContainText('海湾蓝');
     await expect(page.locator('[data-testid="about-theme"]')).toContainText('深色');
