@@ -18,7 +18,12 @@ import {
   getServerStorageStatus,
   normalizeServerBaseUrl
 } from '@/lib/storage/client';
-import { resolveServerPullState } from '@/lib/storage/engine';
+import {
+  assertTeamServerConnectAllowed,
+  resolveServerPullState,
+  ServerSyncAbortedError
+} from '@/lib/storage/engine';
+import { withSyncTargetBindingLock } from '@/lib/sync/engine';
 import {
   assertServerStorageActive,
   describeServerStorageError,
@@ -376,31 +381,57 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
         await getServerStorageSnapshot(baseUrl, token);
         if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
 
+        if (syncingRef.current) return { ok: false, error: '团队服务器同步正在进行，请稍后再试' };
         syncingRef.current = true;
         if (mountedRef.current) setSyncing(true);
         clearPushTimer();
         clearRetryTimer();
         try {
-          // 此时新配置尚未持久化，不能使用默认的“已启用配置”校验。
-          const outcome = await executeServerSync({ serverUrl: baseUrl, token }, { beforeCommit: () => undefined });
+          // N02：网络合并阶段不持跨目标互斥锁（避免慢网络卡死 Git 绑定），
+          // 但在任务开始、读取远端后、写本地前、上传前、上传后都由 beforeCommit
+          // 以当时生效的持久化配置为准核对：Git 绑定一旦成功，本次团队连接立即取消，
+          // 不会把 Git 私有库存上传到团队端，也不会覆盖本机原库存。
+          const outcome = await executeServerSync(
+            { serverUrl: baseUrl, token },
+            {
+              beforeCommit: async () => {
+                if (!epochCurrent()) throw new ServerSyncAbortedError(ABORTED_RESULT);
+                await assertTeamServerConnectAllowed(repo);
+              }
+            }
+          );
           if (!outcome.ok) return { ok: false, error: outcome.error };
           if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
-          const saved: ServerStorageConfig = {
-            enabled: true,
-            serverUrl: baseUrl,
-            token,
-            serverName: status.name,
-            lastSyncAt: outcome.at,
-            lastStatus: 'success',
-            lastError: '',
-            lastRevision: outcome.revision
-          };
+          const GIT_CONFLICT =
+            '当前已连接 Git 多端同步，已取消启用团队服务器；请先在「多端同步」页断开连接后再启用团队服务器';
+          // 写入持久化团队配置的短临界区：与 Git 绑定/同步提交共用互斥锁，
+          // 再次核对两类配置，先到者生效、后到者不落盘。
+          const commit = await withSyncTargetBindingLock(async () => {
+            if (!epochCurrent()) return { kind: 'aborted' as const };
+            const [gitAfter, teamAfter] = await Promise.all([repo.getSyncConfig(), repo.getServerStorageConfig()]);
+            if (gitAfter?.token && gitAfter.repo) return { kind: 'conflict' as const, error: GIT_CONFLICT };
+            if (teamAfter?.enabled) return { kind: 'conflict' as const, error: '团队服务器存储已启用，请勿重复连接' };
+            const saved: ServerStorageConfig = {
+              enabled: true,
+              serverUrl: baseUrl,
+              token,
+              serverName: status.name,
+              lastSyncAt: outcome.at,
+              lastStatus: 'success',
+              lastError: '',
+              lastRevision: outcome.revision
+            };
+            await repo.saveServerStorageConfig(saved);
+            configRef.current = saved;
+            return { kind: 'saved' as const, saved };
+          });
+          if (commit.kind === 'aborted') return { ok: false, error: ABORTED_RESULT };
+          if (commit.kind === 'conflict') return { ok: false, error: commit.error };
+          if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
+          const saved = commit.saved;
           const mergedSig = signatureOfData(outcome.merged);
           syncedSigRef.current = mergedSig;
           syncedConfigKeyRef.current = configKeyOf(saved);
-          configRef.current = saved;
-          await repo.saveServerStorageConfig(saved);
-          if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
           const fresh = await refresh();
           if (!epochCurrent()) return { ok: false, error: ABORTED_RESULT };
           const freshSig = computeDataSignature(fresh.items, fresh.movements, fresh.operations, fresh.devices);

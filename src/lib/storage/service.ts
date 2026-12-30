@@ -166,7 +166,8 @@ export async function executeServerReload(
     }
     // 拉取期间退出团队模式时不得再覆盖本机数据。
     await guard();
-    await target.replaceLocalWithServerData(remote.data);
+    // 写锁内再次核对连接：排队等待期间退出或切换服务器后，旧重载不得替换本机缓存。
+    await target.replaceLocalWithServerData(remote.data, config);
     return { ok: true, merged: remote.data, revision: remote.revision, at: new Date().toISOString() };
   } catch (err) {
     return {

@@ -1,5 +1,5 @@
 import type { ServerStorageGetResponse, ServerStoragePutResponse } from '@shared/contracts';
-import type { DeviceInfo, SyncData } from '@/types';
+import type { DeviceInfo, ServerStorageConfig, SyncConfig, SyncData } from '@/types';
 import { validateSyncData } from '@/lib/sync/crypto';
 import { syncDataContentSignature, touchDevice } from '@/lib/sync/engine';
 import { emptyMergeStats, mergeSyncData, type MergeStats } from '@/lib/sync/merge';
@@ -61,6 +61,26 @@ export class ServerSyncAbortedError extends Error {
 export function isServerSyncAborted(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   return (err as { code?: unknown }).code === 'SYNC_ABORTED';
+}
+
+export type SyncTargetConfigReader = {
+  getSyncConfig(): Promise<SyncConfig | null>;
+  getServerStorageConfig(): Promise<ServerStorageConfig | null>;
+};
+
+/**
+ * N02：首次启用团队服务器前的跨目标核对。
+ * 以“当时生效的持久化配置”为准：只要 Git 多端同步已绑定，或团队存储已经启用，
+ * 就取消本次团队连接，避免两个目标同时成功并把 Git 私有数据上传到团队端。
+ */
+export async function assertTeamServerConnectAllowed(target: SyncTargetConfigReader): Promise<void> {
+  const [git, team] = await Promise.all([target.getSyncConfig(), target.getServerStorageConfig()]);
+  if (git?.token && git.repo) {
+    throw new ServerSyncAbortedError('当前已连接 Git 多端同步，已取消启用团队服务器；请先在「多端同步」页断开连接后再启用');
+  }
+  if (team?.enabled) {
+    throw new ServerSyncAbortedError('团队服务器存储已启用，本次连接已取消');
+  }
 }
 
 /** 客户端对服务器返回数据的结构与字段检查（与 Git 同步共用同一套校验，防止损坏数据落库）。 */
@@ -145,6 +165,7 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
   };
 
   for (let attempt = 0; attempt < SERVER_SYNC_RETRY_LIMIT; attempt++) {
+    await assertActive();
     const remote = await deps.transport.getSnapshot();
     await assertActive();
     const remoteData = remoteSyncData(remote);
@@ -164,6 +185,8 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
       // 提交前最后一次核对：退出团队模式/切换连接后的旧任务不得继续上传。
       await assertActive();
       const put = await deps.transport.putSnapshot(remote.revision, step.merged);
+      // 上传等待期间退出/切换连接时，旧任务不得把结果继续当作成功写回配置。
+      await assertActive();
       // 提交等待期间本机可能又有新增数据；与已上传快照对比，保留 pending 供界面层继续推送。
       const latestLocal = await deps.withLock(() => deps.loadLocal());
       const pending = syncDataContentSignature(latestLocal) !== syncDataContentSignature(step.merged);
@@ -192,6 +215,7 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
  */
 export async function runServerPull(deps: ServerSyncDeps): Promise<ServerPullResult> {
   const nowFn = deps.now ?? (() => new Date());
+  await deps.assertSessionActive?.();
   const remote = await deps.transport.getSnapshot();
   await deps.assertSessionActive?.();
   const remoteData = remoteSyncData(remote);
