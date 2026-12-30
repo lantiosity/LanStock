@@ -173,7 +173,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - 文档生成：`src/lib/labels.ts` 的 `buildItemLabelsHtml` 生成自包含 HTML（`@page { size: A4 portrait; margin: 8mm; }`，两列 95 × 40 mm 标签）；二维码以 `lanstock://item/<id>` 生成 PNG data URL 内嵌；字段全部经 `escapeHtml` 转义。标签右上角类目标签最多 2 行自适应换行，型号最多 2 行，打印样式隐藏预览工具栏与页眉并禁止标签跨页拆分。
 - Web / 桌面：`printItemLabels` 在用户点击时同步调用 `window.open('', '_blank', ...)` 打开标签预览窗口（Electron 主进程允许该 `about:blank` 本地窗体）。预览文档不包含内联 `<script>`（生产 CSP 为 `script-src 'self'`，`about:blank` 继承 opener 的 CSP，内联脚本会被拦截）；文档加载完成后由 opener 通过同源引用绑定「打印 / 另存为 PDF」按钮的点击事件，并在开启自动打印时调用 `focus()` + `print()`；关闭自动打印时仍可手动点击打印；弹窗被拦截时返回中文错误。
 - Android：`printItemLabels` 针对 `VITE_TARGET=android` 生成 `native-print` 文档，通过动态注册的 `@capacitor/core` 插件 `LabelPrinter.printHtml` 传入 `android/app/src/main/java/cn/lanstock/app/LabelPrinterPlugin.java`。原生插件在离屏 WebView（禁用 JS，A4 可打印区域宽度 733 CSS px）加载 HTML，等待 `onPageFinished` 后调用 `PrintManager.print` 与 `WebView.createPrintDocumentAdapter`，以 ISO A4、彩色模式打开系统打印预览（可另存为 PDF），不依赖 WebView 不支持的多窗口 / `window.print`；插件在 `MainActivity` 注册并在销毁时清理 WebView。
-- 测试：`tests/unit/labels.test.ts` 覆盖 A4 双列文档、类目与 HTML 转义、native-print 模式、空列表 / 二维码数量校验、Android 原生分支、Web 预览顺序，以及文档不含内联脚本、opener 侧绑定按钮与自动打印时序；`tests/e2e/ux.spec.ts` 在生产 CSP 下验证弹窗二维码、型号、类目标签、尺寸工具栏、打印媒体隐藏、自动打印调用、点击预览窗口按钮再次触发打印，并断言无 CSP 违规；Android 联调包在模拟器上验证点击打印会进入 `com.android.printspooler/.ui.PrintActivity` 并生成打印任务。
+- 测试：`tests/unit/labels.test.ts` 覆盖 A4 双列文档、类目与 HTML 转义、native-print 模式、空列表 / 二维码数量校验、Android 原生分支、Web 预览顺序，以及文档不含内联脚本、opener 侧绑定按钮与自动打印时序；`tests/e2e/ux.spec.ts` 在生产 CSP 下验证弹窗二维码、型号、类目标签、尺寸工具栏、打印媒体隐藏、自动打印调用、点击预览窗口按钮再次触发打印，并断言无 CSP 违规。
 
 ## 3. 同步协议
 
@@ -232,15 +232,15 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 2. **movements / operations**：按 id 取并集；同 id 内容不同时选择稳定 JSON 字典序较大者（仅异常情况）；
 3. **devices**：同 id 取 `lastSeenAt` 较新者；
 4. **并集规范化（在负库存校正之前）**：
-   - **重复冲正去重（R05）**：以原单（`reversesOperationId`）分组，同一原单存在多个冲正操作时按 `(createdAt, id)` 只保留最新一套（优先带流水的冲正单），整套保留其冲正流水，其余冲正操作 / 流水移除；缺少冲正操作时按 `operationId` 成套选最新一套，连 `operationId` 也没有的极端情况按 `itemId|type|delta|unitCost` 语义签名逐行取最新。撤销时确定性派生的冲正 ID（`undo-op-*` / `undo-mv-*`）也会让两端的冲正自然同 ID。
-   - **重复扫码入库去重（R06）**：对非冲正、`type='in'`、`delta > 0`、`sourceKey` 非空且原单未被冲正的有效入库流水，按 `sourceKey` 分组只保留 `(createdAt, id)` 最新一条；若某张入库单因此没有任何剩余流水则删除该单（同一单还有其他明细时保留）。被移除流水涉及的条目在后续重放中重算；已完全没有流水的条目保留记录、库存归零。
+   - **重复冲正去重**：以原单（`reversesOperationId`）分组，同一原单存在多个冲正操作时按 `(createdAt, id)` 只保留最新一套（优先带流水的冲正单），整套保留其冲正流水，其余冲正操作 / 流水移除；缺少冲正操作时按 `operationId` 成套选最新一套，连 `operationId` 也没有的极端情况按 `itemId|type|delta|unitCost` 语义签名逐行取最新。撤销时确定性派生的冲正 ID（`undo-op-*` / `undo-mv-*`）也会让两端的冲正自然同 ID。
+   - **重复扫码入库去重**：对非冲正、`type='in'`、`delta > 0`、`sourceKey` 非空且原单未被冲正的有效入库流水，按 `sourceKey` 分组只保留 `(createdAt, id)` 最新一条；若某张入库单因此没有任何剩余流水则删除该单（同一单还有其他明细时保留）。被移除流水涉及的条目在后续重放中重算；已完全没有流水的条目保留记录、库存归零。
    - **同自然键条目归并**：对 `isDemo` 相同且自然键 `(lcscCode, mpn, location, batch)` 规范化后相同的条目（`lcscCode` 与 `mpn` 均为空的条目不参与），按“active 优先 → `lww` 较新 → `updatedAt` 较新 → `id` 较小”确定性选主条目，合并字段并将重复条目的流水 `itemId/itemMeta` 重定向到主条目，重复条目从结果移除；主条目 `lww` 追加确定性 `~merged` 后缀，保证与仍持有旧副本的快照再次合并时收敛且幂等。`applyMergedUnlocked` 在同一事务内清理本机已不在合并结果中的 items/movements/operations（保留 devices），因此离线两端新建的同自然键物料合并后只保留一个活跃条目，库存与流水汇总到该条目。
 5. **负库存校正**：按 item 汇总流水 delta；若为负：
    - 取该物料现有流水 id 排序 + 负余额计算稳定哈希，生成确定性 `syncfix-op-…` / `syncfix-mv-…`；
    - 生成 `adjust` 类型、`source:'system'`、数量为补足数量的校正流水与单据，说明文字记录负余额；校正成本取当前重放均价，保证成本不被扰动；
    - 因为校正 id 仅依赖规范化后的流水集合，两端独立合并会生成同一张校正单；再次合并具有幂等性。
 6. **重放库存 / 成本（真实成本优先）**：按 `(createdAt, id)` 对所有流水排序，使用 `replayStockCost` 从 0 重放。`delta !== 0` 的流水同时驱动展示成本与「真实业务成本」两条轨迹；`delta = 0` 的纯调价流水（立创价格补全及其冲正、零库存元数据改价）不改变库存，只有当当前库存成本尚不含非零真实成本（`hasRealCost === false`）时才把展示成本设为该流水 `unitCost`。因此真实采购 / 业务成本无论出现在补价前后都不会被补价覆盖；库存被数量变动清零或变为负后真实成本基础重置，之后的 `delta = 0` 改价可以生效，再次入库时按新入库成本重新建立两条轨迹。有流水的条目以重放结果覆盖 `stock` 与 `unitCost`，无流水的条目保留其值。
-7. **归档恢复（R07）**：重放后 `stock > 0` 的条目若仍带 `deletedAt`（另一端离线归档、此端补货），自动清除 `deletedAt` 恢复为在库；库存为 0 的归档保持原样。
+7. **归档恢复**：重放后 `stock > 0` 的条目若仍带 `deletedAt`（另一端离线归档、此端补货），自动清除 `deletedAt` 恢复为在库；库存为 0 的归档保持原样。
 8. 统计 `itemsAdded / itemsUpdated / itemsKeptLocal / movementsAdded / operationsAdded / devicesUpdated / corrections` 供同步日志使用。
 
 ### 3.4 一次同步（`src/lib/sync/engine.ts`）
@@ -256,7 +256,7 @@ for attempt in 1..3:
   envelope = encodeSyncData(merged, encryption, newPassphrase)
   try:
     gitClient.putFile(path, base64(envelope), version=file.version, revision=file.revision)
-    latestLocal = withLock(loadLocal)        # R08：上传等待期间本机可能又有写入
+    latestLocal = withLock(loadLocal)        # 上传等待期间本机可能又有写入
     if latestLocal != merged and attempt < 3: continue   # 重新读取远端、合并并再次上传
     return { pending: latestLocal != merged, uploadedSignature: signature(merged), ... }
   catch CONFLICT:
@@ -268,7 +268,7 @@ for attempt in 1..3:
 - 并发保护：`withLock` 使用与库存写入相同的异步互斥队列（浏览器中叠加 `navigator.locks` 跨标签独占锁）；读取远端网络请求在锁外进行，重新读取本地、合并、落库在锁内完成。
 - 口令修改：`decodePassphrase` 可独立于 `passphrase`。已成功同步过的配置在安全设置改口令时用旧口令解码、新口令编码；尚未成功同步的首次绑定（输错口令）可用新输入口令解码。
 - 冲突识别：后端将 409 / 422 / 400 冲突响应归一化为 `CONFLICT`，引擎只对该类错误重试。
-- **R08 上传期间新增数据**：上传成功后重新加锁读取本地，并与本次实际上传的 `merged` 做业务内容比较（忽略 `generatedAt` 与数组顺序）；若不同且仍有重试次数则立即开始下一轮（重新 GET、合并、PUT），否则返回 `pending: true` 与 `uploadedSignature`（实际上传快照的界面数据签名）。调用方只把 `uploadedSignature` 记为已同步基线；`pending` 时保持未同步状态并安排后续同步，摘要显示“上传期间本机又有新改动，稍后会继续同步”。
+- **上传期间新增数据**：上传成功后重新加锁读取本地，并与本次实际上传的 `merged` 做业务内容比较（忽略 `generatedAt` 与数组顺序）；若不同且仍有重试次数则立即开始下一轮（重新 GET、合并、PUT），否则返回 `pending: true` 与 `uploadedSignature`（实际上传快照的界面数据签名）。调用方只把 `uploadedSignature` 记为已同步基线；`pending` 时保持未同步状态并安排后续同步，摘要显示“上传期间本机又有新改动，稍后会继续同步”。
 - 成功后 `SyncContext` 更新 `syncConfig`（最近同步时间、状态、摘要、远端版本 / 修订）并追加本地同步日志（最多 30 条）；同步日志与设备信息不参与业务内容比较。
 
 ### 3.5 自动同步
@@ -293,7 +293,7 @@ for attempt in 1..3:
   - **Git**：每张主图单独写为私有仓库 `lanstock-images/<id>.json`（体积小，满足 Contents API 单文件限制，按 ID 幂等）；上传前先 GET，已有有效资产则跳过；PUT 冲突时重新读取重试。安卓 / Web / 桌面共用现有 `/api/git/file/get` 与 `/api/git/file/put`。
   - **团队服务器**：`GET/PUT /api/storage/assets/:id`（Bearer 令牌），资产持久化到 `LANSTOCK_STORAGE_DIR/images/<id>.json`，与 `inventory.json` 独立，使用临时文件 + 原子重命名；客户端使用 `getServerImageAsset` / `putServerImageAsset`。资产接口继承 `/api/storage` 的 CORS 头。
   - **状态机**：本地记录带 `syncedStore`（`git:provider:owner/repo@branch` 或 `server:url`）。当前远端已有资产则拉取到本机并缓存；远端没有则复用本机缓存（或先从立创下载）再上传并标记 `syncedStore`；当前远端已确认则跳过。旧仓库 / 旧服务器的记录在切换后自动重新检查。
-- **调度、凭据与退避**（`ImageSyncHost.tsx` / `image-sync.ts`）：主图空闲任务在 Git 主同步 **或** 团队服务器同步进行时都会暂停；连接依赖只取真正影响连接 / 凭据的字段（provider、token、repo、branch、url、serverStorage 的 enabled / serverUrl / token），同步状态与时间戳刷新不会重建绑定或打断空闲队列。Git 模式下上传前通过 `prepareImageSyncGitConfig` 读取最新配置并在 GitHub App 令牌临期时刷新 OAuth（刷新失败则本轮降级为仅本机缓存下载，避免持续 401）；主图 Git 上传至少间隔 **1.5 秒/张**，本机下载与团队服务器上传保持约 80 ms/张。失败分类：401 / 403 / 429 会立即暂停整批请求（401 默认暂停 5 分钟，403 / 429 从 60 秒指数退避到 15 分钟，并尊重 `Retry-After`，最长 6 小时）；单张失败按 60 秒起指数退避到 15 分钟；网络恢复后清除网络类失败并重试；被主同步 / 团队同步抢占记为暂停，不计失败、不触发退避。
+- **调度、凭据与退避**（`ImageSyncHost.tsx` / `image-sync.ts`）：主图空闲任务在 Git 主同步 **或** 团队服务器同步进行时都会暂停；连接依赖只取真正影响连接 / 凭据的字段（provider、token、repo、branch、url、serverStorage 的 enabled / serverUrl / token），同步状态与时间戳刷新不会重建绑定或打断空闲队列。Git 模式下上传前通过 `prepareImageSyncGitConfig` 读取最新配置并在 GitHub App 令牌临期时刷新 OAuth（刷新失败则本次降级为仅本机缓存下载，避免持续 401）；主图 Git 上传至少间隔 **1.5 秒/张**，本机下载与团队服务器上传保持约 80 ms/张。失败分类：401 / 403 / 429 会立即暂停整批请求（401 默认暂停 5 分钟，403 / 429 从 60 秒指数退避到 15 分钟，并尊重 `Retry-After`，最长 6 小时）；单张失败按 60 秒起指数退避到 15 分钟；网络恢复后清除网络类失败并重试；被主同步 / 团队同步抢占记为暂停，不计失败、不触发退避。
 - **边界与限制**：图片资产为公开的立创商品缩略图，存于私有同步仓库 / 团队服务器时不参与文本加密；本机缓存不进入完整备份，可重新下载或从资产通道拉取；删除物料不会自动清理远端历史资产文件，避免误删其他物料的共享图片。Git 模式仍是**每张主图一个提交**（仅通过 1.5 秒最小间隔降低提交频率与触发限流的概率），大批量首次同步会较慢并产生较多提交，这是已知限制。
 
 ### 3.6 Git 代理（`server/git.ts`）
@@ -313,12 +313,12 @@ for attempt in 1..3:
 - 用户端只能通过本机代理访问平台，代理不存储任何请求数据；
 - 客户端仅接受 `private === true` 的仓库，公开仓库拒绝绑定；
 - 客户端在创建前允许指定仓库名；同名仓库存在时返回「同名仓库已存在，可直接绑定已有仓库」提示，引导切换绑定已有仓库。
-- **GitHub 大文件回退（R13）**：读取文件时先按默认 JSON 请求；若正文未随 JSON 返回（`encoding` 不是 `base64`、`content` 为空且 `size > 0`，或 JSON 媒体类型被 403 / 415 拒绝），保留已拿到的 `sha` 并改用 `Accept: application/vnd.github.raw+json` 重试同一 Contents URL。若 raw 响应仍被忽略并返回 JSON 信封，只接受可解码的 Base64 正文，否则报 502 `UPSTREAM`，绝不把信封 JSON 当文件正文；原始响应仍缺少 `sha` 时补取 `application/vnd.github.object+json` 元数据（失败不影响正文，仅 `version` / `revision` 为空）。404 仍表示文件不存在；401 等非大小 / 媒体类型相关错误不触发重试。
-- **GitLab Base64 写入（R10）**：新建（`POST`）与更新（`PUT`）的 Repository Files 请求体都显式声明 `encoding: 'base64'`，读取接口返回一次解码后的原文，避免首次上传成功后第二次同步读到 Base64 文本而无法解析快照；`getFile` 按 `encoding: 'base64'` 解码一次。
+- **GitHub 大文件回退**：读取文件时先按默认 JSON 请求；若正文未随 JSON 返回（`encoding` 不是 `base64`、`content` 为空且 `size > 0`，或 JSON 媒体类型被 403 / 415 拒绝），保留已拿到的 `sha` 并改用 `Accept: application/vnd.github.raw+json` 重试同一 Contents URL。若 raw 响应仍被忽略并返回 JSON 信封，只接受可解码的 Base64 正文，否则报 502 `UPSTREAM`，绝不把信封 JSON 当文件正文；原始响应仍缺少 `sha` 时补取 `application/vnd.github.object+json` 元数据（失败不影响正文，仅 `version` / `revision` 为空）。404 仍表示文件不存在；401 等非大小 / 媒体类型相关错误不触发重试。
+- **GitLab Base64 写入**：新建（`POST`）与更新（`PUT`）的 Repository Files 请求体都显式声明 `encoding: 'base64'`，读取接口返回一次解码后的原文，避免首次上传成功后第二次同步读到 Base64 文本而无法解析快照；`getFile` 按 `encoding: 'base64'` 解码一次。
 
 **提交身份（设备名）**：`putFile` 支持可选 `identity: { name, email }`。客户端 `gitCommitIdentityForDevice` 用当前设备的 `DeviceInfo` 生成：`name` 为设置中的「本机设备名称」（去除控制字符、空白归一化、最多 80 字符，空值回退「LanStock 设备」）；`email` 为 `lanstock+<设备ID>@lanstock.local`（设备 ID 仅保留安全字符，最多 64 字符），稳定且不暴露真实邮箱。`runSync` 的同步提交与 `createGitImageAssetStore` 的主图资产提交都携带该身份。服务端校验 `identity`（名称 1–80 字符且无控制字符、邮箱为非空合法单地址）后：
 
-- GitHub Contents API：JSON 体同时加入 `author` 与 `committer`（已实测自定义名称与本地邮箱可成功提交并写入 commit 元数据）；
+- GitHub Contents API：JSON 体同时加入 `author` 与 `committer`；
 - Gitee Contents API：表单加入 `author[name]`、`author[email]`、`committer[name]`、`committer[email]`；
 - GitLab Repository Files API：JSON 体加入 `author_name` 与 `author_email`（该接口不支持自定义 committer，提交者仍为令牌账号）。
 
@@ -361,7 +361,7 @@ for attempt in 1..3:
 - **地址与请求**（`client.ts`）：规范化团队服务器根地址（仅 http/https 的 origin，不允许路径、查询或内嵌凭据）；`GET /status`、`GET /data`、`PUT /data`、`GET /assets/:id`、`PUT /assets/:id` 统一超时、错误映射与中文提示；网络错误、超时、401、409、503 与非法响应分别映射为可读错误。`assertRuntimeAllowsServerUrl` 先执行 Web 同源检查：Web 端必须与团队服务器同源，填写跨源地址（即使是 HTTPS）会直接提示打开团队服务器页面，不再被 `https://` 提前放行；HTTPS 页面不得连接 HTTP 团队服务器；桌面 / Android 允许跨源 HTTPS，Android 正式版拒绝明文 HTTP。
 - **合并与冲突重试**（`engine.ts`）：`runServerSync` 先 `GET` 当前快照，在本地写锁内 `loadLocal → touchDevice → mergeSyncData(local, remote) → applyMerged`，再以读取到的修订号 `PUT` 合并结果；修订号冲突时重读并重试，最多 3 次。合并复用与 Git 同步相同的并集 / HLC / 重复冲正与重复扫码去重 / 归档恢复 / 负库存校正 / 重放库存成本规则，因此多人并发修改保持确定性一致。提交前按当前持久化配置执行 `assertServerStorageActive` 复核（退出或切换连接后旧任务以 `SYNC_ABORTED` 取消）；上传成功后重新读取本地，若上传等待期间又有新写入则返回 `pending: true`。`runServerPull` 只读取并合并远端新增内容，不 `PUT`，且不会丢弃本地未推送的修改；合并结果包含服务器快照没有的本地改动时同样返回 `pending: true`。
 - **启动、自动保存与拉取**（`ServerStorageContext.tsx`）：应用启动在首次加载数据前执行一次 `syncServerStorageOnBoot`（失败只记录错误，不阻断使用本地缓存）；之后通过数据签名监听本地变化，约 250 ms 防抖后自动执行完整同步。页面打开且本地干净时每 20 秒执行一次拉取，窗口获得焦点、网络恢复（`online`）或手动「立即同步」时也触发。失败状态记录在本地配置中，按 5s / 15s / 30s 退避重试；顶部横幅显示失败与重试按钮。**已保存基线**：完整同步只把本次实际上传的合并快照记为已保存；只读拉取通过 `resolveServerPullState` 判断——`pending` 为真或最新本地签名与合并结果不一致时不更新基线（或保持原基线）并安排 150 ms 后推送，`pending` 为真时 `syncedSig` 保持原值，后续轮询仍能看到待上传差异。
-- **配置与保护**：团队服务器配置保存在 IndexedDB `meta.serverStorage`（`enabled/serverUrl/token/serverName/lastSyncAt/lastStatus/lastError/lastRevision`），仅存在当前设备。`ServerStorageProvider` 负责连接（先校验状态与令牌，再合并当前设备数据到服务器）、退出（移除地址与令牌，本地缓存保留为本地库存）、手动同步与「从服务器重新载入本机缓存」（`replaceLocalWithServerData` 清空本地库存表并写入服务器快照，保留本地设置与配置）。**会话代次（R01）**：连接、退出与切换连接都会递增 `sessionEpochRef`；进行中的同步 / 轮询 / 重载在合并、提交、重载与写回状态 / 配置前都检查代次与 `saveConfigIfCurrent`，旧任务不能上传数据、替换本地缓存或把旧配置写回，退出团队模式后旧标签页的等待任务会失效；`syncing` 状态同时暴露给后台补全 Host 作为暂停条件。
+- **配置与保护**：团队服务器配置保存在 IndexedDB `meta.serverStorage`（`enabled/serverUrl/token/serverName/lastSyncAt/lastStatus/lastError/lastRevision`），仅存在当前设备。`ServerStorageProvider` 负责连接（先校验状态与令牌，再合并当前设备数据到服务器）、退出（移除地址与令牌，本地缓存保留为本地库存）、手动同步与「从服务器重新载入本机缓存」（`replaceLocalWithServerData` 清空本地库存表并写入服务器快照，保留本地设置与配置）。**会话代次**：连接、退出与切换连接都会递增 `sessionEpochRef`；进行中的同步 / 轮询 / 重载在合并、提交、重载与写回状态 / 配置前都检查代次与 `saveConfigIfCurrent`，旧任务不能上传数据、替换本地缓存或把旧配置写回，退出团队模式后旧标签页的等待任务会失效；`syncing` 状态同时暴露给后台补全 Host 作为暂停条件。
 - **模式互斥与保护**：团队服务器与 Git 多端同步不能同时启用——连接前检查 `syncConfig`，Git 侧 `SyncContext` 在每次 `syncNow` 时重新读取 `repo.getServerStorageConfig()` 判断是否处于团队模式（不依赖过期闭包），退出团队模式后无需刷新即可恢复 Git 同步；`SyncCenter` 显示提示而非配置向导。启用团队模式后，`clearDemoData` / `clearAllInventory` / `restoreBackup` 在仓储层拒绝执行，`seedDemoData` 拒绝载入演示数据；设置页、工作台、库存空状态与数据中心对应按钮禁用。页眉同步徽标、侧栏卡片、移动端「更多」与命令面板均增加团队服务器入口。
 
 ### 3.9 默认设备名与操作人名称（系统身份）
@@ -380,7 +380,7 @@ for attempt in 1..3:
 - **安装与 OTA 增量更新**（`desktop/update-install.ts`）：选择阶段已按当前 Electron 版本精确匹配 OTA，版本不匹配时控制器回退完整包。适配器将 `packageKind: 'ota'`（或文件名带 `-ota-electron`）的 `.tar.xz` 识别为 OTA，其归档根为 `resources/app/...`：解压后校验 `resources/app/package.json` 的版本与发布版本一致且存在 `main.cjs`，仅替换当前安装目录下的 `resources/app`。安装前用 `probeDirectoryWritable` 在目标目录执行实际临时文件写删探针（OTA 检查 `targetDir/resources`，完整包检查 `dirname(targetDir)`；比 `fs.access(W_OK)` 在 Windows ACL 下可靠）；自替换脚本写入用户数据目录并作为独立进程启动，等待当前应用退出后执行：完整包沿用整目录替换（Windows PowerShell 先把旧目录移为备份，`Move-Item` 暂存目录失败时先清理残缺目标再以 `Copy-Item -Recurse` 回退并删除暂存目录，`Start-Process` 启动；Linux `/bin/sh` 使用 `mv` 或跨文件系统 `cp -a`，恢复可执行权限后 `nohup` 启动；两端回滚前都先清理残缺目标目录，再把备份移回原启动路径）；OTA 使用专用脚本，Windows 先备份 `resources/app` 到 `resources/app.old-<时间戳>`，以 `Move-Item`（失败时 `Copy-Item -Recurse`）替换，替换异常时先清理残缺目录再回滚备份并终止；Linux 用 `mv` 备份并以 `mv` / `cp -a` 替换，失败时回滚备份并退出。替换成功后再启动新版本（Windows `Start-Process`，Linux `nohup`）并清理备份。自替换脚本的任何未捕获失败都会把简要原因写入 `userData/updates/last-install-error.log`（截断到有限长度）；桌面主进程在下次启动时调用 `consumeInstallErrorLog` 读取并删除日志，通过对话框提示一次“上次更新未完成”及失败原因，读取失败不影响启动。平台映射 `resolveDesktopUpdatePlatform` 只接受 `win32` / `linux`，其他平台（如 macOS）返回不支持控制器，不再误映射为 Linux。OTA 方式不触碰 Electron 运行时、可执行文件及 README、桌面快捷脚本等运行时外文件；启动脚本后调用 `app.quit()`。仅 `app.isPackaged` 且 `win32` / `linux` 时 `installSupported=true`。桌面安装包未做商业代码签名，因此安全边界依赖 GitHub / Gitee 发布权限、HTTPS 官方摘要或 `SHA256SUMS.txt` 与包内版本校验；镜像只转发下载内容且无法改变官方元数据 / 摘要，仓库维护者需保护两端发布权限。
 - **Android 原生适配器**（`android/.../AppUpdaterPlugin.java` + `src/lib/native/android-bridge.ts`）：桥接内的控制器使用 `platform: 'android'`、`arch: 'universal'`，通过 Capacitor 插件 `AppUpdater` 下载 / 安装。下载前桥接通过原生 HTTP（`CapacitorHttp`，`application/octet-stream` 按二进制解码）以 `HEAD` 并发测量各候选来源延迟：原生适配会缓冲完整响应且 Gitee 附件忽略 Range，因此避免用 Range GET 探测整个 APK；排序后的完整 `urls` 交给 `AppUpdater.downloadApk`（兼容旧 `url` 参数）。插件要求所有初始地址通过 HTTPS 白名单（GitHub 官方下载前缀、Gitee 发行版 / `attach_files` 前缀、内置 GitHub 镜像前缀），校验基于严格解析后的 URI 组件：拒绝非 HTTPS、userinfo、非默认端口、反斜杠、控制字符、`.` / `..` 路径段（含多层编码）与镜像内嵌非官方地址；按顺序逐个尝试，失败时自动切换下一来源；手动处理最多 6 次重定向（`setInstanceFollowRedirects(false)`），重定向仅允许 GitHub / Gitee 官方及其 CDN（`*.githubusercontent.com`、`*.gitee.com`、`*.giteeusercontent.com`）与镜像主机的 HTTPS 地址且路径无穿越，限制 150 MB，边下载边计算 SHA-256 并与资产摘要比对，失败删除临时文件。下载过程通过 `downloadProgress` 事件约每 150 ms 上报已收字节 / 百分比，插件提供 `cancelDownload` 取消当前下载（终止活动连接并递增代际）；**当前前端界面尚无取消按钮**。`installApk` 仅接受缓存 `updates/` 内（规范化父目录必须等于 `cache/updates`）的 APK，校验 `REQUEST_INSTALL_PACKAGES` 权限（未授权时打开系统“安装未知应用”设置页，控制器保持 `ready` 供再次点击），通过既有 `FileProvider`（`${applicationId}.fileprovider`，`res/xml/file_paths.xml` 只暴露 `<cache-path name="updates" path="updates/" />`，即 `cache/updates/`）以 `application/vnd.android.package-archive` 打开系统安装程序。Android 系统强制同包名、同签名覆盖安装；不执行静默安装，用户需在系统界面确认。OTA 增量包仅面向桌面端，Android 每次更新均下载完整 APK。Android 控制器路由与桌面一致：`GET /api/update/status`、`POST /api/update/check`、`/api/update/download`、`/api/update/install`。
 - **前端自动更新**（`src/lib/update-client.ts`、`src/components/UpdateHost.tsx`、`src/components/settings/UpdateSettingsCard.tsx`）：模块级外部 store 封装 `/api/update/*` 与下载轮询（每 500ms，直到 `ready` / `error`）。`UpdateHost` 挂载于 `SyncProvider` 内，应用启动执行一次 `runAutoUpdateOnce`：读取状态 → 若支持安装且本机偏好开启（`localStorage['lanstock.update.auto.v1']`，默认开启）则检查更新 → 发现可用版本后自动调用下载；下载完成后 Toast 提示并显示右下角悬浮条（显示版本与“立即更新”，窄屏避开底部导航）。任何安装操作都必须经过确认对话框；`UpdateSettingsCard` 显示平台、当前版本、状态、可用下载源徽标（Gitee / GitHub 官方 / 镜像）、发布说明、资产大小、下载进度、检查 / 下载 / 安装按钮与自动更新开关；Web/PWA 显示部署更新说明与 GitHub Releases 链接；外部链接（发布说明、Releases 页）通过 `openExternalPage` 打开（Android 使用系统浏览器）。服务端安装失败保留 `phase='ready'` 并设置 `error`，界面以 `result?.error || result?.phase === 'error'` 判定失败并提示，Android 不再误报“系统安装程序已启动”；当 `phase === 'error'` 且存在可下载资产（含 `sha256`）时显示「重试下载」按钮，直接调用 `/api/update/download` 重试而无需重新检查更新。自动下载不会自动安装或重启。
-- **发布约定**：GitHub Release 资产必须包含 Windows / Linux 完整包（新格式 `.7z` / `.tar.xz`，旧 `.zip` / `.tar.gz` 仅历史版本保留）、各 Windows / Linux 架构的 OTA 增量包（`LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`，归档内为 `resources/app/...`，不含 Electron 运行时）、Android 通用 APK，以及 `manifest.json`、`SHA256SUMS.txt`；GitHub 为每个资产提供 `digest`（`sha256:`）。`manifest.json` 的 `kind` 区分 `portable-7z`、`portable-tar-xz`、`ota-tar-xz`（历史版本为 `portable-zip`、`portable-tar-gz`）与 `signed-release-apk`，OTA 条目另记录 `electronVersion`；`pnpm run verify:release` 校验 SHA-256 / 大小、完整包 PE/ELF 架构与 Linux 权限位、随包的 `7za(.exe)` 与两份第三方许可文件、OTA 内容（仅应用代码、无链接 / 路径穿越、`package.json` 版本与 `electronVersion` 和文件名一致），以及 APK 正式配置与桥接路由；未知 `kind` 直接判失败。Android 使用同一发布签名密钥签名；预发布 Release 需勾选 Pre-release；客户端根据版本标签而非 Latest 标记选择候选版本。当前发布流程把资产上传到公开仓库 `lantiosity/LanStock`（原 `LanStock_Dev` 已重命名并公开）。Gitee 仓库内置的 GitHub 同步只覆盖代码与标签；发行版说明与附件由 `.github/workflows/sync-gitee-release.yml`（`release: published` 或手动触发，需仓库 Secret `GITEE_TOKEN`）调用 `scripts/sync-gitee-release.mjs` 同步，也可本地运行 `pnpm run release:sync-gitee -- --tag vX.Y.Z`（优先 `GITEE_TOKEN`，否则读取本机 `gitee.com` Git 凭据）。受 Gitee 单个附件 100 MB 限制（同步脚本按 100 MiB 阈值筛选），Windows 完整包（约 110 MiB）会被跳过并由 GitHub 官方 / 镜像提供；Linux 完整包（约 81–96 MiB）、OTA 增量包与 Android APK 小于阈值，可由 Gitee 同步提供（0.2.0-alpha.3 已同步）；被跳过的资产及 GitHub 下载指引会写入 Gitee 发行版说明。Gitee 同步脚本以 GitHub 元数据中的大小与 SHA-256 为准（缺失摘要时仅从 GitHub 官方 `SHA256SUMS.txt` 补全），本地同名文件必须校验通过才会被上传，否则重新从 GitHub 下载并校验；GitHub API 不可用时回退本地 `manifest.json` / `SHA256SUMS.txt`，缺少可信校验值的文件拒绝上传；Gitee 已有同名附件按摘要 / 大小核对，摘要未知时流式下载计算 SHA-256 后再决定跳过或删除重传，下载缓存使用系统临时目录并在结束时清理。当前源码版本为 `0.2.0-alpha.4`（预发布，准备发布中，**尚未创建 GitHub Release / tag 或上传任何 Gitee 资产**；Android `versionName` `0.2.0-alpha.4` / `versionCode` 9，沿用同一签名）；历史 `v0.2.0-alpha.2` 的 Gitee 发行版仅同步了 Android APK、`manifest.json` 与 `SHA256SUMS.txt`，`v0.2.0-alpha.3` 的 Gitee 发行版已同步 Linux 完整包、5 个 OTA 增量包、Android APK、`manifest.json` 与 `SHA256SUMS.txt`（2 个 Windows 完整包因超过 100 MiB 未上传）。
+- **发布约定**：GitHub Release 资产必须包含 Windows / Linux 完整包（新格式 `.7z` / `.tar.xz`，旧 `.zip` / `.tar.gz` 仅历史版本保留）、各 Windows / Linux 架构的 OTA 增量包（`LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`，归档内为 `resources/app/...`，不含 Electron 运行时）、Android 通用 APK，以及 `manifest.json`、`SHA256SUMS.txt`；GitHub 为每个资产提供 `digest`（`sha256:`）。`manifest.json` 的 `kind` 区分 `portable-7z`、`portable-tar-xz`、`ota-tar-xz`（历史版本为 `portable-zip`、`portable-tar-gz`）与 `signed-release-apk`，OTA 条目另记录 `electronVersion`；`pnpm run verify:release` 校验 SHA-256 / 大小、完整包 PE/ELF 架构与 Linux 权限位、随包的 `7za(.exe)` 与两份第三方许可文件、OTA 内容（仅应用代码、无链接 / 路径穿越、`package.json` 版本与 `electronVersion` 和文件名一致），以及 APK 正式配置与桥接路由；未知 `kind` 直接判失败。Android 使用同一发布签名密钥签名；预发布 Release 需勾选 Pre-release；客户端根据版本标签而非 Latest 标记选择候选版本。当前发布流程把资产上传到公开仓库 `lantiosity/LanStock`（原 `LanStock_Dev` 已重命名并公开）。Gitee 仓库内置的 GitHub 同步只覆盖代码与标签；发行版说明与附件由 `.github/workflows/sync-gitee-release.yml`（`release: published` 或手动触发，需仓库 Secret `GITEE_TOKEN`）调用 `scripts/sync-gitee-release.mjs` 同步，也可本地运行 `pnpm run release:sync-gitee -- --tag vX.Y.Z`（优先 `GITEE_TOKEN`，否则读取本机 `gitee.com` Git 凭据）。受 Gitee 单个附件 100 MB 限制（同步脚本按 100 MiB 阈值筛选），Windows 完整包（约 110 MiB）会被跳过并由 GitHub 官方 / 镜像提供；Linux 完整包（约 81–96 MiB）、OTA 增量包与 Android APK 小于阈值，可由 Gitee 同步提供（0.2.0-alpha.3 已同步）；被跳过的资产及 GitHub 下载指引会写入 Gitee 发行版说明。Gitee 同步脚本以 GitHub 元数据中的大小与 SHA-256 为准（缺失摘要时仅从 GitHub 官方 `SHA256SUMS.txt` 补全），本地同名文件必须校验通过才会被上传，否则重新从 GitHub 下载并校验；GitHub API 不可用时回退本地 `manifest.json` / `SHA256SUMS.txt`，缺少可信校验值的文件拒绝上传；Gitee 已有同名附件按摘要 / 大小核对，摘要未知时流式下载计算 SHA-256 后再决定跳过或删除重传，下载缓存使用系统临时目录并在结束时清理。当前源码版本为 `0.2.0-alpha.4`（已发布为预发布；Android `versionName` `0.2.0-alpha.4` / `versionCode` 9，沿用同一签名）；历史 `v0.2.0-alpha.2` 的 Gitee 发行版仅同步了 Android APK、`manifest.json` 与 `SHA256SUMS.txt`，`v0.2.0-alpha.3` 的 Gitee 发行版已同步 Linux 完整包、5 个 OTA 增量包、Android APK、`manifest.json` 与 `SHA256SUMS.txt`（2 个 Windows 完整包因超过 100 MiB 未上传）。
 
 ## 4. 服务端 API
 
@@ -454,7 +454,7 @@ for attempt in 1..3:
 - **健康检查**：`HEALTHCHECK` 通过 Node 的 `fetch` 读取运行时 `process.env.PORT || 8787` 请求 `/api/health`，自定义 `PORT` 时不会误判；`EXPOSE 8787`、`VOLUME ["/data"]`。
 - **持久化与属主**：`docker-compose.yml` 使用命名卷 `lanstock-data:/data`（首次挂载继承镜像中 `/data` 的 `node` 属主），并把 `LANSTOCK_STORAGE_TOKEN`、`LANSTOCK_STORAGE_NAME`、`LANSTOCK_IMAGE_MAX_FILES`、`LANSTOCK_IMAGE_MAX_TOTAL_BYTES` 传入容器。若改为宿主机目录 bind mount（如 `./data:/data`），需先在宿主机执行 `chown -R 1000:1000 ./data`。`Dockerfile` 镜像内安装阶段使用 `--ignore-scripts` 避免执行依赖安装脚本。
 - **构建上下文**：`.dockerignore` 排除 `node_modules`、`dist*`、`build*`、`release`、`cache`、`coverage`、测试报告、`.git`、`.github`、`android`、`docs`、`third_party`、`research`、`.env*`、各类证书 / 密钥 / 凭据文件、`data`、日志及本地启动脚本，避免把开发产物与密钥带入镜像。
-- **未验证**：本轮未实际执行镜像构建与容器运行，首次部署请在目标环境执行 `docker compose up -d --build` 并核对健康检查与 `/data` 写入。
+- **部署**：首次部署请在目标环境执行 `docker compose up -d --build` 并核对健康检查与 `/data` 写入。
 
 ## 5. 安全与威胁模型
 
@@ -527,7 +527,7 @@ for attempt in 1..3:
 
 | 层 | 工具 | 位置 | 覆盖重点 |
 | --- | --- | --- | --- |
-| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密与信封参数边界（KDF / GCM / 盐 / IV）、同步数据字段 / 时间 / URL 校验、合并与 R05 重复冲正 / R06 重复扫码去重、R07 归档后补货自动恢复、真实成本优先的零差额重放、零库存元数据改价写 `delta: 0` 流水、合并导入单事务、盘点缺数量跳过、演示数据隔离、备份恢复先校验后替换、CSV 公式注入转义、`delta = 0` 调价展示、纯型号扫码出库、多标签页写锁与跨标签广播、同步上传期间 pending、演示数据、系统身份回退/旧默认迁移/自定义保留、批量资料补全、零价格成本调整与重放撤销、补全任务互斥与抢占、同步提交设备身份、主图缓存 LRU / 惰性加载、主图同步 OAuth 续期与 401/403/429 退避、自动更新版本选择 / OTA 与新完整包及旧完整包优先级 / 多源元数据合并 / 校验清单 / 测速排序 / URL 与路径穿越防护 / 控制器状态机 / 下载失败重试与 `error` 字段、7z / tar.xz / 旧格式安全解压与 `stderr` 排空、OTA 替换与回滚、Windows 跨盘复制回退、安装写探针与失败日志、自替换脚本、Gitee 同步校验 |
+| 领域 / 解析 / 仓储 / 同步单元 | Vitest + fake-indexeddb | `tests/unit/*` | 成本、FIFO、撤销、去重、CSV/XLSX 解析、HTML 兼容、LCEDA 映射、加解密与信封参数边界（KDF / GCM / 盐 / IV）、同步数据字段 / 时间 / URL 校验、合并与重复冲正 / 重复扫码去重、归档后补货自动恢复、真实成本优先的零差额重放、零库存元数据改价写 `delta: 0` 流水、合并导入单事务、盘点缺数量跳过、演示数据隔离、备份恢复先校验后替换、CSV 公式注入转义、`delta = 0` 调价展示、纯型号扫码出库、多标签页写锁与跨标签广播、同步上传期间 pending、演示数据、系统身份回退/旧默认迁移/自定义保留、批量资料补全、零价格成本调整与重放撤销、补全任务互斥与抢占、同步提交设备身份、主图缓存 LRU / 惰性加载、主图同步 OAuth 续期与 401/403/429 退避、自动更新版本选择 / OTA 与新完整包及旧完整包优先级 / 多源元数据合并 / 校验清单 / 测速排序 / URL 与路径穿越防护 / 控制器状态机 / 下载失败重试与 `error` 字段、7z / tar.xz / 旧格式安全解压与 `stderr` 排空、OTA 替换与回滚、Windows 跨盘复制回退、安装写探针与失败日志、自替换脚本、Gitee 同步校验 |
 | 服务端路由 / 代理单元 | Vitest + 注入 fetch + 临时 HTTP 监听 | `tests/server/*` | LCEDA 与 HTML 两套解析、输入校验、缓存 / LRU / 并发、立创主图位图白名单 / 流式 2 MB 上限 / 逐跳重定向校验 / 独立 CSP、Git 三平台请求 / 错误 / 冲突 / GitLab `encoding=base64` 往返 / GitHub 大文件 raw 回退、OAuth 设备授权开始/轮询/刷新/错误映射/Client ID 优先级/内置默认/超时、分桶限流（429、Retry-After、分桶隔离、health 豁免、可关闭）、按路由请求体上限（1 MB / 25 MB）、团队存储配额与严格 Base64 / 字节校验、快照外部变更感知、系统身份接口与本机回环/代理防护、OAuth 路由与桌面令牌、静态托管、CSP、脱敏 |
 | 端到端 | Playwright（本机 Chrome） | `tests/e2e/*` | 全部主要用户路径、默认设备名/用户名自动获取与手动修改保留、Android 返回键层级导航与覆盖层关闭、模拟双端同步（创建 / 加入 / 离线合并 / 口令错误 / 更正）、GitHub OAuth 直登界面（内置默认、自定义 Client ID、一次性代码、轮询、登录、手机端手动打开授权页）、PWA 离线、移动端、在线立创搜索、库存立创资料后台 / 主动补全、跳过剩余价格与成本调整撤销、设置页软件更新状态 / 自动检查下载 / 手动更新 / 安装失败提示与重试下载入口、生产 CSP 下标签预览自动打印与按钮点击（断言无 CSP 违规） |
 | 团队服务器存储 | Vitest（临时文件目录 / 内存传输）与 Playwright（独立临时服务器） | `tests/server/storage.test.ts`、`tests/server/review-storage-hardening.test.ts`、`tests/unit/server-storage.test.ts`、`tests/e2e/serverStorage.spec.ts` | 服务端持久化、令牌认证、乐观锁并发冲突、原子写与损坏保护、格式 / 演示数据校验、快照外部替换感知、主图配额与严格校验、路由与 CORS；客户端合并重试、拉取不丢失本地改动、拉取等待期间本机新增数据的 pending 判定、上传等待期间新增数据的 pending 判定、会话代次 / 退出后旧任务失效、Web 跨源 HTTPS 拒绝、清除本地数据后从服务器恢复、本地破坏性操作保护、与 Git 同步互斥、退出回本地模式 |
@@ -546,15 +546,13 @@ pnpm test:e2e        # Playwright 端到端（本机 Chrome）
 pnpm run build       # Web 构建（tsc + vite build + tsup server）
 ```
 
-`pnpm run typecheck`、`pnpm run lint`、`pnpm test` 与 `pnpm run build` 会由 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `push` / `pull_request` 时以 Node.js 24、pnpm 12.31.0 自动执行。测试数量与结果以实际命令输出为准；在线立创与跨端演练依赖外网、模拟器或本地工具链，开发与测试命令见 [README · 测试与验证](../README.md#测试与验证)。
+`pnpm run typecheck`、`pnpm run lint`、`pnpm test` 与 `pnpm run build` 会由 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `push` / `pull_request` 时以 Node.js 24、pnpm 12.31.0 自动执行。在线立创与跨端演练依赖外网、模拟器或本地工具链，开发与测试命令见 [README · 测试与验证](../README.md#测试与验证)。
 
-已知限制与未验证事项：
+已知限制：
 
-- 已验证：GitHub Actions Linux CI（typecheck、lint、全量单元测试、Web 构建）、Windows 本机全量单元测试与 Playwright E2E、Windows Electron ↔ Android 16（API 36，x86_64）模拟器的跨端加密同步演练，以及正式签名 APK 在同款模拟器上的安装、冷启动与关于页版本显示（`v0.2.0-alpha.4`）。
-- 尚未验证：Docker 多阶段镜像未实际构建 / 运行；Android 真机安装、应用内更新与打印未在物理设备上验证（跨端演练默认仅操作模拟器上的 E2E 包）；GitHub 大于 1 MB 文件的 raw 回退与 GitLab `encoding=base64` 由模拟请求 / 单元测试覆盖，尚未连接真实大文件仓库或真实 GitLab 实例验证。
 - 主图 Git 同步仍为每张图片一个提交（1.5 秒节流仅为缓解限流与历史膨胀）；Android 原生插件已有 `cancelDownload` 能力，但设置页暂无取消按钮。
 - 限流状态为单进程内存计数，多实例部署需在上层网关统一限流；置于反向代理后按代理地址计数。
-- `tsconfig.json` 已开启 `noUnusedLocals` / `noUnusedParameters`（未使用项与参数会阻断 `typecheck`）；ESLint 的 `no-unused-vars` 保持关闭以避免与 TypeScript 重复报告，Lint 侧重高价值正确性规则并在 CI 中以 `--max-warnings=0` 语义执行（`pnpm run lint` 当前为 0 error / 0 warning）。
+- `tsconfig.json` 已开启 `noUnusedLocals` / `noUnusedParameters`（未使用项与参数会阻断 `typecheck`）；ESLint 的 `no-unused-vars` 保持关闭以避免与 TypeScript 重复报告，Lint 侧重高价值正确性规则并在 CI 中以 `--max-warnings=0` 语义执行。
 
 ---
 
