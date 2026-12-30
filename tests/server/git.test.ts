@@ -164,7 +164,7 @@ describe('GitHub provider', () => {
     expect(call.method).toBe('GET');
     expect(call.url).toBe('https://api.github.com/user');
     expect(call.body).toBeUndefined();
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(call.headers['authorization']).toBe(`Bearer ${GH_TOKEN}`);
     expect(call.headers['accept']).toBe('application/vnd.github+json');
     expect(call.headers['x-github-api-version']).toBe('2022-11-28');
@@ -204,7 +204,7 @@ describe('GitHub provider', () => {
     expect(call.headers['authorization']).toBe(`Bearer ${GH_TOKEN}`);
     expect(call.headers['accept']).toBe('application/vnd.github+json');
     expect(call.headers['x-github-api-version']).toBe('2022-11-28');
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(parseJsonBody(call)).toEqual({
       name: 'lanstock-data',
       description: 'LanStock 同步仓库',
@@ -784,7 +784,7 @@ describe('Gitee provider', () => {
     expect(call.url).toBe(`https://gitee.com/api/v5/user?access_token=${encodeURIComponent(token)}`);
     expect(call.url).toContain('access_token=gitee_tok%2Ben%2F%3D');
     expect(new URL(call.url).searchParams.get('access_token')).toBe(token);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(call.headers['accept']).toBe('application/json');
     expect(call.headers['authorization']).toBeUndefined();
     expect(call.body).toBeUndefined();
@@ -814,7 +814,7 @@ describe('Gitee provider', () => {
     expect(call.url).toBe('https://gitee.com/api/v5/user/repos');
     expect(call.url).not.toContain(GITEE_TOKEN);
     expect(call.headers['content-type']).toBe('application/x-www-form-urlencoded');
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(call.headers['accept']).toBe('application/json');
     expect(call.headers['authorization']).toBeUndefined();
     const form = formBody(call);
@@ -883,7 +883,7 @@ describe('Gitee provider', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe('GET');
     expect(calls[0].url).toBe(`https://gitee.com/api/v5/repos/ns-owner/lanstock-data?access_token=${GITEE_TOKEN}`);
-    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(calls[0].body).toBeUndefined();
     expect(result.repo).toEqual({
       provider: 'gitee',
@@ -926,7 +926,7 @@ describe('Gitee provider', () => {
     expect(calls[0].url).toBe(
       `https://gitee.com/api/v5/repos/gitee-user/lanstock-data/contents/lanstock/sync%20%E6%95%B0%E6%8D%AE.json?access_token=${GITEE_TOKEN}&ref=master`
     );
-    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(calls[0].headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(calls[0].body).toBeUndefined();
   });
 
@@ -956,7 +956,7 @@ describe('Gitee provider', () => {
     expect(call.url).toBe('https://gitee.com/api/v5/repos/gitee-user/lanstock-data/contents/lanstock/sync.json');
     expect(call.url).not.toContain(GITEE_TOKEN);
     expect(call.headers['content-type']).toBe('application/x-www-form-urlencoded');
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     const form = formBody(call);
     expect([...form.keys()].sort()).toEqual(['access_token', 'branch', 'content', 'message']);
     expect(form.get('access_token')).toBe(GITEE_TOKEN);
@@ -1103,7 +1103,7 @@ describe('GitLab provider', () => {
     expect(call.method).toBe('GET');
     expect(call.url).toBe('https://gitlab.com/api/v4/user');
     expect(call.headers['private-token']).toBe(GL_TOKEN);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(call.headers['accept']).toBe('application/json');
     expect(call.headers['authorization']).toBeUndefined();
     expect(call.body).toBeUndefined();
@@ -1139,7 +1139,7 @@ describe('GitLab provider', () => {
     expect(call.url).toBe('https://gitlab.com/api/v4/projects');
     expect(call.headers['content-type']).toBe('application/json');
     expect(call.headers['private-token']).toBe(GL_TOKEN);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     expect(parseJsonBody(call)).toEqual({
       name: 'lanstock-data',
       path: 'lanstock-data',
@@ -1300,7 +1300,7 @@ describe('GitLab provider', () => {
     expect(call.url).toBe('https://gitlab.com/api/v4/projects/4242/repository/files/lanstock%2Fsync.json');
     expect(call.headers['content-type']).toBe('application/json');
     expect(call.headers['private-token']).toBe(GL_TOKEN);
-    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.4');
+    expect(call.headers['user-agent']).toBe('LanStock/0.2.0-alpha.5');
     const body = parseJsonBody(call);
     expect(body).toEqual({
       branch: 'main',
