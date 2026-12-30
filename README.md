@@ -67,7 +67,7 @@ docker compose up -d --build
 - **出库**：手动出库、扫码出库、BOM 配料（缺料分析、FIFO 分配、部分出库）、批量出库。
 - **流水与数据**：可追溯的入库 / 出库 / 盘点 / 调价流水，撤销使用冲正单保留审计记录；支持 CSV / Excel / JSON 导入导出、库存备份与完整备份恢复。
 - **多端同步**：Git 私有仓库端到端加密同步；全部文本字段、成本与主图资产跨设备同步；合并支持去重、成本重算与离线并发编辑。
-- **立创资料与更新**：立创主图、参数与价格按需补全；桌面与 Android 应用支持多渠道检查、下载并校验更新。
+- **立创资料与更新**：立创主图、参数与价格按需补全；桌面与 Android 应用支持自动检查、下载并校验更新。
 
 各流程的详细操作与注意事项见[用户指南](docs/USER_GUIDE.md)，数据模型、同步协议与安全设计见[架构说明](docs/ARCHITECTURE.md)。
 
@@ -81,7 +81,7 @@ docker compose up -d --build
 | Linux 桌面 | x64 / arm64 / armv7l | 解压 `.tar.xz` 后运行 `./LanStock` |
 | Android | universal | 安装 APK（Android 8.0+） |
 
-安装包可从 [GitHub Releases](https://github.com/lantiosity/LanStock/releases) 或 [Gitee 发行版](https://gitee.com/ytisoitnal/lanstock/releases) 获取。桌面端未做商业代码签名，Windows 可能显示 SmartScreen 提示；Android 为本地发布密钥自签名，首次安装需允许未知来源。构建方法、签名说明与格式细节见[独立软件发布说明](docs/RELEASE.md)。
+安装包可从 [GitHub Releases](https://github.com/lantiosity/LanStock/releases) 获取。桌面端未做商业代码签名，Windows 可能显示 SmartScreen 提示；Android 为本地发布密钥自签名，首次安装需允许未知来源。构建方法、签名说明与格式细节见[独立软件发布说明](docs/RELEASE.md)。
 
 ## 团队服务器存储
 

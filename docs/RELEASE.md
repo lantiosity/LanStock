@@ -2,17 +2,17 @@
 
 本说明介绍 LanStock 独立软件的安装、运行、签名与从源码构建发布的方法。独立软件与 Web/PWA 共用同一套界面和本地优先引擎：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接；各端可在本地模式通过专用 Git 私有仓库交换 `lanstock-sync.json`（启用端到端加密时使用 AES-256-GCM），也可以连接团队自己的 LanStock 服务器集中保存库存。
 
-当前源码版本为 **0.2.0-rc.1**，是 0.2.0 系列的候选发布版本（release candidate, pre-release），汇总 0.2.0-alpha.1 至 0.2.0-alpha.5 的累积更改，不改变安装包格式、同步快照格式或数据格式，主要内容如下：
+当前源码版本为 **0.2.0-rc.1**（已发布为预发布），是 0.2.0 系列的候选发布版本（release candidate, pre-release），汇总 0.2.0-alpha.1 至 0.2.0-alpha.5 的累积更改，不改变安装包格式、同步快照格式或数据格式，主要内容如下：
 
 - **立创资料、价格与成本调整（alpha.1–alpha.2）**：入库、订单导入、立创搜索、手动入库与库存导入自动补全立创主图、规格参数、类目、品牌、封装、描述、数据手册与商品链接，主图可切换为类目图标且偏好随同步 / 备份保留；库存页「补全立创信息」与空闲后台补全只补缺失字段，共享任务锁、显示进度、支持取消与跳过剩余价格。已有非 0 单价永不查询、不导入、不覆盖；价格补全按当前库存数量匹配阶梯价，以可撤销的「立创价格补全」成本调整流水（`delta = 0`）记录并随同步重放。库存导入先保存库存、随后由全局后台队列补全零单价条目；快速立创价格接口提供结果缓存、并发请求合并与异常回退旧搜索接口。
 - **完整同步、主图与设备身份（alpha.1–alpha.4）**：物料全部文本字段（规格参数、成本 / 估值、备注、主图地址、图标偏好等）随库存同步，合并后由流水重放；立创主图本机空闲缓存（IndexedDB v2 `images` 表）与 Git `lanstock-images/` / 团队服务器 `images/` 独立资产通道，主图不进入文本快照、不参与文本加密。同步提交以设备名称作为作者、由设备 ID 派生邮箱，GitHub / Gitee 同时设置提交者。加密信封、同步数据、备份与团队存储增加边界校验；修复重复撤销 / 重复扫码、同自然键离线条目、归档后补货、零库存改价重放、缺数量盘点、演示数据隔离、合并导入原子性与并发写入；后台主图与立创补全避开主同步，主图缓存按需加载并保留有界 LRU。
-- **应用内自动更新与桌面 OTA（alpha.3–alpha.4）**：桌面与 Android 应用启动检查 GitHub / Gitee 官方发行版，多渠道测速择优与失败回退，SHA-256 与包内版本双重校验后由用户确认安装；桌面提供 Windows 原生 7z、Linux `tar.xz` 完整包及仅含应用代码的 OTA 增量包（Electron 版本匹配时优先 OTA，否则完整包）。更新源与重定向采用白名单、体积上限、失败重试与安装错误提示；Windows 跨盘更新回退为复制、回滚前清理残缺目录并记录安装失败原因；Android 原生下载提供进度事件与取消能力。
+- **应用内自动更新与桌面 OTA（alpha.3–alpha.4）**：桌面与 Android 应用启动检查 GitHub 官方发行版（兼容历史 Gitee 镜像发行版来源），多渠道测速择优与失败回退，SHA-256 与包内版本双重校验后由用户确认安装；桌面提供 Windows 原生 7z、Linux `tar.xz` 完整包及仅含应用代码的 OTA 增量包（Electron 版本匹配时优先 OTA，否则完整包）。更新源与重定向采用白名单、体积上限、失败重试与安装错误提示；Windows 跨盘更新回退为复制、回滚前清理残缺目录并记录安装失败原因；Android 原生下载提供进度事件与取消能力。
 - **服务端、安全与构建（alpha.4）**：立创主图代理仅允许位图白名单、流式 2 MB 上限、逐跳重定向校验与独立 CSP；团队服务器增加图片配额、严格 Base64 / 字节校验、磁盘快照外部变更感知、按来源 IP 分接口限流与请求体上限；Docker 使用多阶段构建、仅生产依赖、非 root 运行并预置 `/data` 属主。修复 GitLab 写入编码与 GitHub 大于 1 MB 文件读取；Android 发布构建限制本地环境覆盖键、签名口令经环境变量传递并保护 `keystore.properties` 权限、联调包使用独立 `applicationId`；Linux armv7l 使用固化 Electron 校验哈希，非 Web 目标不生成 PWA 产物，启用严格未使用检查与 Lint。
 - **Android 性能、库存列表与设置导航（alpha.5）**：Android 下关闭毛玻璃、整页 / 弹层入场动画、固定渐变背景与卡片阴影，库存卡片启用内容可见性优化；库存页按当前视口只挂载卡片或表格，每批显示 60 条并通过「加载更多」追加，筛选 / 搜索 / 排序 / 状态页签变化时立即回到首批结果，筛选计数仍基于全部库存；搜索采用延迟更新，状态与抽屉筛选参数改为函数式更新，避免快速切换时旧状态覆盖新状态。图片缓存启动时逐条校验、限制同一图片的自动惰性加载，连续数据写入合并为尾随刷新，后台主图同步在页面不可见时暂停并降低 Android 本机同步频率。设置首页按「个性化」「工作区与数据」「软件」「相关功能」分组展示导航卡片，外观与主题、工作区与身份、演示数据与本机数据、软件更新为独立子页面，Android 返回键在设置子页先返回设置枢纽，关于页的外观入口直达外观子页。
 
-Android `versionName` 为 `0.2.0-rc.1`、`versionCode` 为 `11`，仍沿用现有发布签名密钥。已有本地记录、同步仓库与团队服务器库存可原地升级；0.2.0-alpha.2 及更早安装包不含应用内自动更新，升级到 0.2.0-alpha.3 需手动下载完整包安装一次（自 0.2.0-alpha.3 起支持应用内更新）。本版本为预发布（pre-release）候选版本，可从 GitHub Releases 或 Gitee 发行版下载。详细说明见下方“从源码构建”、[用户指南](USER_GUIDE.md)与[架构说明](ARCHITECTURE.md)。
+Android `versionName` 为 `0.2.0-rc.1`、`versionCode` 为 `11`，仍沿用现有发布签名密钥。已有本地记录、同步仓库与团队服务器库存可原地升级；0.2.0-alpha.2 及更早安装包不含应用内自动更新，升级到 0.2.0-alpha.3 需手动下载完整包安装一次（自 0.2.0-alpha.3 起支持应用内更新）。**本版本已发布为预发布（pre-release）**，仅通过 GitHub Releases 分发；Gitee 镜像仓库不再同步新版本，历史 alpha 发行版保持原样。详细说明见下方“从源码构建”、[用户指南](USER_GUIDE.md)与[架构说明](ARCHITECTURE.md)。
 
-源码与 GitHub Releases 位于公开仓库 [lantiosity/LanStock](https://github.com/lantiosity/LanStock)，Gitee 镜像仓库为 [ytisoitnal/lanstock](https://gitee.com/ytisoitnal/lanstock)。历史版本与安装包可在对应发行版页面查看；0.2.0-alpha.2 及更早安装包不含应用内自动更新。
+源码与 GitHub Releases 位于公开仓库 [lantiosity/LanStock](https://github.com/lantiosity/LanStock)，历史版本与安装包可在 Releases 页面查看；0.2.0-alpha.2 及更早安装包不含应用内自动更新。
 
 ## 目录
 
@@ -196,7 +196,7 @@ Get-FileHash .\desktop\LanStock-<version>-linux-x64-ota-electron45.8.2.tar.xz -A
 
 - **平台范围**：提供 Windows、Linux、Android 独立软件与 Web/PWA，不提供 macOS / iOS 应用。Linux 桌面需要常见图形库，并按第 2.2 节处理执行位与 `chrome-sandbox` 权限；Android 最低版本为 8.0。
 - **设备差异**：Android 上的摄像头对焦、文件保存、打印以及不同厂商 WebView 的表现可能随设备与系统版本不同；没有可用摄像头时可通过图片识别、粘贴二维码内容或手动录入完成操作，数据可通过“数据中心”导出备份。
-- **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店。应用内置多渠道自动更新：启动时并行检查 GitHub 与 Gitee Releases，从可用来源测速并选择下载源，校验 SHA-256 与包内版本后由用户确认安装；下载失败可在设置页重试，桌面安装失败在下次启动时提示原因。桌面端在 Electron 版本匹配时优先使用约 10 MiB 的 OTA 增量包，否则下载完整包；Android 更新需允许安装未知应用。升级 Android 时请使用同一签名密钥。
+- **签名与更新**：桌面构建未使用商业代码签名证书，Windows 可能显示 SmartScreen 提示；Android APK 使用本地自签名发布密钥，未上架应用商店。应用内置多渠道自动更新：启动时检查 GitHub Releases 并兼容历史 Gitee 镜像发行版来源，从可用来源测速并选择下载源，校验 SHA-256 与包内版本后由用户确认安装；下载失败可在设置页重试，桌面安装失败在下次启动时提示原因。桌面端在 Electron 版本匹配时优先使用约 10 MiB 的 OTA 增量包，否则下载完整包；Android 更新需允许安装未知应用。升级 Android 时请使用同一签名密钥。
 - **Git 平台与 OAuth**：企业自建 GitLab、Gitee 企业版暂不支持。OAuth 直接登录仅支持 GitHub 与 GitLab（GitLab 需 17.1+）。发布构建内置公开的 GitHub App / GitLab Client ID，不需要 Client Secret，前端不展示内置值并保留自定义入口；GitHub App 只申请 Contents 读写、Repository creation 读写与 Metadata 只读，仅能访问安装时授权的仓库（新建仓库按 GitHub 规则纳入），过期访问令牌在同步前自动续期；GitLab 的 OAuth `api` 权限覆盖账号可见项目，无法按单个项目收窄，建议仅用于个人或受信账号，或改用按项目授权的 Fine-grained PAT。刷新令牌过期/被撤销或 GitLab 令牌失效后需重新授权。Gitee 使用个人访问令牌。
 - **同步与备份**：同步仓库必须是专用私有仓库，公开仓库会被拒绝绑定；同步采用并集合并，不会传播删除。本地模式下数据只保存在各端本地，卸载应用、清除应用数据或删除桌面用户数据目录会丢失本地数据；完整备份不包含同步令牌与同步口令。团队服务器模式下本地清除不影响服务器副本，但服务器快照目录需由管理员备份。
 - **团队服务器**：需要自行部署与维护 LanStock 服务及 `LANSTOCK_STORAGE_TOKEN`；库存以 JSON 明文保存在服务器快照目录中，不提供端到端加密，安全边界依赖 HTTPS / VPN、访问令牌与服务器磁盘权限。主图资产默认限制 10,000 个文件 / 512 MiB（`LANSTOCK_IMAGE_MAX_FILES` / `LANSTOCK_IMAGE_MAX_TOTAL_BYTES` 可调）；API 默认按来源 IP 分桶限流（lcsc 300 次/分、立创图片 600 次/分、Git 600 次/分、团队存储 600 次/分，超限 429 + `Retry-After`，`/api/health` 豁免），JSON 请求体默认上限 1 MB、团队存储与 `git/file/put` 为 25 MB；限流为单进程内存计数，多实例部署需自行在上层处理。Docker 运行时以非 root 用户 `node`（uid/gid 1000）运行，compose 使用命名卷 `lanstock-data:/data`；改用宿主机目录挂载时需先 `chown -R 1000:1000`。团队模式与 Git 多端同步互斥，并会禁用本地清空、恢复备份与演示数据；本地数据清除后重新连接服务器即可恢复库存，服务器快照目录由管理员备份。
