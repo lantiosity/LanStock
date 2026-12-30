@@ -22,6 +22,10 @@ describe('Android 硬件返回的页面层级映射', () => {
       ['/sync', '/'],
       ['/storage', '/'],
       ['/settings', '/'],
+      ['/settings/appearance', '/settings'],
+      ['/settings/workspace', '/settings'],
+      ['/settings/data', '/settings'],
+      ['/settings/update', '/settings'],
       ['/unknown/path', '/']
     ];
     for (const [pathname, expected] of routes) {

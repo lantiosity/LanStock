@@ -54,7 +54,7 @@ function phaseBadge(phase: AppUpdatePhase, updateVersion?: string): { tone: 'gre
  * - 可手动检查、下载、重启安装（桌面）或打开系统安装程序（Android）；
  * - Web/PWA 显示由部署服务器更新的说明与发布页链接。
  */
-export function UpdateSettingsCard() {
+export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } = {}) {
   const { status, autoUpdate, busy, error } = useUpdateClientState();
   const toast = useToast();
   const confirm = useConfirm();
@@ -152,16 +152,18 @@ export function UpdateSettingsCard() {
 
   return (
     <section className="card settings-card update-card" id="software-update">
-      <div className="data-card-head">
-        <div>
-          <span className="eyebrow">SOFTWARE UPDATE</span>
-          <h2>软件更新</h2>
-          <p>
-            自动检查 GitHub 与 Gitee 公开仓库的新版本；下载前对 Gitee、GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。
-          </p>
+      {!embedded && (
+        <div className="data-card-head">
+          <div>
+            <span className="eyebrow">SOFTWARE UPDATE</span>
+            <h2>软件更新</h2>
+            <p>
+              自动检查 GitHub 与 Gitee 公开仓库的新版本；下载前对 Gitee、GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。
+            </p>
+          </div>
+          <span className="settings-card-icon blue"><RefreshCw size={21} /></span>
         </div>
-        <span className="settings-card-icon blue"><RefreshCw size={21} /></span>
-      </div>
+      )}
 
       {errorText && (
         <InlineAlert tone="danger" icon={<AlertTriangle size={17} />} title="更新未完成">

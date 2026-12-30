@@ -238,7 +238,7 @@ export default function About() {
                 <dd>{storageLabel}</dd>
               </div>
             </dl>
-            <Link to="/settings" className="about-inline-link">
+            <Link to="/settings/appearance" className="about-inline-link">
               <Palette size={14} /> 调整外观与主题 <ArrowRight size={14} />
             </Link>
           </section>

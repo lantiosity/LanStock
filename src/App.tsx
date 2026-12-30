@@ -61,7 +61,7 @@ export default function App() {
         <Route path="data" element={<DataCenter />} />
         <Route path="sync" element={<SyncCenter />} />
         <Route path="storage" element={<ServerStorage />} />
-        <Route path="settings" element={<Settings />} />
+        <Route path="settings/*" element={<Settings />} />
         <Route path="about" element={<About />} />
         <Route path="*" element={<NotFound />} />
       </Route>

@@ -24,6 +24,7 @@ export function getAndroidBackTarget(pathname: string): string | null {
   if (normalized === '/inbound' || normalized === '/outbound') return '/';
   if (normalized.startsWith('/inbound/')) return '/inbound';
   if (normalized.startsWith('/outbound/')) return '/outbound';
+  if (normalized.startsWith('/settings/')) return '/settings';
   return '/';
 }
 

@@ -17,7 +17,7 @@ const MODE_ICONS: Record<ThemeMode, typeof Sun> = {
   system: Monitor
 };
 
-export function ThemeSettingsCard() {
+export function ThemeSettingsCard({ embedded = false }: { embedded?: boolean } = {}) {
   const { preference, resolvedMode, systemPrefersDark, setPalette, setMode, resetPreference } = useTheme();
   const activePalette = getThemePalette(preference.palette);
   const activeMode = getThemeModeOption(preference.mode);
@@ -25,15 +25,21 @@ export function ThemeSettingsCard() {
     preference.palette === DEFAULT_THEME_PREFERENCE.palette && preference.mode === DEFAULT_THEME_PREFERENCE.mode;
 
   return (
-    <section className="card settings-card appearance-card" aria-labelledby="appearance-title">
-      <div className="data-card-head">
-        <div>
-          <span className="eyebrow">APPEARANCE</span>
-          <h2 id="appearance-title">外观与主题</h2>
-          <p>选择喜欢的配色与显示模式。修改会立即生效并保存在当前设备，不会同步到其他设备，也不会影响库存数据。</p>
+    <section
+      className="card settings-card appearance-card"
+      aria-labelledby={embedded ? undefined : 'appearance-title'}
+      aria-label={embedded ? '外观与主题选项' : undefined}
+    >
+      {!embedded && (
+        <div className="data-card-head">
+          <div>
+            <span className="eyebrow">APPEARANCE</span>
+            <h2 id="appearance-title">外观与主题</h2>
+            <p>选择喜欢的配色与显示模式。修改会立即生效并保存在当前设备，不会同步到其他设备，也不会影响库存数据。</p>
+          </div>
+          <span className="settings-card-icon appearance-card-icon"><Palette size={21} /></span>
         </div>
-        <span className="settings-card-icon appearance-card-icon"><Palette size={21} /></span>
-      </div>
+      )}
 
       <div className="appearance-section">
         <div className="appearance-section-head">

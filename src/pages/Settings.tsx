@@ -1,14 +1,16 @@
-import { useMemo, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
+  ChevronRight,
   CloudCog,
   DatabaseBackup,
   HardDrive,
   Info,
   Lock,
+  Palette,
+  RefreshCw,
   Save,
   Server,
   ShieldCheck,
@@ -22,20 +24,69 @@ import { useApp } from '@/context/AppContext';
 import { useConfirm } from '@/context/ConfirmContext';
 import { useToast } from '@/context/ToastContext';
 import { APP_VERSION } from '@shared/version';
-import { PageHeader, InlineAlert, SectionHeading } from '@/components/ui/Misc';
+import { PageHeader, InlineAlert } from '@/components/ui/Misc';
 import { Button } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Field';
-import { Badge } from '@/components/ui/Badge';
-import { BrandMark } from '@/components/layout/Logo';
 import { ThemeSettingsCard } from '@/components/settings/ThemeSettingsCard';
 import { UpdateSettingsCard } from '@/components/settings/UpdateSettingsCard';
+import { cn } from '@/lib/cn';
 import { formatDateTime, formatNumber } from '@/lib/format';
 import { inventoryTotals } from '@/lib/selectors';
 
+type SettingsSection = 'overview' | 'appearance' | 'workspace' | 'data' | 'update';
+
+function settingsSection(pathname: string): SettingsSection {
+  const segment = pathname.replace(/^\/settings\/?/, '').split('/')[0];
+  if (segment === 'appearance' || segment === 'workspace' || segment === 'data' || segment === 'update') {
+    return segment;
+  }
+  return 'overview';
+}
+
+type SettingsNavItem = {
+  to: string;
+  title: string;
+  description: string;
+  meta?: string;
+  icon: ReactNode;
+  tone: 'green' | 'blue' | 'amber' | 'purple';
+};
+
+function SettingsGroup({ title, items }: { title: string; items: SettingsNavItem[] }) {
+  return (
+    <section className="settings-group">
+      <h2 className="settings-group-title">{title}</h2>
+      <div className="settings-nav-list">
+        {items.map((item) => (
+          <Link key={item.to} to={item.to} className="card settings-nav-card">
+            <span className={cn('settings-nav-icon', item.tone)}>{item.icon}</span>
+            <span className="settings-nav-copy">
+              <strong>{item.title}</strong>
+              <small>{item.description}</small>
+              {item.meta && <em>{item.meta}</em>}
+            </span>
+            <ChevronRight size={18} aria-hidden="true" />
+          </Link>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export default function Settings() {
-  const { settings, items, movements, operations, syncConfig, serverStorage, devices, refresh } = useApp();
+  const {
+    settings,
+    items,
+    movements,
+    operations,
+    syncConfig,
+    serverStorage,
+    refresh
+  } = useApp();
   const toast = useToast();
   const confirm = useConfirm();
+  const location = useLocation();
+  const section = settingsSection(location.pathname);
   const [workspaceName, setWorkspaceName] = useState(settings.workspaceName);
   const [actorName, setActorName] = useState(settings.actorName);
   const [deviceName, setDeviceName] = useState(settings.deviceName);
@@ -51,9 +102,9 @@ export default function Settings() {
   const [launchedAt] = useState(() => Date.now());
 
   const totals = useMemo(() => inventoryTotals(items), [items]);
-  const demoItems = items.filter((i) => i.isDemo);
-  const demoMovements = movements.filter((m) => m.isDemo);
-  const demoOperations = operations.filter((o) => o.isDemo);
+  const demoItems = useMemo(() => items.filter((i) => i.isDemo), [items]);
+  const demoMovements = useMemo(() => movements.filter((m) => m.isDemo), [movements]);
+  const demoOperations = useMemo(() => operations.filter((o) => o.isDemo), [operations]);
   const demoCount = demoItems.length;
   const hasDemo = demoCount > 0 || demoMovements.length > 0 || demoOperations.length > 0;
   const connected = Boolean(syncConfig?.token && syncConfig?.repo);
@@ -186,83 +237,182 @@ export default function Settings() {
     }
   };
 
-  return (
-    <div className="settings-page">
-      <PageHeader
-        eyebrow="SETTINGS"
-        title="设置"
-        description="管理外观与主题、工作区信息、默认值、演示数据与数据存储方式。外观与工作区设置只保存在当前设备，不会同步到其他设备。"
-      />
+  const overviewGroups: Array<{ title: string; items: SettingsNavItem[] }> = [
+    {
+      title: '个性化',
+      items: [
+        {
+          to: '/settings/appearance',
+          title: '外观与主题',
+          description: '配色风格、浅色 / 深色与跟随系统',
+          meta: '修改立即生效并保存在本机',
+          icon: <Palette size={20} />,
+          tone: 'green'
+        }
+      ]
+    },
+    {
+      title: '工作区与数据',
+      items: [
+        {
+          to: '/settings/workspace',
+          title: '工作区与身份',
+          description: '工作区名称、操作人、设备名称与入库默认值',
+          meta: `当前工作区：${settings.workspaceName}`,
+          icon: <UserRound size={20} />,
+          tone: 'blue'
+        },
+        {
+          to: '/settings/data',
+          title: '演示数据与本机数据',
+          description: '载入 / 清除演示数据，清空本机库存与流水',
+          meta: `${formatNumber(totals.skuCount)} 条在库${hasDemo ? ` · ${formatNumber(demoCount)} 条演示` : ''}`,
+          icon: <Sparkles size={20} />,
+          tone: 'amber'
+        }
+      ]
+    },
+    {
+      title: '软件',
+      items: [
+        {
+          to: '/settings/update',
+          title: '软件更新',
+          description: '检查更新、自动下载、校验与安装',
+          meta: `当前版本 v${APP_VERSION}`,
+          icon: <RefreshCw size={20} />,
+          tone: 'blue'
+        },
+        {
+          to: '/about',
+          title: '关于 LanStock',
+          description: '版本信息、技术栈与数据隐私说明',
+          meta: `v${APP_VERSION}`,
+          icon: <Info size={20} />,
+          tone: 'purple'
+        }
+      ]
+    },
+    {
+      title: '相关功能',
+      items: [
+        {
+          to: '/sync',
+          title: '多端同步',
+          description: 'Git 私有仓库端到端加密同步',
+          meta: connected ? `${syncConfig?.provider} · ${syncConfig?.owner}/${syncConfig?.repo}` : '未连接',
+          icon: <CloudCog size={20} />,
+          tone: 'blue'
+        },
+        {
+          to: '/storage',
+          title: '团队服务器',
+          description: '集中保存库存，团队成员共享',
+          meta: serverMode ? `已连接 · ${serverStorage?.serverName || '团队库存服务器'}` : '未连接',
+          icon: <Server size={20} />,
+          tone: 'green'
+        },
+        {
+          to: '/data',
+          title: '数据中心',
+          description: 'CSV / Excel / JSON 导入导出与完整备份',
+          meta: '导入、导出与备份',
+          icon: <DatabaseBackup size={20} />,
+          tone: 'amber'
+        },
+        {
+          to: '/history',
+          title: '出入库流水',
+          description: '查看流水、筛选与撤销冲正',
+          meta: '查看与撤销',
+          icon: <HardDrive size={20} />,
+          tone: 'purple'
+        }
+      ]
+    }
+  ];
 
-      <div className="settings-grid">
-        <div className="settings-main">
-          <ThemeSettingsCard />
-          <UpdateSettingsCard />
-          <form className="card settings-card" onSubmit={handleSave} noValidate>
-            <div className="data-card-head">
-              <div>
-                <span className="eyebrow">WORKSPACE</span>
-                <h2>工作区与身份</h2>
-                <p>工作区名称显示在侧栏与导出信息中；操作人名称与设备名称默认自动获取当前系统用户名与设备名，并可在此修改。</p>
-              </div>
-              <span className="settings-card-icon"><UserRound size={21} /></span>
-            </div>
-            {formError && (
-              <InlineAlert tone="danger" icon={<AlertTriangle size={17} />} title="无法保存设置">
-                {formError}
-              </InlineAlert>
-            )}
-            <div className="form-grid two">
-              <Field label="工作区名称" required htmlFor="set-workspace" hint="例如：我的元件库 / 硬件实验室 / 项目 A 仓库">
-                <Input id="set-workspace" value={workspaceName} onChange={(e) => { setWorkspaceName(e.target.value); setFormError(''); }} maxLength={40} />
-              </Field>
-              <Field label="操作人名称" required htmlFor="set-actor" hint="默认自动获取当前系统用户名，可修改；记录在单据与流水上">
-                <Input id="set-actor" value={actorName} onChange={(e) => { setActorName(e.target.value); setFormError(''); }} maxLength={30} />
-              </Field>
-              <Field label="本机设备名称" required htmlFor="set-device" hint="默认自动获取当前设备名，可修改；作为同步仓库提交身份（作者/提交者）并在多端同步中区分不同设备">
-                <Input id="set-device" value={deviceName} onChange={(e) => { setDeviceName(e.target.value); setFormError(''); }} maxLength={40} />
-              </Field>
-              <Field label="默认库位" required htmlFor="set-location" hint="入库表单的默认库位；已有物料不会被改写">
-                <Input id="set-location" value={defaultLocation} onChange={(e) => { setDefaultLocation(e.target.value); setFormError(''); }} maxLength={40} />
-              </Field>
-              <Field label="默认供应商" htmlFor="set-supplier" hint="手动入库时的默认供应商名称">
-                <Input id="set-supplier" value={defaultSupplier} onChange={(e) => setDefaultSupplier(e.target.value)} maxLength={60} />
-              </Field>
-              <Field label="默认安全库存" htmlFor="set-mins" hint="新建物料时的默认补货提醒阈值；0 表示不提醒">
-                <Input
-                  id="set-mins"
-                  type="number"
-                  min={0}
-                  step={1}
-                  inputMode="numeric"
-                  value={defaultMinStock}
-                  onChange={(e) => { setDefaultMinStock(e.target.value); setFormError(''); }}
-                />
-              </Field>
-            </div>
-            <div className="settings-save-row">
-              <span className="settings-saved-hint">
-                {dirty ? '有尚未保存的修改' : <><CheckCircle2 size={14} /> 当前修改已保存</>}
-              </span>
-              <Button type="submit" icon={<Save size={16} />} loading={saving} disabled={!dirty || saving}>
-                保存设置
-              </Button>
-            </div>
-          </form>
-
+  let content: ReactNode;
+  if (section === 'appearance') {
+    content = (
+      <>
+        <PageHeader
+          backTo="/settings"
+          backLabel="返回设置"
+          eyebrow="SETTINGS · APPEARANCE"
+          title="外观与主题"
+          description="选择配色风格与显示模式；修改立即生效并保存在当前设备，不会同步或影响库存数据。"
+        />
+        <ThemeSettingsCard embedded />
+      </>
+    );
+  } else if (section === 'workspace') {
+    content = (
+      <>
+        <PageHeader
+          backTo="/settings"
+          backLabel="返回设置"
+          eyebrow="SETTINGS · WORKSPACE"
+          title="工作区与身份"
+          description="工作区名称显示在侧栏与导出信息中；操作人、设备名称与默认值仅保存在当前设备。"
+        />
+        <form className="card settings-card" onSubmit={handleSave} noValidate>
+          {formError && (
+            <InlineAlert tone="danger" icon={<AlertTriangle size={17} />} title="无法保存设置">
+              {formError}
+            </InlineAlert>
+          )}
+          <div className="form-grid two">
+            <Field label="工作区名称" required htmlFor="set-workspace" hint="例如：我的元件库 / 硬件实验室 / 项目 A 仓库">
+              <Input id="set-workspace" value={workspaceName} onChange={(e) => { setWorkspaceName(e.target.value); setFormError(''); }} maxLength={40} />
+            </Field>
+            <Field label="操作人名称" required htmlFor="set-actor" hint="默认自动获取当前系统用户名，可修改；记录在单据与流水上">
+              <Input id="set-actor" value={actorName} onChange={(e) => { setActorName(e.target.value); setFormError(''); }} maxLength={30} />
+            </Field>
+            <Field label="本机设备名称" required htmlFor="set-device" hint="默认自动获取当前设备名，可修改；作为同步仓库提交身份并在多端同步中区分不同设备">
+              <Input id="set-device" value={deviceName} onChange={(e) => { setDeviceName(e.target.value); setFormError(''); }} maxLength={40} />
+            </Field>
+            <Field label="默认库位" required htmlFor="set-location" hint="入库表单的默认库位；已有物料不会被改写">
+              <Input id="set-location" value={defaultLocation} onChange={(e) => { setDefaultLocation(e.target.value); setFormError(''); }} maxLength={40} />
+            </Field>
+            <Field label="默认供应商" htmlFor="set-supplier" hint="手动入库时的默认供应商名称">
+              <Input id="set-supplier" value={defaultSupplier} onChange={(e) => setDefaultSupplier(e.target.value)} maxLength={60} />
+            </Field>
+            <Field label="默认安全库存" htmlFor="set-mins" hint="新建物料时的默认补货提醒阈值；0 表示不提醒">
+              <Input
+                id="set-mins"
+                type="number"
+                min={0}
+                step={1}
+                inputMode="numeric"
+                value={defaultMinStock}
+                onChange={(e) => { setDefaultMinStock(e.target.value); setFormError(''); }}
+              />
+            </Field>
+          </div>
+          <div className="settings-save-row">
+            <span className="settings-saved-hint">
+              {dirty ? '有尚未保存的修改' : <><CheckCircle2 size={14} /> 当前修改已保存</>}
+            </span>
+            <Button type="submit" icon={<Save size={16} />} loading={saving} disabled={!dirty || saving}>
+              保存设置
+            </Button>
+          </div>
+        </form>
+      </>
+    );
+  } else if (section === 'data') {
+    content = (
+      <>
+        <PageHeader
+          backTo="/settings"
+          backLabel="返回设置"
+          eyebrow="SETTINGS · DATA"
+          title="演示数据与本机数据"
+          description="管理演示工作区与当前设备的库存数据。团队服务器模式下，本地演示与清空操作会停用。"
+        />
+        <div className="settings-stack">
           <div className="card settings-card">
-            <div className="data-card-head">
-              <div>
-                <span className="eyebrow">DEMO &amp; LOCAL DATA</span>
-                <h2>演示数据与本机数据</h2>
-                <p>
-                  {serverMode
-                    ? '团队服务器模式下，库存由服务器统一保存；演示数据、清空本机与恢复备份等本地数据操作暂不可用。'
-                    : '演示数据用于快速体验完整流程，全部带有演示标记，可一键清除且不影响真实数据。'}
-                </p>
-              </div>
-              <span className="settings-card-icon amber"><Sparkles size={21} /></span>
-            </div>
             <div className="settings-data-summary">
               <div><span>在库物料</span><strong>{formatNumber(totals.skuCount)}<small> 条</small></strong></div>
               <div><span>库存总量</span><strong>{formatNumber(totals.totalUnits)}<small> 件</small></strong></div>
@@ -311,63 +461,6 @@ export default function Settings() {
               </Button>
             </div>
           </div>
-        </div>
-
-        <aside className="settings-aside">
-          <div className="card about-card">
-            <div className="about-brand">
-              <BrandMark size={52} />
-              <div>
-                <strong>LanStock</strong>
-                <small>本地优先的元器件库存工作台 · v{APP_VERSION}</small>
-              </div>
-            </div>
-            <p>为电子工程师与小团队打造的库存软件：把立创订单、包装二维码与 BOM 配料串成清晰、可追溯的库存流水；支持本地优先与团队服务器集中存储，以及 Windows、Linux、Android 独立软件与 Web/PWA。</p>
-            <div className="about-tags">
-              <Badge tone="green">{serverMode ? '团队服务器存储' : '本地优先'}</Badge>
-              <Badge tone="blue">{serverMode ? '自动保存与共享' : '端到端加密同步'}</Badge>
-              <Badge tone="amber">多端独立软件</Badge>
-            </div>
-            <div className="about-meta">
-              <div><span>工作区 ID</span><code>{settings.deviceId.slice(0, 8)}…</code></div>
-              <div><span>同步设备</span><strong>{connected || serverMode ? `${devices.length} 台已登记` : '未连接'}</strong></div>
-            </div>
-            <Link to="/about" className="about-more-link">
-              查看关于页面 <ArrowRight size={14} />
-            </Link>
-          </div>
-
-          <div className="card settings-links-card">
-            <SectionHeading title="快捷入口" />
-            <Link to="/storage" className="settings-link-row">
-              <span className="settings-link-icon blue"><Server size={18} /></span>
-              <span>
-                <strong>团队服务器</strong>
-                <small>{serverMode && serverStorage ? `已连接 · ${serverStorage.serverName}` : '集中保存库存，团队成员共享'}</small>
-              </span>
-              <ArrowRight size={16} />
-            </Link>
-            <Link to="/data" className="settings-link-row">
-              <span className="settings-link-icon green"><DatabaseBackup size={18} /></span>
-              <span><strong>数据中心</strong><small>多格式导入导出与完整备份</small></span>
-              <ArrowRight size={16} />
-            </Link>
-            <Link to="/sync" className="settings-link-row">
-              <span className="settings-link-icon blue"><CloudCog size={18} /></span>
-              <span><strong>多端同步</strong><small>{connected ? `${syncConfig?.provider} · ${syncConfig?.owner}/${syncConfig?.repo}` : '连接 Git 私有仓库'}</small></span>
-              <ArrowRight size={16} />
-            </Link>
-            <Link to="/history" className="settings-link-row">
-              <span className="settings-link-icon amber"><HardDrive size={18} /></span>
-              <span><strong>出入库流水</strong><small>查看、导出与撤销冲正</small></span>
-              <ArrowRight size={16} />
-            </Link>
-            <Link to="/about" className="settings-link-row">
-              <span className="settings-link-icon green"><Info size={18} /></span>
-              <span><strong>关于 LanStock</strong><small>版本、技术栈、核心能力与应用信息</small></span>
-              <ArrowRight size={16} />
-            </Link>
-          </div>
 
           <div className="card settings-note-card">
             <h3><ShieldCheck size={18} /> 数据存在哪里？</h3>
@@ -386,17 +479,46 @@ export default function Settings() {
                 <li><CheckCircle2 size={15} /><span>Git 多端同步采用追加式流水并集，不依赖中心服务器，也不会上传同步令牌。</span></li>
               </ul>
             )}
-            <div className="settings-note-foot">
-              <Lock size={14} />
-              <span>上次启动：{formatDateTime(launchedAt)} · 仅用于本地会话</span>
-            </div>
           </div>
+        </div>
+      </>
+    );
+  } else if (section === 'update') {
+    content = (
+      <>
+        <PageHeader
+          backTo="/settings"
+          backLabel="返回设置"
+          eyebrow="SETTINGS · SOFTWARE UPDATE"
+          title="软件更新"
+          description="自动检查 GitHub 与 Gitee 公开仓库的新版本；下载前对 Gitee、GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。"
+        />
+        <UpdateSettingsCard embedded />
+      </>
+    );
+  } else {
+    content = (
+      <>
+        <PageHeader
+          eyebrow="SETTINGS"
+          title="设置"
+          description="按分类管理外观与主题、工作区与数据、软件更新及相关功能入口。"
+        />
+        <div className="settings-hub">
+          {overviewGroups.map((group) => (
+            <SettingsGroup key={group.title} title={group.title} items={group.items} />
+          ))}
+        </div>
+      </>
+    );
+  }
 
-          <div className="settings-help-callout">
-            <Info size={16} />
-            <span>想了解完整使用流程？打开项目根目录的 README.md，里面有每一步配图与多端同步的操作指引。</span>
-          </div>
-        </aside>
+  return (
+    <div className="settings-page">
+      {content}
+      <div className="settings-session-note settings-note-foot">
+        <Lock size={14} />
+        <span>上次启动：{formatDateTime(launchedAt)} · 仅用于本地会话</span>
       </div>
     </div>
   );
