@@ -2,12 +2,15 @@
 
 本说明介绍 LanStock 独立软件的安装、运行、签名与从源码构建发布的方法。独立软件与 Web/PWA 共用同一套界面和本地优先引擎：Windows / Linux 桌面端使用 Electron，Android 端使用 Capacitor WebView + 原生 HTTP 桥接；各端可在本地模式通过专用 Git 私有仓库交换 `lanstock-sync.json`（启用端到端加密时使用 AES-256-GCM），也可以连接团队自己的 LanStock 服务器集中保存库存。
 
-当前源码版本为 **0.2.0-alpha.5**（已发布为预发布），是 **预发布版本（pre-release）**，也是 0.2.0 系列的第五个 alpha。本版本基于 0.2.0-alpha.4，重点改善 Android 端流畅度、库存页签切换与设置页导航，不改变安装包格式、同步快照格式或数据格式，主要更新如下：
+当前源码版本为 **0.2.0-rc.1**，是 0.2.0 系列的候选发布版本（release candidate, pre-release），汇总 0.2.0-alpha.1 至 0.2.0-alpha.5 的累积更改，不改变安装包格式、同步快照格式或数据格式，主要内容如下：
 
-- **Android 性能与库存列表**：Android 下关闭毛玻璃、整页 / 弹层入场动画、固定渐变背景与卡片阴影，库存卡片启用内容可见性优化；库存页按当前视口只挂载卡片或表格（不再同时渲染两份完整列表），每批显示 60 条并通过「加载更多」追加，筛选、搜索、排序或状态页签变化时立即回到首批结果，筛选计数仍基于全部库存。搜索采用延迟更新，状态与筛选参数改为函数式更新，避免快速切换时旧状态覆盖新状态；图片缓存启动时逐条校验、同一图片每个页面会话最多自动惰性加载一次，连续数据写入合并为一次尾随刷新，后台主图同步在页面不可见时暂停并降低 Android 本机同步频率。
-- **设置页导航**：设置首页按「个性化」「工作区与数据」「软件」「相关功能」分组展示导航卡片，外观与主题、工作区与身份、演示数据与本机数据、软件更新为独立子页面，子页面顶部「返回设置」回到枢纽；Android 返回键在设置子页先返回设置枢纽；关于页的外观入口直达外观子页。
+- **立创资料、价格与成本调整（alpha.1–alpha.2）**：入库、订单导入、立创搜索、手动入库与库存导入自动补全立创主图、规格参数、类目、品牌、封装、描述、数据手册与商品链接，主图可切换为类目图标且偏好随同步 / 备份保留；库存页「补全立创信息」与空闲后台补全只补缺失字段，共享任务锁、显示进度、支持取消与跳过剩余价格。已有非 0 单价永不查询、不导入、不覆盖；价格补全按当前库存数量匹配阶梯价，以可撤销的「立创价格补全」成本调整流水（`delta = 0`）记录并随同步重放。库存导入先保存库存、随后由全局后台队列补全零单价条目；快速立创价格接口提供结果缓存、并发请求合并与异常回退旧搜索接口。
+- **完整同步、主图与设备身份（alpha.1–alpha.4）**：物料全部文本字段（规格参数、成本 / 估值、备注、主图地址、图标偏好等）随库存同步，合并后由流水重放；立创主图本机空闲缓存（IndexedDB v2 `images` 表）与 Git `lanstock-images/` / 团队服务器 `images/` 独立资产通道，主图不进入文本快照、不参与文本加密。同步提交以设备名称作为作者、由设备 ID 派生邮箱，GitHub / Gitee 同时设置提交者。加密信封、同步数据、备份与团队存储增加边界校验；修复重复撤销 / 重复扫码、同自然键离线条目、归档后补货、零库存改价重放、缺数量盘点、演示数据隔离、合并导入原子性与并发写入；后台主图与立创补全避开主同步，主图缓存按需加载并保留有界 LRU。
+- **应用内自动更新与桌面 OTA（alpha.3–alpha.4）**：桌面与 Android 应用启动检查 GitHub / Gitee 官方发行版，多渠道测速择优与失败回退，SHA-256 与包内版本双重校验后由用户确认安装；桌面提供 Windows 原生 7z、Linux `tar.xz` 完整包及仅含应用代码的 OTA 增量包（Electron 版本匹配时优先 OTA，否则完整包）。更新源与重定向采用白名单、体积上限、失败重试与安装错误提示；Windows 跨盘更新回退为复制、回滚前清理残缺目录并记录安装失败原因；Android 原生下载提供进度事件与取消能力。
+- **服务端、安全与构建（alpha.4）**：立创主图代理仅允许位图白名单、流式 2 MB 上限、逐跳重定向校验与独立 CSP；团队服务器增加图片配额、严格 Base64 / 字节校验、磁盘快照外部变更感知、按来源 IP 分接口限流与请求体上限；Docker 使用多阶段构建、仅生产依赖、非 root 运行并预置 `/data` 属主。修复 GitLab 写入编码与 GitHub 大于 1 MB 文件读取；Android 发布构建限制本地环境覆盖键、签名口令经环境变量传递并保护 `keystore.properties` 权限、联调包使用独立 `applicationId`；Linux armv7l 使用固化 Electron 校验哈希，非 Web 目标不生成 PWA 产物，启用严格未使用检查与 Lint。
+- **Android 性能、库存列表与设置导航（alpha.5）**：Android 下关闭毛玻璃、整页 / 弹层入场动画、固定渐变背景与卡片阴影，库存卡片启用内容可见性优化；库存页按当前视口只挂载卡片或表格，每批显示 60 条并通过「加载更多」追加，筛选 / 搜索 / 排序 / 状态页签变化时立即回到首批结果，筛选计数仍基于全部库存；搜索采用延迟更新，状态与抽屉筛选参数改为函数式更新，避免快速切换时旧状态覆盖新状态。图片缓存启动时逐条校验、限制同一图片的自动惰性加载，连续数据写入合并为尾随刷新，后台主图同步在页面不可见时暂停并降低 Android 本机同步频率。设置首页按「个性化」「工作区与数据」「软件」「相关功能」分组展示导航卡片，外观与主题、工作区与身份、演示数据与本机数据、软件更新为独立子页面，Android 返回键在设置子页先返回设置枢纽，关于页的外观入口直达外观子页。
 
-Android `versionName` 为 `0.2.0-alpha.5`、`versionCode` 为 `10`，仍沿用现有发布签名密钥。已有本地记录、同步仓库与团队服务器库存可原地升级；0.2.0-alpha.2 及更早安装包不含应用内自动更新，升级到 0.2.0-alpha.3 需手动下载完整包安装一次（自 0.2.0-alpha.3 起支持应用内更新）。**本版本已发布为预发布（pre-release）**，可从 GitHub Releases 或 Gitee 发行版下载。详细说明见下方“从源码构建”、[用户指南](USER_GUIDE.md)与[架构说明](ARCHITECTURE.md)。
+Android `versionName` 为 `0.2.0-rc.1`、`versionCode` 为 `11`，仍沿用现有发布签名密钥。已有本地记录、同步仓库与团队服务器库存可原地升级；0.2.0-alpha.2 及更早安装包不含应用内自动更新，升级到 0.2.0-alpha.3 需手动下载完整包安装一次（自 0.2.0-alpha.3 起支持应用内更新）。本版本为预发布（pre-release）候选版本，可从 GitHub Releases 或 Gitee 发行版下载。详细说明见下方“从源码构建”、[用户指南](USER_GUIDE.md)与[架构说明](ARCHITECTURE.md)。
 
 源码与 GitHub Releases 位于公开仓库 [lantiosity/LanStock](https://github.com/lantiosity/LanStock)，Gitee 镜像仓库为 [ytisoitnal/lanstock](https://gitee.com/ytisoitnal/lanstock)。历史版本与安装包可在对应发行版页面查看；0.2.0-alpha.2 及更早安装包不含应用内自动更新。
 
@@ -68,7 +71,7 @@ cd LanStock-linux-<arch>
 4. 数据保存在应用私有 WebView 存储中；清除应用数据或卸载会删除当前设备上的库存与同步令牌，请在“数据中心”导出备份。
 5. 正式 APK 使用本地生成的发布密钥自签名，关闭 WebView 调试、禁止明文 HTTP 流量；Android 硬件/手势返回键按页面层级返回：优先关闭打开的详情抽屉、对话框或菜单，入库/出库子页返回对应工作台，设置子页返回设置枢纽，其余顶层页面返回工作台首页，首页再返回退出应用（不按浏览器历史回退到任意上一页）。同步页的 GitHub App 安装、OAuth 帮助/授权页、访问令牌创建与仓库等外部链接会直接交给系统浏览器打开，不在应用 WebView 内加载。
 
-**发布签名密钥**：`pnpm run build:android` 首次运行会生成 `android/keystore/lanstock-release.jks` 与 `android/keystore.properties`（两者均被 Git 忽略，不应提交）。生成发布密钥时，随机口令只通过环境变量传给 `keytool`（`-storepass:env` / `-keypass:env`），不会出现在命令行参数或构建日志中；`android/keystore.properties` 在类 Unix 系统上以 `0600` 权限写入（其中仍保存口令供 Gradle 读取，请同样保护）。后续升级 APK 必须使用同一签名密钥，请妥善备份；丢失后无法覆盖安装已发布的同签名应用。`0.2.0-alpha.5` 继续沿用现有签名密钥，`versionCode` 为 `10`。
+**发布签名密钥**：`pnpm run build:android` 首次运行会生成 `android/keystore/lanstock-release.jks` 与 `android/keystore.properties`（两者均被 Git 忽略，不应提交）。生成发布密钥时，随机口令只通过环境变量传给 `keytool`（`-storepass:env` / `-keypass:env`），不会出现在命令行参数或构建日志中；`android/keystore.properties` 在类 Unix 系统上以 `0600` 权限写入（其中仍保存口令供 Gradle 读取，请同样保护）。后续升级 APK 必须使用同一签名密钥，请妥善备份；丢失后无法覆盖安装已发布的同签名应用。`0.2.0-rc.1` 继续沿用现有签名密钥，`versionCode` 为 `11`。
 
 ## 3. 多端同步互通
 
@@ -150,7 +153,7 @@ pnpm run verify:release
 pnpm run release:organize
 ```
 
-- **构建输出**：桌面与 Android 产物分别写入 `release/<version>/desktop/` 与 `release/<version>/android/`；桌面产物包括 Windows `.7z`、Linux `.tar.xz` 完整包，以及按架构生成的 OTA 增量包 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`。同时生成 `release/<version>/manifest.json`、`SHA256SUMS.txt`、`README.md` 以及顶层 `release/README.md`、`release/LATEST`。`release/`、`cache/`、`build/` 与 `android/app/build/` 为本地生成目录，不纳入 Git。`0.2.0-alpha.5` 沿用上述产物格式、文件名与 `manifest.json` 字段，也没有新增或调整发布渠道。
+- **构建输出**：桌面与 Android 产物分别写入 `release/<version>/desktop/` 与 `release/<version>/android/`；桌面产物包括 Windows `.7z`、Linux `.tar.xz` 完整包，以及按架构生成的 OTA 增量包 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`。同时生成 `release/<version>/manifest.json`、`SHA256SUMS.txt`、`README.md` 以及顶层 `release/README.md`、`release/LATEST`。`release/`、`cache/`、`build/` 与 `android/app/build/` 为本地生成目录，不纳入 Git。`0.2.0-rc.1` 沿用上述产物格式、文件名与 `manifest.json` 字段，也没有新增或调整发布渠道。
 - **Electron 版本**：Windows x64 / arm64 与 Linux x64 / arm64 使用 Electron 45.8.2；Linux armv7l 使用 Electron 40.10.6（可用 `LANSTOCK_ARMHF_ELECTRON_VERSION` 覆盖，但需确认目标版本存在 armv7l 资产）。OTA 包文件名携带对应 Electron 版本（`ota-electron45.8.2` / `ota-electron40.10.6`），客户端仅在自身运行时版本匹配时优先选用，否则回退下载完整包。
 - **索引维护**：每次登记产物时，发布脚本会自动重写版本说明、校验汇总和顶层索引；`pnpm run release:organize` 可在不重新构建的情况下校验清单与文件一致性并重新生成索引；`pnpm run verify:release` 进一步校验 SHA-256、大小、完整包的 PE/ELF 架构与 Linux 权限位、随包 `7za` 与许可文件、新归档格式（7z / tar.xz）与 OTA 内容（仅应用代码、版本一致）、APK 正式配置与桥接路由完整性。
 - **Lint 与 CI**：`pnpm run lint` 使用 ESLint 10（flat config，`eslint.config.mjs`），启用 React Hooks 规则与一批高价值正确性规则；CI 工作流 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `push` / `pull_request` 时以 Node.js 24、pnpm 12.31.0 运行 `pnpm run typecheck`、`pnpm run lint`、`pnpm test` 与 `pnpm run build`（Web）。Playwright E2E、Android Gradle 构建、Docker 镜像构建与跨端演练按需在本地或专用环境执行。
