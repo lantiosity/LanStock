@@ -441,6 +441,14 @@ describe('F05 完整备份恢复保留归档条目与后建条目的区分', () 
 
     const before = await repoA.loadSyncData();
     expect(before.items).toHaveLength(2);
+    // 离线合并同样必须区分“先归档后重建”：归档条目与归档之后新建的同自然键条目不归并。
+    const mergedWithoutPeer = mergeSyncData(before, emptySyncData(T(9))).merged;
+    expect(mergedWithoutPeer.items).toHaveLength(2);
+    expect(mergedWithoutPeer.items.find((item) => item.id === oldId)?.deletedAt).toBe(archived.deletedAt);
+    expect(mergedWithoutPeer.items.find((item) => item.id === activeId)).toMatchObject({
+      deletedAt: null,
+      stock: 7
+    });
     const restored = await repoB.restoreBackup({
       items: before.items,
       movements: before.movements,
