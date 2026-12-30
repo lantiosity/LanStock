@@ -2,15 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AppUpdateAsset, AppUpdateRelease, AppUpdateSource } from '@shared/contracts';
 import {
   UPDATE_GITHUB_MIRROR_PREFIXES,
-  UPDATE_GITEE_DOWNLOAD_PREFIX,
-  UPDATE_GITEE_RELEASES_API_URL,
   UPDATE_RELEASES_API_URL,
   compareUpdateVersions,
+  defaultUpdateChannelForVersion,
   findUpdateChecksumSources,
   getUpdateAssetSources,
-  isTrustedGiteeAssetUrl,
+  isAppUpdateChannel,
   isTrustedGithubAssetUrl,
   isPrereleaseVersion,
+  isUpdateAllowedForChannel,
   isTrustedUpdateSourceUrl,
   normalizeElectronVersion,
   parseSha256Sums,
@@ -18,7 +18,8 @@ import {
   probeUpdateSources,
   selectUpdateAsset,
   selectUpdateRelease,
-  selectUpdateReleaseFromChannels
+  selectUpdateReleaseFromChannels,
+  updateVersionChannel
 } from '../../shared/update';
 import { createUpdateController, type UpdateAdapter, type UpdateFetchLike } from '../../server/update';
 
@@ -28,18 +29,6 @@ function assetFor(version: string, name: string, sha = 'a'.repeat(64)): Record<s
     size: 12345,
     browser_download_url: `https://github.com/lantiosity/LanStock/releases/download/v${version}/${name}`,
     digest: `sha256:${sha}`
-  };
-}
-
-function giteeAssetFor(
-  version: string,
-  name: string,
-  over: Record<string, unknown> = {}
-): Record<string, unknown> {
-  return {
-    name,
-    browser_download_url: `${UPDATE_GITEE_DOWNLOAD_PREFIX}v${version}/${name}`,
-    ...over
   };
 }
 
@@ -63,21 +52,6 @@ function releaseFor(
     published_at: '2026-12-29T00:00:00Z',
     prerelease: over.prerelease ?? version.includes('-'),
     draft: over.draft ?? false,
-    assets
-  };
-}
-
-function giteeReleaseFor(
-  version: string,
-  over: { assets?: Record<string, unknown>[]; notes?: string; prerelease?: boolean } = {}
-): Record<string, unknown> {
-  const assets = over.assets ?? [giteeAssetFor(version, `LanStock-${version}-android-universal.apk`)];
-  return {
-    tag_name: `v${version}`,
-    name: `LanStock ${version}`,
-    body: over.notes ?? `Gitee release ${version}`,
-    created_at: '2026-12-30T00:00:00Z',
-    prerelease: over.prerelease ?? false,
     assets
   };
 }
@@ -213,103 +187,47 @@ describe('自动更新版本与发布选择', () => {
     expect(selected?.asset?.sources?.map((source) => source.kind)).toEqual(['github', 'github-mirror', 'github-mirror', 'github-mirror']);
   });
 
-  it('合并 GitHub 与 Gitee 同版本资产：保留两端下载源并使用 GitHub 摘要与元数据', () => {
-    const name = 'LanStock-0.3.0-android-universal.apk';
-    const githubUrl = `https://github.com/lantiosity/LanStock/releases/download/v0.3.0/${name}`;
-    const giteeUrl = `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/${name}`;
-    const merged = selectUpdateReleaseFromChannels(
-      { github: [releaseFor('0.3.0')], gitee: [giteeReleaseFor('0.3.0')] },
-      '0.2.0-alpha.2',
-      'android',
-      'universal'
-    );
-    expect(merged).toMatchObject({
-      version: '0.3.0',
-      notes: 'Release 0.3.0',
-      htmlUrl: 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0'
-    });
-    expect(merged?.asset).toEqual({
-      name,
-      url: githubUrl,
-      size: 12345,
-      sha256: 'a'.repeat(64),
-      packageKind: 'full',
-      sources: [
-        { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' },
-        { id: 'github', label: 'GitHub 官方', url: githubUrl, kind: 'github' },
-        ...expectedMirrorSources(githubUrl)
-      ]
-    });
+  it('更新渠道按 Alpha / RC / Release 筛选候选版本，默认渠道由当前版本类型决定', () => {
+    const alphaOnly = [
+      releaseFor('0.3.0-alpha.1'),
+      releaseFor('0.3.0-beta.1')
+    ];
+    const rcAndStable = [...alphaOnly, releaseFor('0.3.0-rc.1'), releaseFor('0.3.0')];
+    expect(selectUpdateRelease(rcAndStable, '0.2.0', 'android', 'universal', undefined, 'release')?.version).toBe('0.3.0');
+    expect(selectUpdateRelease(rcAndStable, '0.2.0', 'android', 'universal', undefined, 'rc')?.version).toBe('0.3.0');
+    expect(selectUpdateRelease(rcAndStable, '0.2.0', 'android', 'universal', undefined, 'alpha')?.version).toBe('0.3.0');
+    expect(selectUpdateRelease(alphaOnly, '0.2.0', 'android', 'universal', undefined, 'release')).toBeNull();
+    expect(selectUpdateRelease(alphaOnly, '0.2.0', 'android', 'universal', undefined, 'rc')).toBeNull();
+    expect(selectUpdateRelease(alphaOnly, '0.2.0', 'android', 'universal', undefined, 'alpha')?.version).toBe('0.3.0-beta.1');
+    const rcOnly = [releaseFor('0.3.0-rc.1')];
+    expect(selectUpdateRelease(rcOnly, '0.2.0', 'android', 'universal', undefined, 'release')).toBeNull();
+    expect(selectUpdateRelease(rcOnly, '0.2.0', 'android', 'universal', undefined, 'rc')?.version).toBe('0.3.0-rc.1');
+    expect(selectUpdateRelease(rcOnly, '0.2.0', 'android', 'universal', undefined, 'alpha')?.version).toBe('0.3.0-rc.1');
+
+    expect(updateVersionChannel('0.2.0')).toBe('release');
+    expect(updateVersionChannel('0.2.0-rc.1')).toBe('rc');
+    expect(updateVersionChannel('0.2.0-alpha.1')).toBe('alpha');
+    expect(updateVersionChannel('0.2.0-beta.1')).toBe('alpha');
+    expect(updateVersionChannel('0.2.0', true)).toBe('alpha');
+    expect(isUpdateAllowedForChannel('0.2.0-rc.1', true, 'release')).toBe(false);
+    expect(isUpdateAllowedForChannel('0.2.0-rc.1', true, 'rc')).toBe(true);
+    expect(isUpdateAllowedForChannel('0.2.0-alpha.1', true, 'rc')).toBe(false);
+    expect(isUpdateAllowedForChannel('0.2.0-alpha.1', true, 'alpha')).toBe(true);
+    expect(defaultUpdateChannelForVersion('0.2.0')).toBe('release');
+    expect(defaultUpdateChannelForVersion('0.2.0-rc.1')).toBe('rc');
+    expect(defaultUpdateChannelForVersion('0.2.0-alpha.1')).toBe('alpha');
+    expect(defaultUpdateChannelForVersion('0.2.0-beta.1')).toBe('alpha');
+    expect(isAppUpdateChannel('alpha')).toBe(true);
+    expect(isAppUpdateChannel('gitee')).toBe(false);
   });
 
-  it('仅 Gitee 发布的版本可使用 Gitee 来源与校验摘要，拒绝非官方 Gitee 地址', () => {
-    const name = 'LanStock-0.3.0-android-universal.apk';
-    const giteeUrl = `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/${name}`;
-    const onlyGitee = selectUpdateReleaseFromChannels(
-      { gitee: [giteeReleaseFor('0.3.0', { assets: [giteeAssetFor('0.3.0', name, { digest: `sha256:${'d'.repeat(64)}`, size: 88 })] })] },
-      '0.2.0-alpha.2',
-      'android',
-      'universal'
-    );
-    expect(onlyGitee).toMatchObject({
-      version: '0.3.0',
-      htmlUrl: 'https://gitee.com/ytisoitnal/lanstock/releases/tag/v0.3.0',
-      asset: {
-        name,
-        url: giteeUrl,
-        size: 88,
-        sha256: 'd'.repeat(64),
-        sources: [{ id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' }]
-      }
-    });
-    const evilGitee = giteeReleaseFor('0.3.0', {
-      assets: [
-        {
-          name,
-          browser_download_url: `https://evil.example/ytisoitnal/lanstock/releases/download/v0.3.0/${name}`
-        }
-      ]
-    });
-    expect(selectUpdateReleaseFromChannels({ gitee: [evilGitee] }, '0.2.0-alpha.2', 'android', 'universal')).toBeNull();
-  });
-
-  it('两端摘要或大小冲突时丢弃不一致的 Gitee 来源；两端校验清单仅取官方地址', () => {
-    const name = 'LanStock-0.3.0-android-universal.apk';
-    const giteeWrongDigest = giteeReleaseFor('0.3.0', {
-      assets: [giteeAssetFor('0.3.0', name, { digest: `sha256:${'f'.repeat(64)}` })]
-    });
-    const merged = selectUpdateReleaseFromChannels(
-      { github: [releaseFor('0.3.0')], gitee: [giteeWrongDigest] },
-      '0.2.0-alpha.2',
-      'android',
-      'universal'
-    );
-    expect(merged?.asset?.sha256).toBe('a'.repeat(64));
-    expect(merged?.asset?.sources?.some((source) => source.kind === 'gitee')).toBe(false);
-    const giteeWrongSize = giteeReleaseFor('0.3.0', {
-      assets: [giteeAssetFor('0.3.0', name, { size: 999 })]
-    });
-    const bySize = selectUpdateReleaseFromChannels(
-      { github: [releaseFor('0.3.0')], gitee: [giteeWrongSize] },
-      '0.2.0-alpha.2',
-      'android',
-      'universal'
-    );
-    expect(bySize?.asset?.sources?.some((source) => source.kind === 'gitee')).toBe(false);
-
+  it('校验清单只取 GitHub 官方地址，SHA256SUMS.txt 解析支持常见格式', () => {
     const checksumName = 'SHA256SUMS.txt';
     const channels = {
-      github: [releaseFor('0.3.0', { assets: [assetFor('0.3.0', checksumName)] })],
-      gitee: [giteeReleaseFor('0.3.0', { assets: [giteeAssetFor('0.3.0', checksumName)] })]
+      github: [releaseFor('0.3.0', { assets: [assetFor('0.3.0', checksumName)] })]
     };
     const checksumSources = findUpdateChecksumSources(channels, '0.3.0');
     expect(checksumSources).toEqual([
-      {
-        id: 'gitee',
-        label: 'Gitee',
-        url: `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/${checksumName}`,
-        kind: 'gitee'
-      },
       {
         id: 'github',
         label: 'GitHub 官方',
@@ -337,17 +255,21 @@ describe('自动更新版本与发布选择', () => {
     expect(getUpdateAssetSources(legacy)).toEqual([
       { id: 'github', label: 'GitHub 官方', url: officialUrl, kind: 'github' }
     ]);
-    const giteeUrl = `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/a.apk`;
     const mixed: AppUpdateAsset = {
       ...legacy,
       sources: [
         { id: 'evil', label: 'Evil', url: 'https://evil.example/a.apk', kind: 'github-mirror' },
-        { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' },
-        { id: 'dup', label: '重复', url: giteeUrl, kind: 'gitee' }
+        { id: 'foreign', label: 'Foreign', url: 'https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/a.apk', kind: 'github' },
+        { id: 'dup', label: '重复', url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/a.apk', kind: 'github' }
       ]
     };
     expect(getUpdateAssetSources(mixed)).toEqual([
-      { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' }
+      {
+        id: 'dup',
+        label: '重复',
+        url: 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/a.apk',
+        kind: 'github'
+      }
     ]);
     expect(getUpdateAssetSources({ ...legacy, url: 'https://evil.example/a.apk', sources: [] })).toEqual([]);
   });
@@ -488,40 +410,6 @@ describe('更新包格式与 OTA 优先级', () => {
     expect(selectUpdateRelease([otaOnly], '0.2.0-alpha.2', 'windows', 'x64', 'bad version')).toBeNull();
   });
 
-  it('合并 GitHub 与 Gitee 同版本 OTA 资产时保留两端来源与 ota 类型', () => {
-    const otaName = `LanStock-${version}-linux-armv7l-ota-electron${electronVersion}.tar.xz`;
-    const fullName = `LanStock-${version}-linux-armv7l.tar.xz`;
-    const githubRelease = releaseFor(version, {
-      assets: [assetFor(version, fullName), assetFor(version, otaName)]
-    });
-    const giteeRelease = giteeReleaseFor(version, {
-      assets: [
-        giteeAssetFor(version, fullName),
-        giteeAssetFor(version, otaName, { digest: `sha256:${'a'.repeat(64)}`, size: 12345 })
-      ]
-    });
-    const merged = selectUpdateReleaseFromChannels(
-      { github: [githubRelease], gitee: [giteeRelease] },
-      '0.2.0-alpha.2',
-      'linux',
-      'arm',
-      { electronVersion }
-    );
-    expect(merged?.asset).toMatchObject({
-      name: otaName,
-      packageKind: 'ota',
-      size: 12345,
-      sha256: 'a'.repeat(64)
-    });
-    expect(merged?.asset?.sources?.map((source) => source.kind)).toEqual([
-      'gitee',
-      'github',
-      'github-mirror',
-      'github-mirror',
-      'github-mirror'
-    ]);
-    expect(merged?.asset?.sources?.[0]?.url).toBe(`${UPDATE_GITEE_DOWNLOAD_PREFIX}v${version}/${otaName}`);
-  });
 });
 
 describe('下载源测速', () => {
@@ -533,7 +421,7 @@ describe('下载源测速', () => {
     const sources = [
       source('slow', 'https://slow.example/file'),
       source('fast', 'https://fast.example/file', 'github'),
-      source('bad', 'https://bad.example/file', 'gitee'),
+      source('bad', 'https://bad.example/file'),
       source('hung', 'https://hung.example/file')
     ];
     const calls: Array<{ url: string; range?: string }> = [];
@@ -576,7 +464,7 @@ describe('下载源测速', () => {
 
   it('HEAD 模式仅测首字节延迟，不发送 Range 或读取正文', async () => {
     const sources = [
-      source('slow', 'https://slow.example/file', 'gitee'),
+      source('slow', 'https://slow.example/file'),
       source('fast', 'https://fast.example/file', 'github')
     ];
     const calls: Array<{ method?: string; range?: string }> = [];
@@ -603,19 +491,17 @@ describe('下载源测速', () => {
 describe('更新源地址与发布链接校验', () => {
   const name = 'LanStock-0.3.0-android-universal.apk';
   const githubAsset = `https://github.com/lantiosity/LanStock/releases/download/v0.3.0/${name}`;
-  const giteeAsset = `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/${name}`;
+  const giteeAsset = `https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/${name}`;
   const mirrorPrefix = UPDATE_GITHUB_MIRROR_PREFIXES[0];
 
-  it('合法 GitHub / Gitee / 镜像地址继续通过校验', () => {
+  it('合法 GitHub 与镜像地址通过校验，Gitee 更新地址被拒绝', () => {
     expect(isTrustedGithubAssetUrl(githubAsset)).toBe(true);
-    expect(isTrustedGiteeAssetUrl(giteeAsset)).toBe(true);
     expect(isTrustedUpdateSourceUrl(githubAsset)).toBe(true);
-    expect(isTrustedUpdateSourceUrl(giteeAsset)).toBe(true);
+    expect(isTrustedUpdateSourceUrl(giteeAsset)).toBe(false);
+    expect(isTrustedUpdateSourceUrl('https://gitee.com/ytisoitnal/lanstock/attach_files/123/download/a.apk')).toBe(false);
     for (const prefix of UPDATE_GITHUB_MIRROR_PREFIXES) {
       expect(isTrustedUpdateSourceUrl(`${prefix}${githubAsset}`)).toBe(true);
     }
-    // Gitee 附件地址（attach_files）仍被接受。
-    expect(isTrustedGiteeAssetUrl('https://gitee.com/ytisoitnal/lanstock/attach_files/123/download/a.apk')).toBe(true);
   });
 
   it('拒绝路径穿越、编码绕过与反斜杠（官方资产与镜像内嵌官方地址）', () => {
@@ -636,18 +522,6 @@ describe('更新源地址与发布链接校验', () => {
       expect(isTrustedUpdateSourceUrl(`${mirrorPrefix}${url}`), `mirror:${url}`).toBe(false);
     }
 
-    const giteeTraversal = [
-      'https://gitee.com/ytisoitnal/lanstock/releases/download/../../evil/a.apk',
-      'https://gitee.com/ytisoitnal/lanstock/releases/download/%2e%2e/%2e%2e/evil/a.apk',
-      'https://gitee.com/ytisoitnal/lanstock/releases/download/%252e%252e/evil/a.apk',
-      'https://gitee.com/ytisoitnal/lanstock/attach_files/%2e%2e/%2e%2e/evil/a.apk',
-      'https://gitee.com/ytisoitnal/lanstock/attach_files/..%5c..%5cevil.apk',
-      'https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/..\\..\\evil.apk'
-    ];
-    for (const url of giteeTraversal) {
-      expect(isTrustedGiteeAssetUrl(url), url).toBe(false);
-      expect(isTrustedUpdateSourceUrl(url), url).toBe(false);
-    }
   });
 
   it('拒绝非官方主机、非 https 协议、伪装镜像主机与缺少资产路径的地址', () => {
@@ -657,6 +531,7 @@ describe('更新源地址与发布链接校验', () => {
       `https://github.com.evil.example/lantiosity/LanStock/releases/download/v0.3.0/${name}`,
       `https://github.com/other/repo/releases/download/v0.3.0/${name}`,
       `https://github.com/lantiosity/LanStock/releases/download/`,
+      giteeAsset,
       `https://gitee.com/other/repo/releases/download/v0.3.0/${name}`,
       `${mirrorPrefix}https://github.com/other/repo/releases/download/v0.3.0/${name}`,
       `${mirrorPrefix}https://github.com.evil.example/lantiosity/LanStock/releases/download/v0.3.0/${name}`,
@@ -706,18 +581,19 @@ describe('更新源地址与发布链接校验', () => {
           url: `${mirrorPrefix}https://github.com/lantiosity/LanStock/releases/download/../../evil/a.apk`,
           kind: 'github-mirror'
         },
-        { id: 'gitee', label: 'Gitee', url: giteeAsset, kind: 'gitee' }
+        { id: 'foreign', label: 'Foreign', url: giteeAsset, kind: 'github' }
       ]
     };
-    expect(getUpdateAssetSources(mixed)).toEqual([{ id: 'gitee', label: 'Gitee', url: giteeAsset, kind: 'gitee' }]);
+    expect(getUpdateAssetSources(mixed)).toEqual([
+      { id: 'github', label: 'GitHub 官方', url: githubAsset, kind: 'github' }
+    ]);
     expect(
       getUpdateAssetSources({ name, url: mixed.sources![0]!.url, size: 100, sha256: 'a'.repeat(64), sources: [] })
     ).toEqual([]);
   });
 
-  it('发布链接 html_url 仅保留本仓库官方 GitHub / Gitee 地址，其余回退到本仓库 tag 地址', () => {
+  it('发布链接 html_url 仅保留本仓库官方 GitHub 地址，其余回退到本仓库 tag 地址', () => {
     const githubTag = 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0';
-    const giteeTag = 'https://gitee.com/ytisoitnal/lanstock/releases/tag/v0.3.0';
     const githubHtml = (html_url: unknown): string | undefined => {
       const payload = releaseFor('0.3.0');
       payload.html_url = html_url;
@@ -742,27 +618,6 @@ describe('更新源地址与发布链接校验', () => {
       expect(githubHtml(evil), String(evil)).toBe(githubTag);
     }
 
-    const giteeHtml = (html_url: unknown): string | undefined => {
-      const payload = giteeReleaseFor('0.3.0');
-      payload.html_url = html_url;
-      return selectUpdateReleaseFromChannels(
-        { gitee: [payload] },
-        '0.2.0-alpha.2',
-        'android',
-        'universal'
-      )?.htmlUrl;
-    };
-    expect(giteeHtml(giteeTag)).toBe(giteeTag);
-    for (const evil of [
-      'javascript:alert(1)',
-      'https://evil.example/ytisoitnal/lanstock/releases/tag/v0.3.0',
-      githubTag,
-      'https://gitee.com/other/repo/releases/tag/v0.3.0',
-      'http://gitee.com/ytisoitnal/lanstock/releases/tag/v0.3.0',
-      ''
-    ]) {
-      expect(giteeHtml(evil), String(evil)).toBe(giteeTag);
-    }
   });
 });
 
@@ -791,7 +646,6 @@ describe('自动更新控制器', () => {
       platform: 'android',
       arch: 'universal',
       adapter,
-      giteeReleasesUrl: null,
       fetchImpl:
         fetchImpl ??
         (async () =>
@@ -828,7 +682,6 @@ describe('自动更新控制器', () => {
       arch: 'x64',
       electronVersion: '31.0.0',
       adapter,
-      giteeReleasesUrl: null,
       fetchImpl
     });
     const checked = await controller.check();
@@ -1012,7 +865,6 @@ describe('自动更新控制器', () => {
       platform: 'android',
       arch: 'universal',
       adapter,
-      giteeReleasesUrl: null,
       fetchImpl: async () =>
         new Response(
           JSON.stringify([
@@ -1035,150 +887,70 @@ describe('自动更新控制器', () => {
     expect(result.error).toContain('缺少 SHA-256 校验值');
   });
 
-  it('并行读取两个官方元数据源：合并 Gitee 下载源，并在 GitHub 失败时回退 Gitee', async () => {
+  it('仅读取 GitHub 官方元数据，并在缺少摘要时读取官方 SHA256SUMS.txt 补全', async () => {
     const name = 'LanStock-0.3.0-android-universal.apk';
-    const githubRelease = releaseFor('0.3.0');
-    const giteeRelease = giteeReleaseFor('0.3.0', {
+    const downloadUrl = `https://github.com/lantiosity/LanStock/releases/download/v0.3.0/${name}`;
+    const checksumUrl = 'https://github.com/lantiosity/LanStock/releases/download/v0.3.0/SHA256SUMS.txt';
+    const payload = releaseFor('0.3.0', {
       assets: [
-        giteeAssetFor('0.3.0', name),
-        giteeAssetFor('0.3.0', 'SHA256SUMS.txt')
+        { name, size: 12345, browser_download_url: downloadUrl },
+        assetFor('0.3.0', 'SHA256SUMS.txt')
       ]
     });
     const requests: string[] = [];
     const fetchImpl: UpdateFetchLike = async (url) => {
       requests.push(url);
-      if (url === UPDATE_RELEASES_API_URL) {
-        return new Response(JSON.stringify([githubRelease]), { status: 200 });
-      }
-      if (url === UPDATE_GITEE_RELEASES_API_URL) {
-        return new Response(JSON.stringify([giteeRelease]), { status: 200 });
-      }
-      return new Response('unexpected', { status: 500 });
+      if (url === UPDATE_RELEASES_API_URL) return new Response(JSON.stringify([payload]), { status: 200 });
+      if (url === checksumUrl) return new Response(`${'e'.repeat(64)}  android/${name}\n`, { status: 200 });
+      return new Response('unexpected', { status: 404 });
     };
     const { adapter } = makeAdapter();
-    const controller = createUpdateController({
+    const checked = await createUpdateController({
       currentVersion: '0.2.0-alpha.2',
       platform: 'android',
       arch: 'universal',
       adapter,
       fetchImpl,
       now: () => new Date('2026-12-30T01:02:03.000Z')
-    });
-    const checked = await controller.check();
-    expect(requests).toContain(UPDATE_RELEASES_API_URL);
-    expect(requests).toContain(UPDATE_GITEE_RELEASES_API_URL);
+    }).check();
+    expect(requests).toEqual([UPDATE_RELEASES_API_URL, checksumUrl]);
     expect(checked.phase).toBe('available');
     expect(checked.update?.asset).toMatchObject({
       name,
       size: 12345,
-      sha256: 'a'.repeat(64),
-      sources: expect.arrayContaining([
-        expect.objectContaining({ id: 'gitee', kind: 'gitee' }),
-        expect.objectContaining({ id: 'github', kind: 'github' })
-      ])
-    });
-
-    // GitHub 不可用（503），Gitee 提供全部发布信息但缺少 digest：从 Gitee 的 SHA256SUMS.txt 补全校验值。
-    const manifest = `${'e'.repeat(64)}  android/${name}\n`;
-    const giteeOnlyRequests: string[] = [];
-    const giteeOnly: UpdateFetchLike = async (url) => {
-      giteeOnlyRequests.push(url);
-      if (url === UPDATE_RELEASES_API_URL) return new Response('unavailable', { status: 503 });
-      if (url === UPDATE_GITEE_RELEASES_API_URL) {
-        return new Response(JSON.stringify([giteeRelease]), { status: 200 });
-      }
-      if (url === `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/SHA256SUMS.txt`) {
-        return new Response(manifest, { status: 200 });
-      }
-      return new Response('unexpected', { status: 404 });
-    };
-    const fallback = createUpdateController({
-      currentVersion: '0.2.0-alpha.2',
-      platform: 'android',
-      arch: 'universal',
-      adapter,
-      fetchImpl: giteeOnly,
-      metadataGraceMs: 10
-    });
-    const fallbackStatus = await fallback.check();
-    expect(fallbackStatus.phase).toBe('available');
-    expect(fallbackStatus.update?.asset).toMatchObject({
-      name,
-      url: `${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/${name}`,
       sha256: 'e'.repeat(64),
-      sources: [{ id: 'gitee', label: 'Gitee', kind: 'gitee' }]
+      sources: [
+        { id: 'github', label: 'GitHub 官方', url: downloadUrl, kind: 'github' },
+        ...expectedMirrorSources(downloadUrl)
+      ]
     });
-    expect(giteeOnlyRequests).toContain(`${UPDATE_GITEE_DOWNLOAD_PREFIX}v0.3.0/SHA256SUMS.txt`);
   });
 
-  it('部分元数据源失败时继续使用可用来源，并在无更新时给出提示', async () => {
+  it('控制器按 Alpha / RC / Release 渠道筛选候选版本', async () => {
     const { adapter } = makeAdapter();
-    const fetchImpl: UpdateFetchLike = async (url) => {
-      if (url === UPDATE_RELEASES_API_URL) return new Response('forbidden', { status: 403 });
-      if (url === UPDATE_GITEE_RELEASES_API_URL) return new Response('[]', { status: 200 });
-      return new Response('unexpected', { status: 404 });
-    };
-    const controller = createUpdateController({
-      currentVersion: '0.2.0-alpha.2',
-      platform: 'android',
-      arch: 'universal',
-      adapter,
-      fetchImpl
-    });
-    const result = await controller.check();
-    expect(result.phase).toBe('up-to-date');
-    expect(result.update).toBeNull();
-    expect(result.error).toBe('');
-    expect(result.message).toContain('部分更新源暂不可用');
-
-    const bothFail: UpdateFetchLike = async (url) => {
-      if (url === UPDATE_RELEASES_API_URL) return new Response('forbidden', { status: 403 });
-      return new Response('gitee down', { status: 500 });
-    };
-    const failed = await createUpdateController({
-      currentVersion: '0.2.0-alpha.2',
-      platform: 'android',
-      arch: 'universal',
-      adapter,
-      fetchImpl: bothFail
-    }).check();
-    expect(failed.phase).toBe('error');
-    expect(failed.error).toContain('所有更新源均不可用');
-    expect(failed.error).toContain('GitHub');
-    expect(failed.error).toContain('Gitee');
-    expect(failed.error).not.toContain('gitee down');
-    expect(failed.checkedAt).toBeTruthy();
+    const checkWith = (payload: Record<string, unknown>[], channel: 'alpha' | 'rc' | 'release') =>
+      createUpdateController({
+        currentVersion: '0.2.0',
+        platform: 'android',
+        arch: 'universal',
+        adapter,
+        fetchImpl: async () => new Response(JSON.stringify(payload), { status: 200 })
+      }).check(channel);
+    const alphaOnly = [releaseFor('0.3.0-alpha.1'), releaseFor('0.3.0-beta.1')];
+    expect((await checkWith(alphaOnly, 'release')).phase).toBe('up-to-date');
+    expect((await checkWith(alphaOnly, 'rc')).phase).toBe('up-to-date');
+    expect((await checkWith(alphaOnly, 'alpha')).update?.version).toBe('0.3.0-beta.1');
+    const rcOnly = [releaseFor('0.3.0-rc.1')];
+    expect((await checkWith(rcOnly, 'release')).phase).toBe('up-to-date');
+    expect((await checkWith(rcOnly, 'rc')).update?.version).toBe('0.3.0-rc.1');
+    const all = [...alphaOnly, ...rcOnly, releaseFor('0.3.0')];
+    expect((await checkWith(all, 'release')).update?.version).toBe('0.3.0');
+    expect((await checkWith(all, 'rc')).update?.version).toBe('0.3.0');
+    expect((await checkWith(all, 'alpha')).update?.version).toBe('0.3.0');
   });
 
-  it('任一官方源成功后不等待悬空的另一来源；全部超时时返回超时错误', async () => {
+  it('GitHub 元数据长时间无响应时返回超时错误', async () => {
     const { adapter } = makeAdapter();
-    const hangingGitHub: UpdateFetchLike = (url, init) => {
-      if (url === UPDATE_RELEASES_API_URL) {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener(
-            'abort',
-            () => reject(new DOMException('Aborted', 'AbortError')),
-            { once: true }
-          );
-        });
-      }
-      return Promise.resolve(new Response(JSON.stringify([giteeReleaseFor('0.3.0')]), { status: 200 }));
-    };
-    const controller = createUpdateController({
-      currentVersion: '0.2.0-alpha.2',
-      platform: 'android',
-      arch: 'universal',
-      adapter,
-      fetchImpl: hangingGitHub,
-      metadataGraceMs: 20,
-      timeoutMs: 2000
-    });
-    const startedAt = Date.now();
-    const fast = await controller.check();
-    expect(fast.phase).toBe('available');
-    expect(fast.update?.asset?.sources?.[0]?.kind).toBe('gitee');
-    expect(Date.now() - startedAt).toBeLessThan(1000);
-
     const alwaysHang: UpdateFetchLike = (_url, init) =>
       new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener(
@@ -1193,39 +965,12 @@ describe('自动更新控制器', () => {
       arch: 'universal',
       adapter,
       fetchImpl: alwaysHang,
-      giteeReleasesUrl: null,
       timeoutMs: 20,
       metadataGraceMs: 5
     }).check();
     expect(timedOut.phase).toBe('error');
     expect(timedOut.error).toContain('超时');
   });
-
-  it('Gitee 先返回但无当前平台可更新资产时，继续等待较慢的 GitHub 元数据', async () => {
-    const { adapter } = makeAdapter();
-    const fetchImpl: UpdateFetchLike = async (url) => {
-      if (url === UPDATE_GITEE_RELEASES_API_URL) {
-        return new Response(JSON.stringify([giteeReleaseFor('0.3.0')]), { status: 200 });
-      }
-      // GitHub 元数据稍后才返回，且包含 Windows 安装包（Gitee 发行版无桌面资产）
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      return new Response(JSON.stringify([releaseFor('0.3.0')]), { status: 200 });
-    };
-    const controller = createUpdateController({
-      currentVersion: '0.2.0-alpha.2',
-      platform: 'windows',
-      arch: 'x64',
-      adapter,
-      fetchImpl,
-      metadataGraceMs: 20
-    });
-    const result = await controller.check();
-    expect(result.phase).toBe('available');
-    expect(result.update?.version).toBe('0.3.0');
-    expect(result.update?.asset?.name).toBe('LanStock-0.3.0-windows-x64-portable.zip');
-    expect(result.update?.asset?.sources?.some((source) => source.kind === 'github')).toBe(true);
-  });
-
   it('Web 运行形态不支持应用内更新且不访问更新源', async () => {
     const fetchImpl = vi.fn();
     const controller = createUpdateController({

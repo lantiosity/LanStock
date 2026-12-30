@@ -1,8 +1,15 @@
-import type { AppUpdateAsset, AppUpdatePlatform, AppUpdateRelease, AppUpdateStatus } from '../shared/contracts';
+import type {
+  AppUpdateAsset,
+  AppUpdateChannel,
+  AppUpdatePlatform,
+  AppUpdateRelease,
+  AppUpdateStatus
+} from '../shared/contracts';
 import {
-  UPDATE_GITEE_RELEASES_API_URL,
   UPDATE_RELEASES_API_URL,
+  defaultUpdateChannelForVersion,
   findUpdateChecksumSources,
+  isAppUpdateChannel,
   parseSha256Sums,
   selectUpdateReleaseFromChannels,
   type UpdateChannelPayloads
@@ -38,8 +45,6 @@ export type UpdateControllerOptions = {
   fetchImpl?: UpdateFetchLike;
   /** 仅测试或镜像环境覆盖 GitHub 更新清单地址。 */
   releasesUrl?: string;
-  /** 仅测试或镜像环境覆盖 Gitee 更新清单地址；传 null 可禁用 Gitee 元数据源。 */
-  giteeReleasesUrl?: string | null;
   now?: () => Date;
   /** 单个元数据源的请求超时，默认 20 秒。 */
   timeoutMs?: number;
@@ -49,8 +54,8 @@ export type UpdateControllerOptions = {
 
 export type UpdateController = {
   getStatus(): AppUpdateStatus;
-  /** 并行读取 GitHub 与 Gitee 官方 Releases 并选择高于当前版本的最新发布。 */
-  check(): Promise<AppUpdateStatus>;
+  /** 读取 GitHub 官方 Releases，并按更新渠道选择高于当前版本的最新发布。 */
+  check(channel?: AppUpdateChannel): Promise<AppUpdateStatus>;
   /** 启动后台下载并立即返回状态；随后通过 getStatus 轮询进度与结果。 */
   download(): Promise<AppUpdateStatus>;
   /** 启动安装 / 重启。 */
@@ -61,7 +66,7 @@ const UPDATE_CHECK_TIMEOUT_MS = 20_000;
 const UPDATE_METADATA_GRACE_MS = 2_000;
 const UPDATE_CHECKSUM_TIMEOUT_MS = 10_000;
 
-type MetadataChannel = 'github' | 'gitee';
+type MetadataChannel = 'github';
 
 type MetadataSource = {
   channel: MetadataChannel;
@@ -177,8 +182,7 @@ async function fetchMetadataSource(
 }
 
 /**
- * 并行请求所有官方元数据源；首个成功后仅再等待宽限时间，避免离线或缓慢来源长时间阻塞检查。
- * 元数据仅取自 GitHub / Gitee 官方接口；镜像只用于加速安装包下载。
+ * 请求更新元数据。元数据仅取自 GitHub 官方接口；镜像只用于加速安装包下载。
  */
 async function collectMetadata(
   sources: MetadataSource[],
@@ -215,8 +219,7 @@ async function collectMetadata(
           graceTimer = setTimeout(() => {
             graceTimer = null;
             graceEvaluated = true;
-            // 宽限期结束时若已能给出当前平台的更新，则无需等待缓慢或不可达的其他来源；
-            // 若尚不能（例如 Gitee 只有 Android 资产而当前是桌面端），继续等待剩余官方来源。
+            // 宽限期结束时若已能给出当前平台的更新，则无需等待其他来源。
             if (canFinishEarly(results)) finish();
           }, graceMs);
         }
@@ -284,8 +287,6 @@ export function createUpdateController(options: UpdateControllerOptions): Update
   const installSupported = Boolean(adapter?.installSupported);
   const fetchImpl: UpdateFetchLike = options.fetchImpl ?? ((url, init) => globalThis.fetch(url, init));
   const releasesUrl = options.releasesUrl ?? UPDATE_RELEASES_API_URL;
-  const giteeReleasesUrl =
-    options.giteeReleasesUrl === undefined ? UPDATE_GITEE_RELEASES_API_URL : options.giteeReleasesUrl;
   const now = options.now ?? (() => new Date());
   const timeoutMs = options.timeoutMs ?? UPDATE_CHECK_TIMEOUT_MS;
   const metadataGraceMs = options.metadataGraceMs ?? UPDATE_METADATA_GRACE_MS;
@@ -324,7 +325,7 @@ export function createUpdateController(options: UpdateControllerOptions): Update
       return cloneStatus(status);
     },
 
-    async check() {
+    async check(channel?: AppUpdateChannel) {
       if (!adapter) {
         status.error = '';
         return cloneStatus(status);
@@ -340,6 +341,9 @@ export function createUpdateController(options: UpdateControllerOptions): Update
       status.phase = 'checking';
       status.error = '';
       status.message = '正在检查更新…';
+      const preferredChannel = isAppUpdateChannel(channel)
+        ? channel
+        : defaultUpdateChannelForVersion(options.currentVersion);
       const userAgent = `LanStock/${options.currentVersion}`;
       const metadataSources: MetadataSource[] = [
         {
@@ -353,17 +357,6 @@ export function createUpdateController(options: UpdateControllerOptions): Update
           }
         }
       ];
-      if (giteeReleasesUrl) {
-        metadataSources.push({
-          channel: 'gitee',
-          label: 'Gitee',
-          url: giteeReleasesUrl,
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': userAgent
-          }
-        });
-      }
       try {
         const canFinishEarly = (currentResults: MetadataResult[]): boolean => {
           const currentChannels: UpdateChannelPayloads = {};
@@ -376,7 +369,7 @@ export function createUpdateController(options: UpdateControllerOptions): Update
               options.currentVersion,
               options.platform,
               options.arch,
-              { electronVersion: options.electronVersion }
+              { electronVersion: options.electronVersion, channel: preferredChannel }
             ) !== null
           );
         };
@@ -409,7 +402,7 @@ export function createUpdateController(options: UpdateControllerOptions): Update
           options.currentVersion,
           options.platform,
           options.arch,
-          { electronVersion: options.electronVersion }
+          { electronVersion: options.electronVersion, channel: preferredChannel }
         );
         if (release?.asset && !release.asset.sha256) {
           await resolveMissingDigest(release, channels, fetchImpl, timeoutMs, options.currentVersion);

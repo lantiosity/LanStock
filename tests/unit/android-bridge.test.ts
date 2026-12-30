@@ -429,7 +429,7 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
       body: 'Android 自动更新测试',
       html_url: 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0',
       published_at: '2026-12-30T00:00:00Z',
-      prerelease: true,
+      prerelease: false,
       draft: false,
       assets: [
         {
@@ -442,40 +442,17 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
       ]
     }
   ];
-  const giteePayload = [
-    {
-      tag_name: 'v0.3.0',
-      name: 'LanStock 0.3.0',
-      body: 'Android 自动更新 Gitee 镜像',
-      created_at: '2026-12-30T00:00:00Z',
-      prerelease: true,
-      assets: [
-        {
-          name: 'LanStock-0.3.0-android-universal.apk',
-          browser_download_url:
-            'https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk'
-        }
-      ]
-    }
-  ];
-  const giteeAssetUrl =
-    'https://gitee.com/ytisoitnal/lanstock/releases/download/v0.3.0/LanStock-0.3.0-android-universal.apk';
-
   it('通过原生插件检查、下载并安装更新，未授权时引导打开系统设置后重试', async () => {
     let granted = false;
     const { http, calls } = makeHttp(async (options) => {
       if (options.url === 'https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30') {
         return nativeResponse(200, releasePayload);
       }
-      if (options.url === 'https://gitee.com/api/v5/repos/ytisoitnal/lanstock/releases?page=1&per_page=30') {
-        return nativeResponse(200, giteePayload);
-      }
       if (options.url.includes('/releases/download/')) {
         if ((options.method ?? 'GET').toUpperCase() !== 'HEAD') {
           throw new Error(`完整下载应由原生插件执行，而不是 JS fetch：${options.url}`);
         }
-        // Gitee 最快，GitHub 官方次之，镜像最慢
-        if (!options.url.includes('gitee.com')) await new Promise((resolve) => setTimeout(resolve, 15));
+        await new Promise((resolve) => setTimeout(resolve, 5));
         return nativeResponse(200, '', {
           'content-type': 'application/octet-stream',
           'content-length': '11854601'
@@ -522,7 +499,6 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
           name: 'LanStock-0.3.0-android-universal.apk',
           sha256: 'c'.repeat(64),
           sources: expect.arrayContaining([
-            expect.objectContaining({ id: 'gitee', url: giteeAssetUrl }),
             expect.objectContaining({ id: 'github', kind: 'github' }),
             expect.objectContaining({ kind: 'github-mirror' })
           ])
@@ -543,10 +519,9 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
     const downloadUrls = downloadArgs.urls ?? [];
     expect(downloadArgs.fileName).toBe('LanStock-0.3.0-android-universal.apk');
     expect(downloadArgs.sha256).toBe('c'.repeat(64));
-    // 测速结果：Gitee 最快、随后 GitHub 官方与三个镜像；原生插件拿到完整回退顺序
-    expect(downloadUrls[0]).toBe(giteeAssetUrl);
+    // 原生插件拿到 GitHub 官方与三个镜像的完整回退顺序。
     expect(downloadUrls).toContain(releasePayload[0].assets[0].browser_download_url);
-    expect(downloadUrls).toHaveLength(5);
+    expect(downloadUrls).toHaveLength(4);
     expect(downloadUrls.filter((url) => url.includes('gh-proxy.com') || url.includes('gh-proxy.org') || url.includes('ghproxy.net'))).toHaveLength(3);
     expect(plugin.addListener).toHaveBeenCalledTimes(1);
     expect(plugin.addListener.mock.calls[0][0]).toBe('downloadProgress');
@@ -569,6 +544,59 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
     expect(plugin.getInstallPermission).toHaveBeenCalledTimes(2);
     expect(plugin.installApk).toHaveBeenCalledWith({
       path: '/data/cache/updates/LanStock-0.3.0-android-universal.apk'
+    });
+  });
+
+  it('POST /api/update/check 可指定更新渠道，未指定时按当前版本默认渠道筛选', async () => {
+    const alphaPayload = [
+      {
+        tag_name: 'v0.3.0-alpha.1',
+        name: 'LanStock 0.3.0-alpha.1',
+        body: 'Alpha 渠道测试',
+        html_url: 'https://github.com/lantiosity/LanStock/releases/tag/v0.3.0-alpha.1',
+        published_at: '2026-12-30T00:00:00Z',
+        prerelease: true,
+        draft: false,
+        assets: [
+          {
+            name: 'LanStock-0.3.0-alpha.1-android-universal.apk',
+            size: 1234,
+            browser_download_url:
+              'https://github.com/lantiosity/LanStock/releases/download/v0.3.0-alpha.1/LanStock-0.3.0-alpha.1-android-universal.apk',
+            digest: `sha256:${'d'.repeat(64)}`
+          }
+        ]
+      }
+    ];
+    const { http } = makeHttp((options) => {
+      if (options.url === 'https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30') {
+        return nativeResponse(200, alphaPayload);
+      }
+      return nativeResponse(404, { message: 'not found' });
+    });
+    const bridge = createAndroidBridge({
+      http,
+      updatePlugin: {
+        getInstallPermission: vi.fn(async () => ({ granted: true })),
+        openInstallPermissionSettings: vi.fn(async () => {}),
+        addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+        cancelDownload: vi.fn(async () => ({ cancelled: false })),
+        downloadApk: vi.fn(),
+        installApk: vi.fn()
+      }
+    });
+    const check = (body?: unknown) =>
+      bridge.handle('https://localhost/api/update/check', {
+        method: 'POST',
+        ...(body === undefined
+          ? {}
+          : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      });
+    expect(await (await check())!.json()).toMatchObject({ phase: 'up-to-date' });
+    expect(await (await check({ channel: 'rc' }))!.json()).toMatchObject({ phase: 'up-to-date' });
+    expect(await (await check({ channel: 'alpha' }))!.json()).toMatchObject({
+      phase: 'available',
+      update: { version: '0.3.0-alpha.1' }
     });
   });
 
@@ -598,9 +626,6 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
     const { http } = makeHttp(async (options) => {
       if (options.url === 'https://api.github.com/repos/lantiosity/LanStock/releases?per_page=30') {
         return nativeResponse(200, releasePayload);
-      }
-      if (options.url === 'https://gitee.com/api/v5/repos/ytisoitnal/lanstock/releases?page=1&per_page=30') {
-        return nativeResponse(200, giteePayload);
       }
       if (options.url.includes('/releases/download/')) {
         if ((options.method ?? 'GET').toUpperCase() !== 'HEAD') {

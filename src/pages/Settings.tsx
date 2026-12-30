@@ -491,7 +491,7 @@ export default function Settings() {
           backLabel="返回设置"
           eyebrow="SETTINGS · SOFTWARE UPDATE"
           title="软件更新"
-          description="自动检查 GitHub 与 Gitee 公开仓库的新版本；下载前对 Gitee、GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。"
+          description="选择 Alpha / RC / Release 更新渠道并自动检查 GitHub 公开仓库的新版本；下载前对 GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。"
         />
         <UpdateSettingsCard embedded />
       </>

@@ -7,7 +7,7 @@ import {
   RefreshCw,
   Sparkles
 } from 'lucide-react';
-import type { AppUpdatePhase, AppUpdatePlatform } from '@shared/contracts';
+import type { AppUpdateChannel, AppUpdatePhase, AppUpdatePlatform } from '@shared/contracts';
 import { getUpdateAssetSources } from '@shared/update';
 import { APP_VERSION } from '@shared/version';
 import { useConfirm } from '@/context/ConfirmContext';
@@ -25,10 +25,21 @@ import {
   installUpdate,
   refreshUpdateStatus,
   setAutoUpdateEnabled,
+  setUpdateChannel,
   useUpdateClientState
 } from '@/lib/update-client';
 
 const RELEASES_PAGE_URL = 'https://github.com/lantiosity/LanStock/releases';
+const UPDATE_CHANNEL_OPTIONS: Array<{ value: AppUpdateChannel; label: string }> = [
+  { value: 'alpha', label: 'Alpha' },
+  { value: 'rc', label: 'RC' },
+  { value: 'release', label: 'Release' }
+];
+const UPDATE_CHANNEL_LABELS: Record<AppUpdateChannel, string> = {
+  alpha: 'Alpha',
+  rc: 'RC',
+  release: 'Release'
+};
 
 function platformLabel(platform: AppUpdatePlatform): string {
   if (platform === 'windows') return 'Windows 桌面版';
@@ -55,7 +66,7 @@ function phaseBadge(phase: AppUpdatePhase, updateVersion?: string): { tone: 'gre
  * - Web/PWA 显示由部署服务器更新的说明与发布页链接。
  */
 export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } = {}) {
-  const { status, autoUpdate, busy, error } = useUpdateClientState();
+  const { status, autoUpdate, channel, busy, error } = useUpdateClientState();
   const toast = useToast();
   const confirm = useConfirm();
 
@@ -78,6 +89,7 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
   const downloadSources = update?.asset ? getUpdateAssetSources(update.asset) : [];
   const canManualUpdate = installSupported && !isDownloading && !isInstalling;
   const canRetryDownload = phase === 'error' && installSupported && Boolean(update?.asset?.sha256);
+  const channelLocked = busy !== null || isDownloading || isInstalling || isReady;
 
   const handleOpenExternalLink = (event: MouseEvent<HTMLAnchorElement>, url: string) => {
     event.preventDefault();
@@ -98,6 +110,28 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
     }
     if (result.phase === 'up-to-date') {
       toast.success('当前已是最新版本', `v${result.currentVersion} 无需更新。`);
+      return;
+    }
+    if (result.phase === 'available') {
+      toast.info('发现新版本', `v${result.update?.version ?? ''} 可用。`);
+      if (getUpdateClientState().autoUpdate && result.installSupported) {
+        const started = await downloadUpdate();
+        if (started?.phase === 'error') toast.error('下载更新失败', started.error || '请稍后重试');
+      }
+    }
+  };
+
+  const handleChannelChange = async (nextChannel: AppUpdateChannel) => {
+    if (nextChannel === channel || channelLocked) return;
+    setUpdateChannel(nextChannel);
+    if (!supported) return;
+    const result = await checkForUpdates();
+    if (!result) {
+      toast.error('检查更新失败', getUpdateClientState().error || '请稍后重试');
+      return;
+    }
+    if (result.phase === 'error') {
+      toast.error('检查更新失败', result.error || '请稍后重试');
       return;
     }
     if (result.phase === 'available') {
@@ -158,7 +192,7 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
             <span className="eyebrow">SOFTWARE UPDATE</span>
             <h2>软件更新</h2>
             <p>
-              自动检查 GitHub 与 Gitee 公开仓库的新版本；下载前对 Gitee、GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。
+              自动检查 GitHub 公开仓库的新版本；下载前对 GitHub 官方与镜像测速并优先使用最快来源，失败时自动切换，安装前校验 SHA-256 并再次确认。
             </p>
           </div>
           <span className="settings-card-icon blue"><RefreshCw size={21} /></span>
@@ -185,9 +219,39 @@ export function UpdateSettingsCard({ embedded = false }: { embedded?: boolean } 
           <p>{status?.message || '正在读取版本信息…'}</p>
           {phase === 'up-to-date' && (
             <p className="update-muted">
-              当前为稳定版时只提示正式版本；当前为预发布版（如 alpha / beta）时也会提示更新的预发布版本。
+              当前更新渠道：{UPDATE_CHANNEL_LABELS[channel]}。
+              {channel === 'alpha'
+                ? '接受 Alpha / Beta / RC 与正式版。'
+                : channel === 'rc'
+                  ? '接受 RC 与正式版。'
+                  : '仅接受正式版。'}
             </p>
           )}
+        </div>
+      </div>
+
+      <div className="update-channel-row">
+        <div className="update-channel-copy">
+          <strong>更新渠道</strong>
+          <span>
+            Alpha 接受 Alpha / Beta / RC 与正式版；RC 接受 RC 与正式版；Release 只接受正式版。渠道偏好仅保存在当前设备。
+          </span>
+        </div>
+        <div className="segmented-tabs update-channel-tabs" role="radiogroup" aria-label="更新渠道">
+          {UPDATE_CHANNEL_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={channel === option.value}
+              aria-label={`${option.label} 渠道`}
+              className={channel === option.value ? 'is-active' : ''}
+              disabled={channelLocked}
+              onClick={() => void handleChannelChange(option.value)}
+            >
+              {option.label}
+            </button>
+          ))}
         </div>
       </div>
 

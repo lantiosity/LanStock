@@ -14,16 +14,10 @@ import org.junit.runner.RunWith;
 public class AppUpdaterUrlPolicyTest {
     private static final String GITHUB_ASSET =
         "https://github.com/lantiosity/LanStock/releases/download/v0.2.0-alpha.3/LanStock-0.2.0-alpha.3-android-universal.apk";
-    private static final String GITEE_ASSET =
-        "https://gitee.com/ytisoitnal/lanstock/releases/download/v0.2.0-alpha.3/LanStock-0.2.0-alpha.3-android-universal.apk";
-    private static final String GITEE_ATTACH =
-        "https://gitee.com/ytisoitnal/lanstock/attach_files/123456/download/LanStock-0.2.0-alpha.3-android-universal.apk";
 
     @Test
     public void acceptsOfficialAndBuiltInMirrorAssetUrls() {
         assertTrue(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl(GITHUB_ASSET));
-        assertTrue(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl(GITEE_ASSET));
-        assertTrue(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl(GITEE_ATTACH));
         assertTrue(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl("https://github.com:443" + GITHUB_ASSET.substring("https://github.com".length())));
         assertTrue(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl(GITHUB_ASSET + "?download=1"));
         assertTrue(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl(
@@ -59,6 +53,12 @@ public class AppUpdaterUrlPolicyTest {
         assertFalse(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl("https://github.com/lantiosity/LanStock/releases/download/v1//a.apk"));
         assertFalse(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl("https://gitee.com/ytisoitnal/other/releases/download/v1/a.apk"));
         assertFalse(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl("https://gitee.com/ytisoitnal/lanstock/raw/master/a.apk"));
+        assertFalse(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl(
+            "https://gitee.com/ytisoitnal/lanstock/releases/download/v1/a.apk"
+        ));
+        assertFalse(AppUpdaterPlugin.UrlPolicy.isTrustedDownloadUrl(
+            "https://gitee.com/ytisoitnal/lanstock/attach_files/123/download/a.apk"
+        ));
     }
 
     @Test
@@ -115,8 +115,8 @@ public class AppUpdaterUrlPolicyTest {
         assertTrue(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl(
             "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123?X-Amz-Signature=abc"
         ));
-        assertTrue(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl(GITEE_ASSET));
-        assertTrue(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl("https://cdn.gitee.com/releases/a.apk"));
+        assertFalse(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl("https://gitee.com/ytisoitnal/lanstock/releases/download/v1/a.apk"));
+        assertFalse(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl("https://cdn.gitee.com/releases/a.apk"));
         assertTrue(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl("https://gh-proxy.com/" + GITHUB_ASSET));
         assertFalse(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl("http://objects.githubusercontent.com/a.apk"));
         assertFalse(AppUpdaterPlugin.UrlPolicy.isAllowedRedirectUrl("https://evil.example.com/a.apk"));

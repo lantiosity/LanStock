@@ -398,8 +398,8 @@ describe('桌面更新包下载与解压校验', () => {
 describe('桌面更新多源下载', () => {
   const name = 'LanStock-9.9.9-windows-x64-portable.zip';
   const githubUrl = `https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
-  const giteeUrl = `https://gitee.com/ytisoitnal/lanstock/releases/download/v9.9.9/${name}`;
   const mirrorUrl = `https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
+  const secondMirrorUrl = `https://gh-proxy.org/https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
   const body = Buffer.from('update-bytes');
   const asset = (over: Partial<AppUpdateAsset> = {}): AppUpdateAsset => ({
     name,
@@ -407,9 +407,9 @@ describe('桌面更新多源下载', () => {
     size: body.length,
     sha256: sha256(body),
     sources: [
-      { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' },
       { id: 'github', label: 'GitHub 官方', url: githubUrl, kind: 'github' },
-      { id: 'mirror:gh-proxy.com', label: 'gh-proxy.com 镜像', url: mirrorUrl, kind: 'github-mirror' }
+      { id: 'mirror:gh-proxy.com', label: 'gh-proxy.com 镜像', url: mirrorUrl, kind: 'github-mirror' },
+      { id: 'mirror:gh-proxy.org', label: 'gh-proxy.org 镜像', url: secondMirrorUrl, kind: 'github-mirror' }
     ],
     ...over
   });
@@ -424,12 +424,12 @@ describe('桌面更新多源下载', () => {
       calls.push({ url, range });
       if (range) {
         // 拉开各来源的模拟延迟，避免并行构建占满 CPU 时探测结果因 250ms 宽限期抖动而偶发乱序。
-        const delay = url.includes('gitee.com') ? 100 : url.includes('gh-proxy.com') ? 400 : 5;
+        const delay = url.includes('gh-proxy.org') ? 400 : url.includes('gh-proxy.com') ? 100 : 5;
         await new Promise((resolve) => setTimeout(resolve, delay));
         return new Response(new Uint8Array(body), { status: 206 });
       }
-      if (url === mirrorUrl) throw new Error('镜像不应在最快源成功时被下载');
       if (url === githubUrl) return new Response('server error', { status: 500 });
+      if (url === secondMirrorUrl) throw new Error('较慢镜像不应在上一来源成功时被下载');
       return new Response(new Uint8Array(body), {
         status: 200,
         headers: { 'content-length': String(body.length) }
@@ -437,12 +437,12 @@ describe('桌面更新多源下载', () => {
     });
     await downloadUpdateAsset(asset(), dest, fetchImpl, () => undefined, new AbortController().signal);
     expect(await fsp.readFile(dest)).toEqual(body);
-    // 三个来源都进行测速（GitHub 最快、Gitee 次之、镜像最慢）
+    // 三个来源都进行测速（GitHub 最快、gh-proxy.com 次之、gh-proxy.org 最慢）
     expect(calls.filter((call) => call.range !== null).map((call) => call.url).sort()).toEqual(
-      [giteeUrl, githubUrl, mirrorUrl].sort()
+      [githubUrl, mirrorUrl, secondMirrorUrl].sort()
     );
-    // GitHub 完整下载 500 后回退到 Gitee；不会下载较慢的镜像
-    expect(calls.filter((call) => call.range === null).map((call) => call.url)).toEqual([githubUrl, giteeUrl]);
+    // GitHub 完整下载 500 后回退到 gh-proxy.com；不会下载较慢的 gh-proxy.org 镜像
+    expect(calls.filter((call) => call.range === null).map((call) => call.url)).toEqual([githubUrl, mirrorUrl]);
   });
 
   it('最快源 SHA-256 校验失败时切换下一来源；全部校验失败时删除文件并汇总错误', async () => {
@@ -450,22 +450,22 @@ describe('桌面更新多源下载', () => {
     const dest = path.join(dir, 'update.zip');
     const corrupt = Buffer.from('corrupt-data');
     const calls: Array<{ url: string; range: string | null }> = [];
-    const withCorruptGitee = vi.fn(async (url: string, init?: RequestInit) => {
+    const withCorruptMirror = vi.fn(async (url: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       const range = headers.get('range');
       calls.push({ url, range });
       if (range) {
         // 拉开快 / 慢来源的模拟延迟，避免并行测试占满 CPU 时探测排序偶发翻转。
-        if (url === giteeUrl) await new Promise((resolve) => setTimeout(resolve, 5));
+        if (url === mirrorUrl) await new Promise((resolve) => setTimeout(resolve, 5));
         else await new Promise((resolve) => setTimeout(resolve, url === githubUrl ? 80 : 160));
         return new Response(new Uint8Array(body), { status: 206 });
       }
-      if (url === giteeUrl) return new Response(new Uint8Array(corrupt), { status: 200 });
+      if (url === mirrorUrl) return new Response(new Uint8Array(corrupt), { status: 200 });
       return new Response(new Uint8Array(body), { status: 200 });
     });
-    await downloadUpdateAsset(asset(), dest, withCorruptGitee, () => undefined, new AbortController().signal);
+    await downloadUpdateAsset(asset(), dest, withCorruptMirror, () => undefined, new AbortController().signal);
     expect(await fsp.readFile(dest)).toEqual(body);
-    expect(calls.filter((call) => call.range === null).map((call) => call.url)).toEqual([giteeUrl, githubUrl]);
+    expect(calls.filter((call) => call.range === null).map((call) => call.url)).toEqual([mirrorUrl, githubUrl]);
 
     const badDest = path.join(dir, 'bad.zip');
     const allCorrupt = vi.fn(async (_url: string, init?: RequestInit) => {
@@ -477,8 +477,8 @@ describe('桌面更新多源下载', () => {
       downloadUpdateAsset(
         asset({
           sources: [
-            { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' },
-            { id: 'github', label: 'GitHub 官方', url: githubUrl, kind: 'github' }
+            { id: 'github', label: 'GitHub 官方', url: githubUrl, kind: 'github' },
+            { id: 'mirror:gh-proxy.com', label: 'gh-proxy.com 镜像', url: mirrorUrl, kind: 'github-mirror' }
           ]
         }),
         badDest,
@@ -499,7 +499,7 @@ describe('桌面更新多源下载', () => {
         url: 'https://evil.example/update.zip',
         sources: [
           { id: 'evil', label: 'Evil', url: 'https://evil.example/update.zip', kind: 'github-mirror' },
-          { id: 'gitee', label: 'Gitee', url: giteeUrl, kind: 'gitee' }
+          { id: 'mirror:gh-proxy.com', label: 'gh-proxy.com 镜像', url: mirrorUrl, kind: 'github-mirror' }
         ]
       }),
       dest,
@@ -508,13 +508,13 @@ describe('桌面更新多源下载', () => {
       new AbortController().signal
     );
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(fetchImpl.mock.calls[0][0]).toBe(giteeUrl);
+    expect(fetchImpl.mock.calls[0][0]).toBe(mirrorUrl);
     const badFetch = vi.fn();
     await expect(
       downloadUpdateAsset(
         asset({
           url: 'https://evil.example/update.zip',
-          sources: [{ id: 'evil', label: 'Evil', url: 'https://evil.example/update.zip', kind: 'gitee' }]
+          sources: [{ id: 'evil', label: 'Evil', url: 'https://evil.example/update.zip', kind: 'github-mirror' }]
         }),
         path.join(dir, 'bad.zip'),
         badFetch,
@@ -529,7 +529,6 @@ describe('桌面更新多源下载', () => {
 describe('桌面更新下载上限与重定向校验', () => {
   const name = 'LanStock-9.9.9-windows-x64-portable.zip';
   const githubUrl = `https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
-  const giteeUrl = `https://gitee.com/ytisoitnal/lanstock/releases/download/v9.9.9/${name}`;
   const mirrorUrl = `https://gh-proxy.com/https://github.com/lantiosity/LanStock/releases/download/v9.9.9/${name}`;
   const body = Buffer.from('update-bytes');
   const noop = () => undefined;
@@ -574,13 +573,12 @@ describe('桌面更新下载上限与重定向校验', () => {
     expect(fs.existsSync(dest)).toBe(false);
   });
 
-  it('允许 GitHub/Gitee 官方 CDN 与内置镜像的 HTTPS 重定向，并逐跳使用 manual', async () => {
+  it('允许 GitHub 官方 CDN 与内置镜像的 HTTPS 重定向，并逐跳使用 manual', async () => {
     const cases = [
       {
         start: githubUrl,
         location: 'https://release-assets.githubusercontent.com/github-production-release-asset/123/file.zip'
       },
-      { start: giteeUrl, location: 'https://foruda.gitee.com/attach_file/123/file.zip' },
       { start: mirrorUrl, location: 'https://objects.githubusercontent.com/abc/file.zip' }
     ];
     for (const item of cases) {
@@ -615,6 +613,7 @@ describe('桌面更新下载上限与重定向校验', () => {
     const asset: AppUpdateAsset = { name, url: githubUrl, size: body.length, sha256: sha256(body) };
     const cases: Array<{ location?: string; error: string }> = [
       { location: 'https://evil.example/update.zip', error: '不受信任' },
+      { location: 'https://gitee.com/ytisoitnal/lanstock/releases/download/v9.9.9/file.zip', error: '不受信任' },
       { location: 'http://release-assets.githubusercontent.com/file.zip', error: 'HTTPS' },
       { location: 'https://release-assets.githubusercontent.com.evil.example/file.zip', error: '不受信任' },
       { location: undefined, error: '缺少目标地址' }

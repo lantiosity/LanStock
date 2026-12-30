@@ -12,6 +12,7 @@
  */
 import type {
   ApiErrorBody,
+  AppUpdateChannel,
   GitCreateRepoResponse,
   GitGetFileResponse,
   GitGetRepoResponse,
@@ -42,7 +43,7 @@ import {
   LcscError,
   type LcscService
 } from '../../../server/lcsc';
-import { getUpdateAssetSources, probeUpdateSources } from '@shared/update';
+import { getUpdateAssetSources, isAppUpdateChannel, probeUpdateSources } from '@shared/update';
 import { APP_VERSION } from '@shared/version';
 import { createCapacitorFetch, type NativeHttpClient } from './native-http';
 
@@ -325,7 +326,7 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
           const ordered = await probeUpdateSources(sources, nativeFetch, {
             signal,
             expectedSize: asset.size,
-            // 原生 HTTP 适配会缓冲完整响应；用 HEAD 测延迟，避免探测时下载完整 APK（Gitee 附件也不支持 Range）。
+            // 原生 HTTP 适配会缓冲完整响应；用 HEAD 测延迟，避免探测时下载完整 APK。
             method: 'HEAD'
           });
           if (signal.aborted) throw createAbortError();
@@ -567,7 +568,13 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
           return json(200, updater.getStatus());
         }
         if (method === 'POST' && url.pathname === '/api/update/check') {
-          return json(200, await updater.check());
+          let channel: AppUpdateChannel | undefined;
+          const rawBody = await readRequestBody(input, init);
+          if (rawBody !== undefined && rawBody !== null && rawBody !== '') {
+            const body = parseJsonObject(rawBody);
+            if (isAppUpdateChannel(body.channel)) channel = body.channel;
+          }
+          return json(200, await updater.check(channel));
         }
         if (method === 'POST' && url.pathname === '/api/update/download') {
           return json(200, await updater.download());

@@ -57,14 +57,12 @@ export function sha256File(filePath: string): Promise<string> {
   });
 }
 
-/** 重定向目标主机白名单：官方 GitHub / Gitee 及其 CDN，以及内置镜像主机（仅 HTTPS）。 */
+/** 重定向目标主机白名单：官方 GitHub 及其 CDN，以及内置镜像主机（仅 HTTPS）。 */
 function isAllowedUpdateRedirectHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
-  if (host === 'github.com' || host === 'gitee.com') return true;
+  if (host === 'github.com') return true;
   // GitHub Release 资产 CDN（release-assets.githubusercontent.com / objects.githubusercontent.com）
   if (host.endsWith('.githubusercontent.com')) return true;
-  // Gitee 附件 CDN（foruda.gitee.com 等子域）
-  if (host.endsWith('.gitee.com')) return true;
   return UPDATE_GITHUB_MIRROR_PREFIXES.some((prefix) => {
     try {
       return new URL(prefix).hostname.toLowerCase() === host;

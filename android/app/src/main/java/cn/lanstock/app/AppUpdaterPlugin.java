@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Android 自动更新辅助插件：
- * - 从 Gitee、GitHub 官方及其可信镜像（仅 HTTPS 白名单地址）下载 APK 并校验 SHA-256；
+ * - 从 GitHub 官方及其可信镜像（仅 HTTPS 白名单地址）下载 APK 并校验 SHA-256；
  * - 接收已由 JS 端测速排序的多个来源地址，任一来源失败时自动尝试下一来源；
  * - 下载过程通过 downloadProgress 事件回报进度，可调用 cancelDownload 取消当前下载；
  * - 调用系统安装程序安装同包名、同签名的 APK；用户需允许「安装未知应用」。
@@ -261,15 +261,13 @@ public class AppUpdaterPlugin extends Plugin {
     static final class UrlPolicy {
         private static final int MAX_PATH_DECODE_ROUNDS = 4;
         private static final String GITHUB_DOWNLOAD_PATH_PREFIX = "/lantiosity/lanstock/releases/download/";
-        private static final String GITEE_REPO_PATH = "/ytisoitnal/lanstock/";
         private static final String[] MIRROR_HOSTS = { "gh-proxy.com", "gh-proxy.org", "ghproxy.net" };
         private static final String[] GITHUB_CDN_HOST_SUFFIXES = { ".githubusercontent.com" };
-        private static final String[] GITEE_HOST_SUFFIXES = { ".gitee.com", ".giteeusercontent.com" };
 
         private UrlPolicy() {}
 
         /**
-         * 校验初始下载地址：仅允许 Gitee / GitHub 官方安装包或内置 GitHub 镜像代理的对应包地址。
+         * 校验初始下载地址：仅允许 GitHub 官方安装包或内置 GitHub 镜像代理的对应包地址。
          */
         static boolean isTrustedDownloadUrl(String rawUrl) {
             try {
@@ -327,10 +325,6 @@ public class AppUpdaterPlugin extends Plugin {
             if (hasDotSegments(rawPath) || hasDotSegments(decodedPath)) return false;
             if (host.equals("github.com")) {
                 return isWithinPathPrefix(decodedPath, GITHUB_DOWNLOAD_PATH_PREFIX);
-            }
-            if (host.equals("gitee.com")) {
-                return isWithinPathPrefix(decodedPath, GITEE_REPO_PATH + "releases/download/")
-                    || isWithinPathPrefix(decodedPath, GITEE_REPO_PATH + "attach_files/");
             }
             if (isMirrorHost(host)) {
                 // 镜像地址形如 https://<mirror>/https://github.com/lantiosity/LanStock/releases/download/...
@@ -417,17 +411,14 @@ public class AppUpdaterPlugin extends Plugin {
             return false;
         }
 
-        /** 重定向允许的下载域名：GitHub / Gitee 官方 CDN 与内置镜像主机。 */
+        /** 重定向允许的下载域名：GitHub 官方 CDN 与内置镜像主机。 */
         private static boolean isAllowedHost(String host) {
             if (host == null) return false;
             String normalized = host.toLowerCase(Locale.ROOT);
-            if (normalized.equals("github.com") || normalized.equals("gitee.com") || isMirrorHost(normalized)) {
+            if (normalized.equals("github.com") || isMirrorHost(normalized)) {
                 return true;
             }
             for (String suffix : GITHUB_CDN_HOST_SUFFIXES) {
-                if (normalized.endsWith(suffix) && normalized.length() > suffix.length()) return true;
-            }
-            for (String suffix : GITEE_HOST_SUFFIXES) {
                 if (normalized.endsWith(suffix) && normalized.length() > suffix.length()) return true;
             }
             return false;

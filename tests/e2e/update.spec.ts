@@ -151,10 +151,17 @@ test.describe('软件自动更新', () => {
     await expect(page.getByRole('heading', { level: 1, name: '软件更新' })).toBeVisible();
     await expect(card).toContainText(`v${APP_VERSION}`);
     await expect(card).toContainText('Web / PWA');
-    await expect(page.locator('.page-desc')).toContainText('GitHub 与 Gitee');
-    await expect(page.locator('.page-desc')).toContainText('下载前对 Gitee、GitHub 官方与镜像测速');
+    await expect(page.locator('.page-desc')).toContainText('Alpha / RC / Release 更新渠道');
+    await expect(page.locator('.page-desc')).toContainText('下载前对 GitHub 官方与镜像测速');
     await expect(card).toContainText('Web / PWA 版本更新方式');
     await expect(card).toContainText('由部署服务器提供');
+    const channelGroup = card.getByRole('radiogroup', { name: '更新渠道' });
+    await expect(channelGroup).toBeVisible();
+    await expect(channelGroup.getByRole('radio')).toHaveText(['Alpha', 'RC', 'Release']);
+    await expect(channelGroup.getByRole('radio', { name: 'RC 渠道' })).toHaveAttribute('aria-checked', 'true');
+    await channelGroup.getByRole('radio', { name: 'Alpha 渠道' }).click();
+    await expect(channelGroup.getByRole('radio', { name: 'Alpha 渠道' })).toHaveAttribute('aria-checked', 'true');
+    expect(await page.evaluate(() => localStorage.getItem('lanstock.update.channel.v1'))).toBe('alpha');
     await expect(card.getByRole('link', { name: /打开发布页/ })).toHaveAttribute(
       'href',
       'https://github.com/lantiosity/LanStock/releases'
@@ -275,5 +282,57 @@ test.describe('软件自动更新', () => {
     await expect(card).toContainText('已就绪', { timeout: 15_000 });
     await expect(card.getByRole('button', { name: '重启并更新' })).toBeVisible();
     expect(mock.counts()).toEqual({ checkCalls: 1, downloadCalls: 2, installCalls: 0 });
+  });
+
+  test('原生应用切换更新渠道后按新渠道重新检查、自动下载并持久化偏好', async ({ page }) => {
+    const alphaUpdate = {
+      ...UPDATE,
+      version: '0.4.0-alpha.1',
+      tagName: 'v0.4.0-alpha.1',
+      name: 'LanStock 0.4.0-alpha.1',
+      prerelease: true,
+      htmlUrl: 'https://github.com/lantiosity/LanStock/releases/tag/v0.4.0-alpha.1'
+    };
+    const checkedChannels: string[] = [];
+    let phase = 'idle';
+    let downloadCalls = 0;
+    const current = (overrides: Record<string, unknown> = {}) =>
+      statusBody(phase, {
+        platform: 'windows',
+        update: phase === 'available' || phase === 'ready' ? alphaUpdate : null,
+        ...overrides
+      });
+    await page.route('**/api/update/status', (route) => fulfillJson(route, current()));
+    await page.route('**/api/update/check', (route) => {
+      const body = route.request().postDataJSON() as { channel?: string };
+      checkedChannels.push(body?.channel ?? '');
+      if (body?.channel === 'alpha') {
+        phase = 'available';
+        return fulfillJson(route, current());
+      }
+      phase = 'up-to-date';
+      return fulfillJson(route, current({ message: '当前已是最新版本' }));
+    });
+    await page.route('**/api/update/download', (route) => {
+      downloadCalls += 1;
+      phase = 'ready';
+      return fulfillJson(route, current({ progress: 100, message: '新版本 v0.4.0-alpha.1 已下载并通过校验' }));
+    });
+    await page.goto('/settings/update');
+    const card = page.locator('#software-update');
+    const channelGroup = card.getByRole('radiogroup', { name: '更新渠道' });
+    await expect(channelGroup.getByRole('radio', { name: 'RC 渠道' })).toHaveAttribute('aria-checked', 'true');
+    await expect(card).toContainText('当前已是最新版本');
+    expect(checkedChannels).toEqual(['rc']);
+    expect(downloadCalls).toBe(0);
+
+    await channelGroup.getByRole('radio', { name: 'Alpha 渠道' }).click();
+    await expect(channelGroup.getByRole('radio', { name: 'Alpha 渠道' })).toHaveAttribute('aria-checked', 'true');
+    await expect(card.locator('.update-release')).toContainText('LanStock 0.4.0-alpha.1');
+    await expect(card.locator('.update-release')).toContainText('预发布');
+    await expect(card).toContainText('已就绪');
+    expect(checkedChannels).toEqual(['rc', 'alpha']);
+    expect(downloadCalls).toBe(1);
+    expect(await page.evaluate(() => localStorage.getItem('lanstock.update.channel.v1'))).toBe('alpha');
   });
 });

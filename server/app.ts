@@ -53,6 +53,7 @@ import {
   type LocalSystemIdentity
 } from './system-identity';
 import { APP_VERSION } from '../shared/version';
+import { isAppUpdateChannel } from '../shared/update';
 
 export { APP_VERSION };
 /** 普通 API 的 JSON 请求体上限：仅需要大负载的路由单独放宽，避免所有接口都接受 25MB。 */
@@ -584,8 +585,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.post(
     '/api/update/check',
-    wrap(async (_req, res) => {
-      res.json(await updater.check());
+    wrap(async (req, res) => {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const rawChannel = (body as Record<string, unknown>).channel;
+      const channel = isAppUpdateChannel(rawChannel) ? rawChannel : undefined;
+      res.json(await updater.check(channel));
     })
   );
 

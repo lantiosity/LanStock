@@ -845,10 +845,24 @@ describe('应用自动更新路由 /api/update/*', () => {
     expect(await statusRes.json()).toEqual(states.status);
     expect(updater.getStatus).toHaveBeenCalledTimes(1);
 
-    const checkRes = await request('/api/update/check', { method: 'POST' });
+    const checkRes = await request('/api/update/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'alpha' })
+    });
     expect(checkRes.status).toBe(200);
     expect(await checkRes.json()).toEqual(states.check);
     expect(updater.check).toHaveBeenCalledTimes(1);
+    expect(updater.check).toHaveBeenLastCalledWith('alpha');
+
+    // 无效或缺失渠道时由控制器按当前版本选择默认渠道。
+    const defaultCheckRes = await request('/api/update/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'gitee' })
+    });
+    expect(defaultCheckRes.status).toBe(200);
+    expect(updater.check).toHaveBeenLastCalledWith(undefined);
 
     const downloadRes = await request('/api/update/download', { method: 'POST' });
     expect(downloadRes.status).toBe(200);
