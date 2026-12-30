@@ -96,7 +96,7 @@ export function sortFifo<T extends Pick<Item, 'createdAt' | 'id'>>(items: T[]): 
   );
 }
 
-export type InventorySortKey = 'smart' | 'updated' | 'stock-asc' | 'stock-desc' | 'value-desc' | 'name';
+export type InventorySortKey = 'category' | 'smart' | 'updated' | 'stock-asc' | 'stock-desc' | 'value-desc' | 'name';
 
 function sortStateRank(item: Pick<Item, 'stock' | 'minStock'>): number {
   const state = itemStockState(item);
@@ -115,7 +115,15 @@ export function sortInventoryItems(items: Item[], sort: InventorySortKey, archiv
     safeText(b.updatedAt).localeCompare(safeText(a.updatedAt)) || safeText(a.id).localeCompare(safeText(b.id));
   const byMpn = (a: Item, b: Item) => safeText(a.mpn).localeCompare(safeText(b.mpn));
 
-  if (sort === 'smart') {
+  if (sort === 'category') {
+    list.sort((a, b) => {
+      const categoryA = safeText(a.category);
+      const categoryB = safeText(b.category);
+      if (!categoryA && categoryB) return 1;
+      if (categoryA && !categoryB) return -1;
+      return categoryA.localeCompare(categoryB, 'zh-CN') || byMpn(a, b) || byCreated(a, b);
+    });
+  } else if (sort === 'smart') {
     if (archived) {
       list.sort(byUpdatedDesc);
     } else {

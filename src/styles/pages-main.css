@@ -1592,20 +1592,62 @@ g:hover .chart-bar {
   display: none;
 }
 
-.inventory-load-more {
+.inventory-pagination {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 14px 16px;
-  border-top: 1px solid var(--line-soft);
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  margin-top: 14px;
+}
+
+.inventory-pagination-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.inventory-page-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--muted);
+  white-space: nowrap;
+}
+
+.inventory-page-size .select {
+  width: 72px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 26px 0 10px;
+  border-radius: 9px;
   font-size: 12px;
 }
 
-.inventory-load-more > span {
-  font-variant-numeric: tabular-nums;
+.inventory-pagination .pagination-pages {
+  margin-left: auto;
+}
+
+@media (max-width: 600px) {
+  .inventory-pagination {
+    padding: 12px;
+  }
+
+  .inventory-pagination-meta {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .inventory-pagination .pagination-pages {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .inventory-pagination .pagination-btn {
+    flex: 1;
+  }
 }
 
 .inventory-empty-card {

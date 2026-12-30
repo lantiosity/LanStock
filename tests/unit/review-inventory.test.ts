@@ -870,7 +870,7 @@ describe('旧损坏本地记录容错：缺失/非字符串时间与 lww 不导�
         unitCost: 2
       })
     ];
-    const sorts: InventorySortKey[] = ['smart', 'updated', 'stock-asc', 'stock-desc', 'value-desc', 'name'];
+    const sorts: InventorySortKey[] = ['category', 'smart', 'updated', 'stock-asc', 'stock-desc', 'value-desc', 'name'];
     for (const sort of sorts) {
       for (const archived of [false, true]) {
         expect(() => sortInventoryItems(corrupt, sort, archived)).not.toThrow();
@@ -888,6 +888,16 @@ describe('旧损坏本地记录容错：缺失/非字符串时间与 lww 不导�
     expect(sortInventoryItems(normal, 'updated').map((i) => i.id)).toEqual(['n1', 'n2']);
     expect(sortInventoryItems(normal, 'smart').map((i) => i.id)).toEqual(['n1', 'n2']);
     expect(sortInventoryItems(normal, 'stock-desc').map((i) => i.id)).toEqual(['n2', 'n1']);
+
+    // 类目排序：先按类目，再按型号；缺失类目按“其他”归并在末尾。
+    const categorized = [
+      legacyItem({ id: 'b2', mpn: 'Z-MPN', category: 'Beta' }),
+      legacyItem({ id: 'a2', mpn: 'B-MPN', category: 'Alpha' }),
+      legacyItem({ id: 'a1', mpn: 'A-MPN', category: 'Alpha' }),
+      legacyItem({ id: 'b1', mpn: 'A-MPN', category: 'Beta' }),
+      legacyItem({ id: 'c1', mpn: 'A-MPN', category: undefined as never })
+    ];
+    expect(sortInventoryItems(categorized, 'category').map((i) => i.id)).toEqual(['a1', 'a2', 'b1', 'b2', 'c1']);
   });
 
   it('仓储 loadAll / loadSyncData / mergeSyncData / applyMergedUnlocked 对缺失时间与 lww 的旧记录不崩溃', async () => {

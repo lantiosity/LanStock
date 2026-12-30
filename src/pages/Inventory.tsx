@@ -1,8 +1,10 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Archive,
   ArchiveRestore,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileSpreadsheet,
   FileText,
@@ -55,6 +57,7 @@ type StatusFilter = 'all' | 'restock' | 'ok' | 'archived';
 type SortKey = InventorySortKey;
 
 const SORT_LABELS: Record<SortKey, string> = {
+  category: '按类目排序',
   smart: '需补货优先',
   updated: '最近更新',
   'stock-asc': '库存从少到多',
@@ -63,8 +66,22 @@ const SORT_LABELS: Record<SortKey, string> = {
   name: '按型号 A → Z'
 };
 
-/** 单次最多渲染的库存条目数：筛选仍针对全部库存，更多结果按批追加，避免长列表阻塞移动端主线程。 */
-const INVENTORY_PAGE_SIZE = 60;
+const DEFAULT_SORT: SortKey = 'category';
+const INVENTORY_PAGE_SIZES = [10, 20, 30, 50] as const;
+type InventoryPageSize = (typeof INVENTORY_PAGE_SIZES)[number];
+const DEFAULT_INVENTORY_PAGE_SIZE: InventoryPageSize = 20;
+
+function parseInventoryPageSize(value: string): InventoryPageSize | null {
+  const size = Number(value);
+  return INVENTORY_PAGE_SIZES.find((allowed) => allowed === size) ?? null;
+}
+
+/** 页码栏只展示首页、末页及当前页附近页码，避免大库存时渲染大量按钮。 */
+function visiblePageNumbers(current: number, total: number): number[] {
+  return Array.from(new Set([1, current - 1, current, current + 1, total]))
+    .filter((page) => page >= 1 && page <= total)
+    .sort((a, b) => a - b);
+}
 
 function matchesQuery(item: Item, query: string): boolean {
   if (!query) return true;
@@ -148,6 +165,7 @@ export default function Inventory() {
   const [seeding, setSeeding] = useState(false);
   const [lcscProgress, setLcscProgress] = useState<InventoryLcscEnrichmentProgress | null>(null);
   const [lcscStopping, setLcscStopping] = useState(false);
+  const [pageSize, setPageSize] = useState<InventoryPageSize>(DEFAULT_INVENTORY_PAGE_SIZE);
   const lcscCancelRef = useRef<(() => void) | null>(null);
   const serverMode = Boolean(serverStorage?.enabled);
   const compactView = useMediaQuery('(max-width: 860px)');
@@ -157,16 +175,15 @@ export default function Inventory() {
   const status: StatusFilter = ['all', 'restock', 'ok', 'archived'].includes(statusParam) ? (statusParam as StatusFilter) : 'all';
   const category = searchParams.get('category') ?? 'all';
   const location = searchParams.get('location') ?? 'all';
-  const sortParam = searchParams.get('sort') ?? 'smart';
-  const sort: SortKey = sortParam in SORT_LABELS ? (sortParam as SortKey) : 'smart';
+  const sortParam = searchParams.get('sort') ?? DEFAULT_SORT;
+  const sort: SortKey = sortParam in SORT_LABELS ? (sortParam as SortKey) : DEFAULT_SORT;
   const drawerId = searchParams.get('item');
   const filterKey = `${status}\u0000${category}\u0000${location}\u0000${deferredQuery}\u0000${sort}`;
-  const [listWindow, setListWindow] = useState({ key: filterKey, limit: INVENTORY_PAGE_SIZE });
-  // 筛选条件变化时在当次渲染就回到首批结果，不先提交一次“旧上限 + 新筛选”的大列表。
-  if (listWindow.key !== filterKey) {
-    setListWindow({ key: filterKey, limit: INVENTORY_PAGE_SIZE });
+  const [pageState, setPageState] = useState({ key: filterKey, page: 1 });
+  // 筛选条件变化时在当次渲染就回到第一页，避免先按旧页码渲染新筛选结果。
+  if (pageState.key !== filterKey) {
+    setPageState({ key: filterKey, page: 1 });
   }
-  const visibleLimit = listWindow.key === filterKey ? listWindow.limit : INVENTORY_PAGE_SIZE;
 
   const totals = useMemo(() => inventoryTotals(items), [items]);
   const lcscSummary = useMemo(() => summarizeLcscEnrichment(items), [items]);
@@ -197,11 +214,21 @@ export default function Inventory() {
     });
     return sortInventoryItems(list, sort, status === 'archived');
   }, [items, status, category, location, deferredQuery, sort]);
-  const visibleItems = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const requestedPage = pageState.key === filterKey ? pageState.page : 1;
+  const currentPage = Math.min(Math.max(1, requestedPage), totalPages);
+  const pageStart = filtered.length === 0 ? 0 : (currentPage - 1) * pageSize;
+  const visibleItems = useMemo(
+    () => filtered.slice(pageStart, pageStart + pageSize),
+    [filtered, pageStart, pageSize]
+  );
+  const pageRange =
+    visibleItems.length === 0 ? '0' : `${pageStart + 1}–${pageStart + visibleItems.length}`;
+  const pageNumbers = visiblePageNumbers(currentPage, totalPages);
 
   const selectedVisible = useMemo(() => filtered.filter((i) => selected.has(i.id)), [filtered, selected]);
   const allVisibleSelected = filtered.length > 0 && filtered.every((i) => selected.has(i.id));
-  const hasActiveFilter = status !== 'all' || category !== 'all' || location !== 'all' || query.trim() !== '' || sort !== 'smart';
+  const hasActiveFilter = status !== 'all' || category !== 'all' || location !== 'all' || query.trim() !== '' || sort !== DEFAULT_SORT;
   const filteredValue = useMemo(
     () => filtered.reduce((sum, item) => sum + (item.deletedAt ? 0 : item.stock * item.unitCost), 0),
     [filtered]
@@ -227,6 +254,17 @@ export default function Inventory() {
       },
       { replace: true }
     );
+  };
+
+  const goToPage = (nextPage: number) => {
+    setPageState({ key: filterKey, page: Math.min(Math.max(1, nextPage), totalPages) });
+  };
+
+  const handlePageSizeChange = (value: string) => {
+    const next = parseInventoryPageSize(value);
+    if (!next) return;
+    setPageSize(next);
+    setPageState({ key: filterKey, page: 1 });
   };
 
   const openDrawer = (itemId: string) => {
@@ -634,7 +672,7 @@ export default function Inventory() {
             <option value="all">全部库位</option>
             {locations.map((l) => <option key={l} value={l}>{l}</option>)}
           </Select>
-          <Select aria-label="排序方式" value={sort} onChange={(e) => updateParam('sort', e.target.value, 'smart')}>
+          <Select aria-label="排序方式" value={sort} onChange={(e) => updateParam('sort', e.target.value, DEFAULT_SORT)}>
             {Object.entries(SORT_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </Select>
           {hasActiveFilter && (
@@ -692,7 +730,7 @@ export default function Inventory() {
         <>
           <div className="inventory-result-meta">
             <span>
-              显示 <strong>{visibleItems.length}</strong> / {filtered.length} 条
+              显示 <strong>{pageRange}</strong> / {filtered.length} 条
               {filtered.length !== (status === 'archived' ? totals.archivedCount : totals.skuCount) && <>（共 {status === 'archived' ? totals.archivedCount : totals.skuCount} 条）</>}
               {status !== 'archived' && <> · 合计 {formatNumber(filteredUnits)} 件 · 估值 {formatMoney(filteredValue)}</>}
             </span>
@@ -885,23 +923,64 @@ export default function Inventory() {
               </div>
             )}
 
-            {filtered.length > visibleItems.length && (
-              <div className="inventory-load-more">
-                <span>已显示 {visibleItems.length} / {filtered.length} 条</span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() =>
-                    setListWindow((current) => ({
-                      key: filterKey,
-                      limit: (current.key === filterKey ? current.limit : INVENTORY_PAGE_SIZE) + INVENTORY_PAGE_SIZE
-                    }))
-                  }
-                >
-                  加载更多（剩余 {filtered.length - visibleItems.length} 条）
-                </Button>
+            <div className="pagination-bar inventory-pagination" aria-label="库存分页">
+              <div className="inventory-pagination-meta">
+                <span>
+                  第 <strong>{currentPage}</strong> / {totalPages} 页 · 共 {filtered.length} 条
+                </span>
+                <label className="inventory-page-size">
+                  <span>每页</span>
+                  <Select
+                    aria-label="每页显示数量"
+                    className="select-sm"
+                    value={pageSize}
+                    onChange={(e) => handlePageSizeChange(e.target.value)}
+                  >
+                    {INVENTORY_PAGE_SIZES.map((size) => (
+                      <option key={size} value={size}>
+                        {size}
+                      </option>
+                    ))}
+                  </Select>
+                  <span>条</span>
+                </label>
               </div>
-            )}
+              <div className="pagination-pages" aria-label="分页导航">
+                <button
+                  type="button"
+                  className="pagination-btn"
+                  disabled={currentPage <= 1}
+                  onClick={() => goToPage(currentPage - 1)}
+                >
+                  <ChevronLeft size={15} /> 上一页
+                </button>
+                {pageNumbers.map((page, index) => (
+                  <Fragment key={page}>
+                    {index > 0 && page - pageNumbers[index - 1] > 1 && (
+                      <span className="pagination-gap">…</span>
+                    )}
+                    <button
+                      type="button"
+                      className={`pagination-num${page === currentPage ? ' is-active' : ''}`}
+                      onClick={() => goToPage(page)}
+                      disabled={page === currentPage}
+                      aria-current={page === currentPage ? 'page' : undefined}
+                      aria-label={`第 ${page} 页`}
+                    >
+                      {page}
+                    </button>
+                  </Fragment>
+                ))}
+                <button
+                  type="button"
+                  className="pagination-btn"
+                  disabled={currentPage >= totalPages}
+                  onClick={() => goToPage(currentPage + 1)}
+                >
+                  下一页 <ChevronRight size={15} />
+                </button>
+              </div>
+            </div>
           </div>
         </>
       )}

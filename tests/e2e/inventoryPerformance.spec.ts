@@ -1,13 +1,14 @@
 import { expect, test, type Page } from '@playwright/test';
 
 const ITEM_COUNT = 600;
-const PAGE_SIZE = 60;
+const DEFAULT_PAGE_SIZE = 20;
+const CATEGORIES = ['电阻', '电容', '集成电路', '连接器'];
 
-/** 直接写入大量库存记录，用于验证列表页在真实大数据量下不会挂载两份完整列表。 */
+/** 直接写入大量库存记录，用于验证列表分页、每页数量与类目排序。 */
 async function seedLargeInventory(page: Page, count: number): Promise<void> {
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible({ timeout: 20_000 });
-  await page.evaluate(async (total) => {
+  await page.evaluate(async ({ total, categories }) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open('lanstock');
       request.onsuccess = () => resolve(request.result);
@@ -25,7 +26,7 @@ async function seedLargeInventory(page: Page, count: number): Promise<void> {
             mpn: `PERF-${String(i).padStart(4, '0')}`,
             brand: '性能测试',
             pkg: '0603',
-            category: '电阻',
+            category: categories[i % categories.length],
             description: '库存列表性能测试数据',
             params: { 阻值: '10k' },
             datasheetUrl: '',
@@ -53,56 +54,105 @@ async function seedLargeInventory(page: Page, count: number): Promise<void> {
     } finally {
       db.close();
     }
-  }, count);
+  }, { total: count, categories: CATEGORIES });
+
   await page.goto('/inventory');
-  await expect(page.locator('.inventory-summary')).toContainText(String(count), { timeout: 20_000 });
+  await page.waitForFunction(
+    (count) => document.querySelector('.inventory-summary')?.textContent?.includes(String(count)),
+    count,
+    { timeout: 30000, polling: 100 }
+  );
 }
 
-test.describe('库存列表大数据性能', () => {
+test.describe('库存列表分页与类目排序', () => {
   test.use({ viewport: { width: 1440, height: 1000 } });
 
-  test('桌面端只挂载表格视图，分页上限生效，连续切换状态页签后结果正确', async ({ page }) => {
+  test('桌面端默认按类目排序，支持每页 10/20/30/50 与翻页，筛选变化回到第一页', async ({ page }) => {
     test.setTimeout(120_000);
     await seedLargeInventory(page, ITEM_COUNT);
 
-    await expect(page.locator('.inventory-row')).toHaveCount(PAGE_SIZE);
+    const pagination = page.locator('.inventory-pagination');
+    await expect(page.locator('.inventory-row')).toHaveCount(DEFAULT_PAGE_SIZE);
     await expect(page.locator('.inv-card')).toHaveCount(0);
-    await expect(page.locator('.inventory-load-more')).toContainText(`已显示 ${PAGE_SIZE} / ${ITEM_COUNT} 条`);
+    await expect(pagination).toContainText(`第 1 / 30 页 · 共 ${ITEM_COUNT} 条`);
+    await expect(page.getByLabel('每页显示数量')).toHaveValue('20');
+    await expect(page.locator('.inventory-load-more')).toHaveCount(0);
+    await expect(page.getByLabel('排序方式')).toHaveValue('category');
 
-    await page.getByRole('button', { name: /加载更多/ }).click();
-    await expect(page.locator('.inventory-row')).toHaveCount(PAGE_SIZE * 2);
+    // 每类目 150 条，每页不超过 50 条时当前页应全部来自同一类目。
+    const firstPageCategories = await page.locator('.inventory-row .cell-category').allInnerTexts();
+    expect(firstPageCategories).toHaveLength(DEFAULT_PAGE_SIZE);
+    expect(new Set(firstPageCategories).size).toBe(1);
+
+    // 每页 10 条：翻页生效，第二页内容与第一页不同。
+    await page.getByLabel('每页显示数量').selectOption('10');
+    await expect(page.locator('.inventory-row')).toHaveCount(10);
+    await expect(pagination).toContainText('第 1 / 60 页');
+    const firstRowPageOne = (await page.locator('.inventory-row').first().innerText()).trim();
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 2 / 60 页');
+    await expect(page.locator('.inventory-row')).toHaveCount(10);
+    const firstRowPageTwo = (await page.locator('.inventory-row').first().innerText()).trim();
+    expect(firstRowPageTwo).not.toBe(firstRowPageOne);
+    await page.getByRole('button', { name: '上一页' }).click();
+    await expect(pagination).toContainText('第 1 / 60 页');
+    expect((await page.locator('.inventory-row').first().innerText()).trim()).toBe(firstRowPageOne);
+
+    // 每页 50 条保持类目分组；切换状态页签时页码归 1。
+    await page.getByLabel('每页显示数量').selectOption('50');
+    await expect(page.locator('.inventory-row')).toHaveCount(50);
+    await expect(pagination).toContainText('第 1 / 12 页');
+    const pageFiftyCategories = await page.locator('.inventory-row .cell-category').allInnerTexts();
+    expect(new Set(pageFiftyCategories).size).toBe(1);
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 2 / 12 页');
+
+    await page.locator('.status-tab', { hasText: '待补货' }).click();
+    await expect(pagination).toContainText('第 1 / 8 页');
+    await expect(page.locator('.inventory-row')).toHaveCount(50);
+    await expect(page).toHaveURL(/status=restock/);
 
     const started = Date.now();
     for (let round = 0; round < 2; round += 1) {
       for (const label of ['待补货', '库存正常', '全部在库']) {
         await page.locator('.status-tab', { hasText: label }).click();
         await expect(page.locator('.status-tab[aria-selected="true"]')).toContainText(label);
+        await expect(page.locator('.inventory-row')).toHaveCount(50);
       }
     }
     expect(Date.now() - started).toBeLessThan(15_000);
+    await expect(page).toHaveURL(/\/inventory$/);
 
     await page.locator('.status-tab', { hasText: '待补货' }).click();
-    await expect(page).toHaveURL(/status=restock/);
-    await expect(page.locator('.inventory-row')).toHaveCount(PAGE_SIZE);
-    await expect(page.locator('.inventory-load-more')).toContainText(`已显示 ${PAGE_SIZE} / 400 条`);
-
+    await expect(pagination).toContainText('第 1 / 8 页 · 共 400 条');
     await page.locator('.status-tab', { hasText: '库存正常' }).click();
     await expect(page).toHaveURL(/status=ok/);
-    await expect(page.locator('.inventory-row')).toHaveCount(PAGE_SIZE);
-    await expect(page.locator('.inventory-load-more')).toContainText(`已显示 ${PAGE_SIZE} / 200 条`);
+    await expect(pagination).toContainText('第 1 / 4 页 · 共 200 条');
+    await expect(page.locator('.inventory-row')).toHaveCount(50);
   });
 });
 
-test.describe('库存列表移动端性能', () => {
+test.describe('库存列表移动端分页', () => {
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
 
-  test('Android / 移动端只挂载卡片视图并在大数据量下快速切换页签', async ({ page }) => {
+  test('Android / 移动端只挂载卡片视图，分页、每页数量与页签切换正常', async ({ page }) => {
     test.setTimeout(120_000);
     await seedLargeInventory(page, ITEM_COUNT);
 
-    await expect(page.locator('.inv-card')).toHaveCount(PAGE_SIZE);
+    const pagination = page.locator('.inventory-pagination');
+    await expect(page.locator('.inv-card')).toHaveCount(DEFAULT_PAGE_SIZE);
     await expect(page.locator('.inventory-row')).toHaveCount(0);
-    await expect(page.locator('.inventory-load-more')).toContainText(`已显示 ${PAGE_SIZE} / ${ITEM_COUNT} 条`);
+    await expect(pagination).toContainText(`第 1 / 30 页 · 共 ${ITEM_COUNT} 条`);
+    await expect(page.getByLabel('每页显示数量').locator('option')).toHaveText(['10', '20', '30', '50']);
+    const firstPageCategories = await page.locator('.inv-card .inv-card-category').allInnerTexts();
+    expect(new Set(firstPageCategories).size).toBe(1);
+
+    await page.getByLabel('每页显示数量').selectOption('50');
+    await expect(page.locator('.inv-card')).toHaveCount(50);
+    await expect(pagination).toContainText('第 1 / 12 页');
+    await page.getByRole('button', { name: '下一页' }).click();
+    await expect(pagination).toContainText('第 2 / 12 页');
+    await expect(page.locator('.inv-card')).toHaveCount(50);
 
     for (let round = 0; round < 2; round += 1) {
       for (const label of ['待补货', '库存正常', '全部在库']) {
@@ -111,10 +161,12 @@ test.describe('库存列表移动端性能', () => {
       }
     }
     await expect(page).toHaveURL(/\/inventory$/);
-    await expect(page.locator('.inv-card')).toHaveCount(PAGE_SIZE);
+    await expect(pagination).toContainText('第 1 / 12 页');
+    await expect(page.locator('.inv-card')).toHaveCount(50);
 
     await page.locator('.status-tab', { hasText: '待补货' }).click();
-    await expect(page.locator('.inv-card')).toHaveCount(PAGE_SIZE);
-    await expect(page.locator('.inventory-load-more')).toContainText(`已显示 ${PAGE_SIZE} / 400 条`);
+    await expect(pagination).toContainText('第 1 / 8 页 · 共 400 条');
+    await expect(page.locator('.inv-card')).toHaveCount(50);
+    await expect(page.locator('.inventory-table-card')).toBeVisible();
   });
 });
