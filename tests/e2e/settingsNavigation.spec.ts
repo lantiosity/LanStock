@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { manualInbound } from './helpers';
 
 test.describe('设置页分组导航', () => {
   test.use({ viewport: { width: 1440, height: 1000 } });
@@ -51,5 +52,34 @@ test.describe('设置页分组导航', () => {
     await page.goto('/settings/not-a-section');
     await expect(page.getByRole('heading', { level: 1, name: '设置' })).toBeVisible();
     await expect(page.locator('.settings-nav-card')).toHaveCount(9);
+  });
+
+  test('历史流水压缩：先导出完整备份，再把旧流水转为期初结转', async ({ page }) => {
+    test.setTimeout(90_000);
+    await manualInbound(page, {
+      mpn: 'COMPACT-E2E',
+      brand: '测试品牌',
+      pkg: '0603',
+      category: '电阻',
+      qty: 5,
+      unitCost: 2,
+      location: 'C-01',
+      minStock: 1
+    });
+    await page.goto('/settings/data');
+    const card = page.locator('section[aria-labelledby="data-capacity-title"]');
+    await expect(card).toContainText('尚未执行历史流水期初结转');
+    await card.getByRole('button', { name: /压缩历史流水/ }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('压缩历史流水');
+    await page.locator('#compaction-retention').selectOption('0');
+    const downloadPromise = page.waitForEvent('download');
+    await dialog.getByRole('button', { name: '导出完整备份并压缩' }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/^lanstock-backup-.*\.json$/);
+    await expect(dialog).toBeHidden({ timeout: 20_000 });
+    await expect(card).toContainText('上次期初结转');
+    await page.goto('/history');
+    await expect(page.locator('.history-card', { hasText: '期初结转' }).first()).toBeVisible();
   });
 });

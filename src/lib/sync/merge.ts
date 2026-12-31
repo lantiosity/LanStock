@@ -1,4 +1,4 @@
-import type { DeviceInfo, Item, Movement, Operation, SyncData } from '@/types';
+import type { DeviceInfo, HistoryCompaction, Item, Movement, Operation, SyncData } from '@/types';
 import { cleanLine, mpnKey, normCode, roundCost } from '@/lib/normalize';
 import { shortHash } from '@/lib/utils';
 import { compactAliasMap, normalizeAliasMap, resolveAliasId, type ItemAliasMap } from './aliases';
@@ -148,6 +148,36 @@ function compareByTimeThenId(a: { createdAt: string; id: string }, b: { createdA
   return toTimestamp(a.createdAt) - toTimestamp(b.createdAt) || safeText(a.id).localeCompare(safeText(b.id));
 }
 
+function compactionIncludes(candidate: HistoryCompaction, ancestorId: string): boolean {
+  return candidate.id === ancestorId || (Array.isArray(candidate.lineage) && candidate.lineage.includes(ancestorId));
+}
+
+/**
+ * 解析两份快照中的历史压缩标记：
+ * - 同一标记或同一压缩链路的前后两代：取较新的一代；
+ * - 两台设备各自独立压缩（链路互不包含）：拒绝合并，避免两套期初余额叠加或悄悄丢失数据。
+ */
+function resolveHistoryCompaction(
+  local: HistoryCompaction | undefined,
+  remote: HistoryCompaction | undefined
+): HistoryCompaction | undefined {
+  if (!local && !remote) return undefined;
+  if (!local) return remote;
+  if (!remote) return local;
+  if (local.id === remote.id) return local;
+  const localAfterRemote = compactionIncludes(local, remote.id);
+  const remoteAfterLocal = compactionIncludes(remote, local.id);
+  if (localAfterRemote === remoteAfterLocal) {
+    throw new Error('检测到两台设备分别执行了历史流水压缩，无法自动合并；请确认有效的结转结果并使用完整备份恢复后再同步');
+  }
+  const winner = localAfterRemote ? local : remote;
+  const previous = localAfterRemote ? remote : local;
+  if (!(Date.parse(winner.cutoffAt) > Date.parse(previous.cutoffAt))) {
+    throw new Error('历史流水压缩链路的结转时间无效，无法安全合并');
+  }
+  return winner;
+}
+
 /**
  * 按时间顺序重放流水，得到库存与移动加权平均成本（同步后的确定性口径）。
  * 允许因时钟偏差或合并顺序导致的中间负库存；最终负库存由校正单补平。
@@ -182,7 +212,7 @@ function isRawReversal(m: Movement): boolean {
   return m.isReversal === true || Boolean(m.reversesOperationId);
 }
 
-export function replayStockCost(movements: Movement[]): { stock: number; unitCost: number; hasMovements: boolean } {
+function replayStockState(movements: Movement[]): { stock: number; unitCost: number; hasMovements: boolean } {
   const sorted = [...movements].sort(compareByTimeThenId);
   // 已撤销的盘点/成本补价流水与其冲正流水成对移出历史重放：
   // 盘点撤销恢复前一张有效盘点或原始结余；补价撤销则移除补价对后续成本基础的影响。
@@ -265,9 +295,19 @@ export function replayStockCost(movements: Movement[]): { stock: number; unitCos
   }
   return {
     stock,
-    unitCost: roundCost(Math.max(0, cost)),
+    unitCost: Math.max(0, cost),
     hasMovements: sorted.length > 0
   };
+}
+
+/** 内部/压缩规划使用：返回未按 6 位小数取整的原始移动均价，便于跨结转重放保持精度。 */
+export function replayStockCostRaw(movements: Movement[]): { stock: number; unitCost: number; hasMovements: boolean } {
+  return replayStockState(movements);
+}
+
+export function replayStockCost(movements: Movement[]): { stock: number; unitCost: number; hasMovements: boolean } {
+  const state = replayStockState(movements);
+  return { stock: state.stock, unitCost: roundCost(state.unitCost), hasMovements: state.hasMovements };
 }
 
 function isReversalMovement(m: Movement, opById: Map<string, Operation>): boolean {
@@ -880,8 +920,30 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
   //    - R05：同一原操作的重复冲正只保留一套；
   //    - R06：同一包装 sourceKey 的重复有效入库只保留一条。
   //    两者都在负库存校正之前完成，保证后续校正基于去重后的流水。
-  const dedupeTouchedItemIds = dedupeReversals(operationMap, movementMap);
   const suppressedMovementIds = normalizeSuppressedIds(local.suppressedMovementIds, remote.suppressedMovementIds);
+  const historyCompaction = resolveHistoryCompaction(local.historyCompaction, remote.historyCompaction);
+  if (historyCompaction) {
+    const cutoffMs = Date.parse(historyCompaction.cutoffAt);
+    if (!Number.isFinite(cutoffMs)) throw new Error('历史流水压缩元数据无效，无法安全合并');
+    if (!operationMap.has(historyCompaction.openingOperationId)) {
+      throw new Error('历史流水压缩缺少期初结转单据，无法安全合并');
+    }
+    for (const movement of movementMap.values()) {
+      const winnerOpening =
+        movement.isOpening === true && movement.operationId === historyCompaction.openingOperationId;
+      if (winnerOpening || suppressedMovementIds.has(movement.id)) continue;
+      const movementMs = Date.parse(movement.createdAt);
+      if (movement.isOpening === true) {
+        throw new Error('检测到不属于当前结转链路的期初流水，无法安全合并；请使用完整备份恢复后再同步');
+      }
+      if (Number.isFinite(movementMs) && movementMs < cutoffMs) {
+        throw new Error(
+          '检测到早于最近结转时间的新流水（可能来自尚未同步的旧设备或另一条压缩历史），已停止合并；请先同步所有设备后再执行历史流水压缩'
+        );
+      }
+    }
+  }
+  const dedupeTouchedItemIds = dedupeReversals(operationMap, movementMap);
   const sourceDedupe = dedupeSourceKeyInbounds(operationMap, movementMap, suppressedMovementIds);
   for (const itemId of sourceDedupe.touchedItemIds) dedupeTouchedItemIds.add(itemId);
   // 0.1) 同自然键、同 isDemo 的重复物料归并（两端离线各自新建相同自然键的不同 UUID 条目）。
@@ -1065,6 +1127,16 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
 
   // 2) 由最终流水重放库存与成本
   const finalMovements = Array.from(movementMap.values());
+  if (historyCompaction) {
+    const cutoffMs = Date.parse(historyCompaction.cutoffAt);
+    const referencedOperationIds = new Set(finalMovements.map((movement) => movement.operationId));
+    for (const [operationId, operation] of Array.from(operationMap.entries())) {
+      if (operationId === historyCompaction.openingOperationId) continue;
+      if (referencedOperationIds.has(operationId)) continue;
+      const operationMs = Date.parse(operation.createdAt);
+      if (Number.isFinite(operationMs) && operationMs < cutoffMs) operationMap.delete(operationId);
+    }
+  }
   const byItemFinal = new Map<string, Movement[]>();
   for (const m of finalMovements) {
     const list = byItemFinal.get(m.itemId);
@@ -1139,7 +1211,8 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     operations: Array.from(operationMap.values()).sort(compareIds),
     devices: Array.from(deviceMap.values()).sort(compareIds),
     itemAliases: finalAliases,
-    suppressedMovementIds: Array.from(sourceDedupe.suppressedMovementIds).sort()
+    suppressedMovementIds: Array.from(sourceDedupe.suppressedMovementIds).sort(),
+    ...(historyCompaction ? { historyCompaction } : {})
   };
   return { merged, stats };
 }

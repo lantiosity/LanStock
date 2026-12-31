@@ -1,4 +1,4 @@
-import type { Item, Movement, Operation } from '@/types';
+import type { HistoryCompaction, Item, Movement, Operation } from '@/types';
 import { replayStockCost } from '@/lib/sync/merge';
 import type { ItemAliasMap } from '@/lib/sync/aliases';
 import { inferCategory, roundCost } from '@/lib/normalize';
@@ -156,6 +156,7 @@ function normalizeBackupMovement(raw: unknown, index: number): Movement {
     costBefore = roundCost(n);
   }
   if (raw.isReversal !== undefined) backupBoolean(raw.isReversal, `${where}的 isReversal`);
+  if (raw.isOpening !== undefined) backupBoolean(raw.isOpening, `${where}的 isOpening`);
   if (
     raw.reversesOperationId !== undefined &&
     raw.reversesOperationId !== null &&
@@ -190,6 +191,7 @@ function normalizeBackupMovement(raw: unknown, index: number): Movement {
     source: raw.source as Movement['source'],
     ...(sourceKey ? { sourceKey } : {}),
     ...(raw.isReversal === true ? { isReversal: true } : {}),
+    ...(raw.isOpening === true ? { isOpening: true } : {}),
     ...(reversalOf ? { reversesOperationId: reversalOf } : {}),
     ...(isDemo ? { isDemo: true } : {})
   };
@@ -239,6 +241,7 @@ export function normalizeBackupData(backup: unknown): {
   operations: Operation[];
   itemAliases: ItemAliasMap;
   suppressedMovementIds: string[];
+  historyCompaction?: HistoryCompaction;
 } {
   if (!isPlainRecord(backup)) backupError('备份数据不是有效对象');
   const { items: rawItems, movements: rawMovements, operations: rawOperations } = backup;
@@ -322,5 +325,66 @@ export function normalizeBackupData(backup: unknown): {
       }
     }
   }
-  return { items, movements, operations, itemAliases, suppressedMovementIds };
+  let historyCompaction: HistoryCompaction | undefined;
+  if (backup.historyCompaction !== undefined && backup.historyCompaction !== null) {
+    const raw = backup.historyCompaction;
+    if (!isPlainRecord(raw)) backupError('historyCompaction 必须为对象');
+    const id = backupText(raw.id, 'historyCompaction.id', { required: true, max: 200 });
+    const cutoffAt = backupTime(raw.cutoffAt, 'historyCompaction.cutoffAt');
+    const compactedAt = backupTime(raw.compactedAt, 'historyCompaction.compactedAt');
+    const openingOperationId = backupText(raw.openingOperationId, 'historyCompaction.openingOperationId', {
+      required: true,
+      max: 200
+    });
+    const compactedMovementCount = backupNumber(raw.compactedMovementCount, 'historyCompaction.compactedMovementCount');
+    const openingMovementCount = backupNumber(raw.openingMovementCount, 'historyCompaction.openingMovementCount');
+    if (!Number.isSafeInteger(compactedMovementCount) || compactedMovementCount < 0) {
+      backupError('historyCompaction.compactedMovementCount 必须为非负整数');
+    }
+    if (!Number.isSafeInteger(openingMovementCount) || openingMovementCount < 0) {
+      backupError('historyCompaction.openingMovementCount 必须为非负整数');
+    }
+    if (!Array.isArray(raw.lineage) || raw.lineage.length === 0 || raw.lineage.length > 100) {
+      backupError('historyCompaction.lineage 必须为非空的压缩链路数组');
+    }
+    const lineage: string[] = [];
+    const seenLineage = new Set<string>();
+    for (const value of raw.lineage) {
+      if (typeof value !== 'string' || !value || value.length > 200 || seenLineage.has(value)) {
+        backupError('historyCompaction.lineage 包含无效或重复的压缩标识');
+      }
+      seenLineage.add(value);
+      lineage.push(value);
+    }
+    if (lineage[lineage.length - 1] !== id) {
+      backupError('historyCompaction.lineage 最后一项必须等于当前压缩 id');
+    }
+    if (!operationIds.has(openingOperationId)) {
+      backupError('historyCompaction.openingOperationId 引用了不存在的期初结转单据');
+    }
+    const suppressedSet = new Set(suppressedMovementIds);
+    const cutoffMs = Date.parse(cutoffAt);
+    for (const movement of movements) {
+      if (movement.isOpening && movement.operationId !== openingOperationId) {
+        backupError(`流水 ${movement.id} 的期初结转单据与 historyCompaction 不一致`);
+      }
+      if (
+        !movement.isOpening &&
+        Date.parse(movement.createdAt) < cutoffMs &&
+        !suppressedSet.has(movement.id)
+      ) {
+        backupError(`流水 ${movement.id} 早于结转时间但未被抑制，备份与压缩元数据不一致`);
+      }
+    }
+    historyCompaction = {
+      id,
+      cutoffAt,
+      compactedAt,
+      openingOperationId,
+      compactedMovementCount,
+      openingMovementCount,
+      lineage
+    };
+  }
+  return { items, movements, operations, itemAliases, suppressedMovementIds, historyCompaction };
 }

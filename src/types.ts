@@ -94,6 +94,8 @@ export type Movement = {
   sourceKey?: string;
   isReversal?: boolean;
   reversesOperationId?: string;
+  /** 历史流水压缩生成的期初结转流水；仅用于排序/审计识别，仍可按普通 in/adjust 流水重放。 */
+  isOpening?: boolean;
   isDemo?: boolean;
 };
 
@@ -131,6 +133,20 @@ export type SyncData = {
   itemAliases?: Record<string, string>;
   /** 因包装 sourceKey 去重而被移除的入库流水 ID；防止已撤销去重结果的旧快照复活旧流水。 */
   suppressedMovementIds?: string[];
+  /** 最近一次手动历史流水压缩（期初结转）的元数据；用于跨设备兼容合并与冲突检测。 */
+  historyCompaction?: HistoryCompaction;
+};
+
+export type HistoryCompaction = {
+  id: string;
+  /** 早于该时间点的流水已结转；保留流水均不早于该时间（期初结转流水除外）。 */
+  cutoffAt: string;
+  compactedAt: string;
+  openingOperationId: string;
+  compactedMovementCount: number;
+  openingMovementCount: number;
+  /** 压缩链路（旧→新，末项为当前 id）；用于判断两次压缩是否来自同一演进链。 */
+  lineage: string[];
 };
 
 export type SyncEnvelope =

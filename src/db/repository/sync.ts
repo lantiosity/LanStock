@@ -1,8 +1,9 @@
-import type { DeviceInfo, Item, Movement, Operation, ServerStorageConfig, SyncData } from '@/types';
+import type { DeviceInfo, HistoryCompaction, Item, Movement, Operation, ServerStorageConfig, SyncData } from '@/types';
 import { normalizeAliasMap, type ItemAliasMap } from '@/lib/sync/aliases';
 import { STORAGE_KEYS } from '@/lib/constants';
 import { notifyOtherTabsDataChanged } from '@/lib/lock';
 import type { RepositoryCore } from './core';
+import { parseHistoryCompaction } from './compaction';
 import { textOf } from './shared';
 
 /* 本地快照读取、同步合并落库与团队快照替换。 */
@@ -21,13 +22,14 @@ export async function loadAll(core: RepositoryCore): Promise<{ items: Item[]; mo
 }
 
 export async function loadSyncData(core: RepositoryCore): Promise<SyncData> {
-  const [items, movements, operations, devices, aliasRow, suppressedRow] = await Promise.all([
+  const [items, movements, operations, devices, aliasRow, suppressedRow, compactionRow] = await Promise.all([
     core.db.items.toArray(),
     core.db.movements.toArray(),
     core.db.operations.toArray(),
     core.db.devices.toArray(),
     core.db.meta.get(STORAGE_KEYS.itemAliases),
-    core.db.meta.get(STORAGE_KEYS.suppressedMovementIds)
+    core.db.meta.get(STORAGE_KEYS.suppressedMovementIds),
+    core.db.meta.get(STORAGE_KEYS.historyCompaction)
   ]);
   const byId = <T extends { id: string }>(a: T, b: T) => textOf(a.id).localeCompare(textOf(b.id));
   const rawSuppressed = Array.isArray(suppressedRow?.value) ? (suppressedRow.value as unknown[]) : [];
@@ -38,6 +40,7 @@ export async function loadSyncData(core: RepositoryCore): Promise<SyncData> {
       )
     )
   ).sort();
+  const historyCompaction = parseHistoryCompaction(compactionRow?.value);
   return {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
@@ -46,13 +49,19 @@ export async function loadSyncData(core: RepositoryCore): Promise<SyncData> {
     operations: operations.sort(byId),
     devices: devices.sort(byId),
     itemAliases: normalizeAliasMap(aliasRow?.value),
-    suppressedMovementIds
+    suppressedMovementIds,
+    ...(historyCompaction ? { historyCompaction } : {})
   };
 }
 
 export async function getItemAliases(core: RepositoryCore): Promise<ItemAliasMap> {
   const row = await core.db.meta.get(STORAGE_KEYS.itemAliases);
   return normalizeAliasMap(row?.value);
+}
+
+export async function getHistoryCompaction(core: RepositoryCore): Promise<HistoryCompaction | undefined> {
+  const row = await core.db.meta.get(STORAGE_KEYS.historyCompaction);
+  return parseHistoryCompaction(row?.value);
 }
 
 /** 同步引擎专用：调用方已持有 runExclusive 锁。 */
@@ -93,6 +102,12 @@ export async function applyMergedUnlocked(core: RepositoryCore, data: SyncData, 
       await core.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
     } else {
       await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+    }
+    const historyCompaction = parseHistoryCompaction(data.historyCompaction);
+    if (historyCompaction) {
+      await core.db.meta.put({ key: STORAGE_KEYS.historyCompaction, value: historyCompaction });
+    } else {
+      await core.db.meta.delete(STORAGE_KEYS.historyCompaction);
     }
     const clock = await core.loadClock();
     for (const item of data.items) clock.observe(item.lww);
@@ -160,6 +175,12 @@ export async function replaceLocalWithServerData(core: RepositoryCore,
         await core.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
       } else {
         await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+      }
+      const historyCompaction = parseHistoryCompaction(data.historyCompaction);
+      if (historyCompaction) {
+        await core.db.meta.put({ key: STORAGE_KEYS.historyCompaction, value: historyCompaction });
+      } else {
+        await core.db.meta.delete(STORAGE_KEYS.historyCompaction);
       }
     });
   });

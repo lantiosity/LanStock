@@ -1,4 +1,4 @@
-import type { InboundMethod, Item, Movement, Operation, OutboundMethod } from '@/types';
+import type { HistoryCompaction, InboundMethod, Item, Movement, Operation, OutboundMethod } from '@/types';
 import type { SystemIdentity } from '@/lib/system-identity';
 
 /* 仓储公开的输入/输出类型；由 @/db/repository 统一再导出，外部引用路径保持不变。 */
@@ -184,6 +184,16 @@ export type BackupRestoreInput = {
   operations: unknown;
   itemAliases?: unknown;
   suppressedMovementIds?: unknown;
+  historyCompaction?: unknown;
+};
+
+export type HistoryCompactionResult = {
+  compaction: HistoryCompaction;
+  compactedMovements: number;
+  retainedMovements: number;
+  openingMovements: number;
+  removedOperations: number;
+  suppressedMovementIds: number;
 };
 
 export type SystemIdentityInput = Partial<Pick<SystemIdentity, 'deviceName' | 'username'>>;

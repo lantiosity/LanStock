@@ -1,0 +1,405 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Item, Movement, Operation, SyncData } from '@/types';
+import { createDb, type LanStockDB } from '@/db/db';
+import { createRepository, type InventoryRepository } from '@/db/repository';
+import { AsyncMutex } from '@/lib/lock';
+import { validateSyncData } from '@/lib/sync/crypto';
+import { planHistoryCompaction, HistoryCompactionError } from '@/lib/sync/compaction';
+import { mergeSyncData, replayStockCost } from '@/lib/sync/merge';
+
+const T = (day: number, hour = 0): string => new Date(Date.UTC(2026, 0, day, hour)).toISOString();
+const CUTOFF = T(15);
+const NOW = new Date(T(31));
+
+function item(id: string, mpn: string, over: Partial<Item> = {}): Item {
+  return {
+    id,
+    lcscCode: '',
+    mpn,
+    brand: '',
+    pkg: '',
+    category: '其他',
+    description: '',
+    params: {},
+    datasheetUrl: '',
+    productUrl: '',
+    imageUrl: '',
+    supplier: '',
+    location: 'A-01',
+    batch: '',
+    stock: 0,
+    minStock: 0,
+    unitCost: 0,
+    moq: 0,
+    notes: '',
+    createdAt: T(1),
+    updatedAt: T(1),
+    deletedAt: null,
+    lww: `0000000000001:000001:${id}`,
+    ...over
+  };
+}
+
+function op(id: string, kind: Operation['kind'], createdAt: string, method: Operation['method'] = 'manual', over: Partial<Operation> = {}): Operation {
+  return { id, kind, method, title: id, ref: '', project: '', actor: '甲', note: '', createdAt, ...over };
+}
+
+function mv(
+  id: string,
+  operationId: string,
+  itemId: string,
+  type: Movement['type'],
+  delta: number,
+  unitCost: number,
+  createdAt: string,
+  over: Partial<Movement> = {}
+): Movement {
+  return {
+    id,
+    operationId,
+    itemId,
+    itemLabel: itemId,
+    itemMeta: { mpn: itemId, lcscCode: '', pkg: '', location: 'A-01', batch: '' },
+    type,
+    delta,
+    unitCost,
+    project: '',
+    createdAt,
+    actor: '甲',
+    note: '',
+    source: 'manual',
+    ...over
+  };
+}
+
+function baseSyncData(): SyncData {
+  const items = [
+    item('item-a', 'A', { stock: 11, unitCost: 2.909091 }),
+    item('item-b', 'B', { stock: 2, unitCost: 7 })
+  ];
+  const operations: Operation[] = [
+    op('op-a-in', 'inbound', T(1)),
+    op('op-a-out', 'outbound', T(2), 'quick'),
+    op('op-b-in', 'inbound', T(3)),
+    op('op-b-out', 'outbound', T(4), 'quick'),
+    op('op-a-late', 'inbound', T(20)),
+    op('op-b-late', 'inbound', T(21))
+  ];
+  const movements: Movement[] = [
+    mv('m-a-in', 'op-a-in', 'item-a', 'in', 10, 2, T(1)),
+    mv('m-a-out', 'op-a-out', 'item-a', 'out', -4, 2, T(2)),
+    mv('m-b-in', 'op-b-in', 'item-b', 'in', 5, 10, T(3)),
+    mv('m-b-out', 'op-b-out', 'item-b', 'out', -5, 10, T(4)),
+    mv('m-a-late', 'op-a-late', 'item-a', 'in', 5, 4, T(20)),
+    mv('m-b-late', 'op-b-late', 'item-b', 'in', 2, 7, T(21))
+  ];
+  return {
+    schemaVersion: 1,
+    generatedAt: T(1),
+    items,
+    movements,
+    operations,
+    devices: [{ id: 'dev-1', name: '测试设备', createdAt: T(1), lastSeenAt: T(1) }],
+    itemAliases: {},
+    suppressedMovementIds: []
+  };
+}
+
+function expectReplayEqual(before: SyncData, after: SyncData): void {
+  for (const itemRow of before.items) {
+    const a = replayStockCost(before.movements.filter((m) => m.itemId === itemRow.id));
+    const b = replayStockCost(after.movements.filter((m) => m.itemId === itemRow.id));
+    expect({ stock: b.stock, unitCost: b.unitCost }).toEqual({ stock: a.stock, unitCost: a.unitCost });
+  }
+}
+
+describe('历史流水压缩（期初结转）规划', () => {
+  it('结转时间之前的流水为各物料生成期初余额，保留之后流水并清除旧单据', () => {
+    const before = baseSyncData();
+    const plan = planHistoryCompaction(before, {
+      cutoffAt: CUTOFF,
+      actor: '测试员',
+      now: NOW,
+      compactionId: 'compact-a'
+    });
+    expect(plan.summary).toMatchObject({
+      compactedMovements: 4,
+      retainedMovements: 2,
+      openingMovements: 2,
+      removedOperations: 4,
+      suppressedMovementIds: 4
+    });
+    expect(plan.data.movements.map((m) => m.id).sort()).toEqual(
+      ['m-a-late', 'm-b-late', ...plan.data.movements.filter((m) => m.isOpening).map((m) => m.id)].sort()
+    );
+    expect(plan.data.operations.map((o) => o.id)).toContain(plan.compaction.openingOperationId);
+    expect(plan.data.operations.some((o) => o.id === 'op-a-in' || o.id === 'op-a-out')).toBe(false);
+    expect(plan.data.suppressedMovementIds).toEqual(['m-a-in', 'm-a-out', 'm-b-in', 'm-b-out']);
+    expect(plan.compaction.lineage).toEqual(['compact-a']);
+    expect(plan.compaction.cutoffAt).toBe(CUTOFF);
+    expectReplayEqual(before, plan.data);
+    expect(() => validateSyncData(plan.data)).not.toThrow();
+
+    const openings = plan.data.movements.filter((m) => m.isOpening);
+    expect(openings.find((m) => m.itemId === 'item-a')).toMatchObject({
+      type: 'in',
+      delta: 6,
+      unitCost: 2,
+      operationId: plan.compaction.openingOperationId,
+      createdAt: new Date(Date.parse(CUTOFF) - 1).toISOString()
+    });
+    // 零库存但保留原移动均价：用 delta=0 的调整流水保持成本展示口径。
+    expect(openings.find((m) => m.itemId === 'item-b')).toMatchObject({
+      type: 'adjust',
+      delta: 0,
+      unitCost: 10
+    });
+    const op = plan.data.operations.find((o) => o.id === plan.compaction.openingOperationId);
+    expect(op).toMatchObject({ kind: 'adjust', method: 'system', actor: '测试员' });
+  });
+
+  it('用压缩后的快照合并旧快照：旧流水与旧单据被清理，库存/成本保持且合并幂等', () => {
+    const original = baseSyncData();
+    const compacted = planHistoryCompaction(original, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-a'
+    }).data;
+    const merged = mergeSyncData(compacted, original).merged;
+    expectReplayEqual(original, merged);
+    expect(merged.movements.map((m) => m.id).sort()).toEqual(compacted.movements.map((m) => m.id).sort());
+    expect(merged.operations.map((o) => o.id).sort()).toEqual(compacted.operations.map((o) => o.id).sort());
+    expect(merged.historyCompaction?.id).toBe('compact-a');
+
+    const mergedAgain = mergeSyncData(compacted, merged).merged;
+    expect(mergedAgain.movements.map((m) => m.id).sort()).toEqual(compacted.movements.map((m) => m.id).sort());
+    expect(mergedAgain.suppressedMovementIds).toEqual(compacted.suppressedMovementIds);
+  });
+
+  it('结转后新产生的业务流水正常累加，但未同步的旧时间流水会阻止合并', () => {
+    const original = baseSyncData();
+    const compacted = planHistoryCompaction(original, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-a'
+    }).data;
+    const newer: SyncData = {
+      ...compacted,
+      operations: [...compacted.operations, op('op-new', 'inbound', T(25))],
+      movements: [...compacted.movements, mv('m-new', 'op-new', 'item-a', 'in', 3, 5, T(25))]
+    };
+    const mergedNew = mergeSyncData(compacted, newer).merged;
+    expect(replayStockCost(mergedNew.movements.filter((m) => m.itemId === 'item-a'))).toMatchObject({
+      stock: 14,
+      unitCost: 3.357143
+    });
+
+    const oldLate = mv('m-old-late', 'op-old-late', 'item-a', 'in', 1, 2, T(5));
+    const stale: SyncData = {
+      ...original,
+      operations: [...original.operations, op('op-old-late', 'inbound', T(5))],
+      movements: [...original.movements, oldLate]
+    };
+    expect(() => mergeSyncData(compacted, stale)).toThrow(/早于最近结转时间的新流水/);
+  });
+
+  it('连续结转携带 lineage，后继压缩在合并时替换前一代并继续保留正确余额', () => {
+    const original = baseSyncData();
+    const first = planHistoryCompaction(original, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-a'
+    });
+    const second = planHistoryCompaction(first.data, {
+      cutoffAt: T(22),
+      now: NOW,
+      compactionId: 'compact-b'
+    });
+    expect(second.compaction.lineage).toEqual(['compact-a', 'compact-b']);
+    expectReplayEqual(original, second.data);
+    expect(mergeSyncData(second.data, first.data).merged.historyCompaction?.id).toBe('compact-b');
+    const mergedOld = mergeSyncData(second.data, original).merged;
+    expectReplayEqual(original, mergedOld);
+    expect(mergedOld.movements.every((m) => m.isOpening)).toBe(true);
+    expect(mergedOld.movements).toHaveLength(2);
+  });
+
+  it('拒绝两台设备各自独立压缩的历史合并，避免期初余额叠加', () => {
+    const original = baseSyncData();
+    const sideA = planHistoryCompaction(original, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-a'
+    }).data;
+    const sideB = planHistoryCompaction(original, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-b'
+    }).data;
+    expect(() => mergeSyncData(sideA, sideB)).toThrow(/分别执行了历史流水压缩/);
+  });
+
+  it('拒绝跨越结转时间的撤销/冲正与同一单据两侧拆分', () => {
+    const inboundOp = op('op-in', 'inbound', T(10));
+    const reversalOp = op('op-rev', 'reversal', T(20), 'undo', { reversesOperationId: 'op-in' });
+    const cross: SyncData = {
+      ...baseSyncData(),
+      items: [item('item-a', 'A', { stock: 0 })],
+      operations: [inboundOp, reversalOp],
+      movements: [
+        mv('m-in', 'op-in', 'item-a', 'in', 10, 2, T(10)),
+        mv('m-rev', 'op-rev', 'item-a', 'out', -10, 2, T(20), {
+          isReversal: true,
+          reversesOperationId: 'op-in',
+          source: 'system'
+        })
+      ]
+    };
+    expect(() =>
+      planHistoryCompaction(cross, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-cross' })
+    ).toThrow(HistoryCompactionError);
+
+    const mixed: SyncData = {
+      ...baseSyncData(),
+      items: [item('item-a', 'A', { stock: 0 })],
+      operations: [op('op-mixed', 'inbound', T(10))],
+      movements: [
+        mv('m-mix-1', 'op-mixed', 'item-a', 'in', 5, 2, T(10)),
+        mv('m-mix-2', 'op-mixed', 'item-a', 'out', -5, 2, T(20))
+      ]
+    };
+    expect(() =>
+      planHistoryCompaction(mixed, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-mixed' })
+    ).toThrow(/跨越所选结转时间/);
+  });
+
+  it('拒绝演示数据、未来结转时间、倒退结转时间与无可压缩流水', () => {
+    const base = baseSyncData();
+    const withDemo: SyncData = { ...base, items: [...base.items, item('demo', 'DEMO', { isDemo: true })] };
+    expect(() =>
+      planHistoryCompaction(withDemo, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-demo' })
+    ).toThrow(/演示数据/);
+    expect(() =>
+      planHistoryCompaction(base, { cutoffAt: T(31, 1), now: NOW, compactionId: 'compact-future' })
+    ).toThrow(/不能晚于当前时间/);
+    expect(() =>
+      planHistoryCompaction(base, { cutoffAt: T(1), now: NOW, compactionId: 'compact-empty' })
+    ).toThrow(/没有早于/);
+    const first = planHistoryCompaction(base, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-1'
+    });
+    expect(() =>
+      planHistoryCompaction(first.data, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-2' })
+    ).toThrow(/必须晚于上次结转时间/);
+  });
+});
+
+/* ------------------------------ 仓储持久化 ------------------------------ */
+
+const openDbs: LanStockDB[] = [];
+let seq = 0;
+async function setupRepo(): Promise<InventoryRepository> {
+  const db = createDb(`lanstock-compaction-${Date.now()}-${++seq}`);
+  openDbs.push(db);
+  const repo = createRepository(db, new AsyncMutex());
+  await repo.init();
+  return repo;
+}
+afterEach(async () => {
+  while (openDbs.length) {
+    const db = openDbs.pop()!;
+    db.close();
+    await db.delete();
+  }
+});
+
+describe('仓储层历史流水压缩与备份', () => {
+  it('在事务内替换流水/单据、保存压缩元数据，并在备份往返与清空后保持正确状态', async () => {
+    const repo = await setupRepo();
+    const inboundInput = {
+      lcscCode: 'C1001',
+      mpn: 'COMPACT-1',
+      brand: '',
+      pkg: '',
+      category: '',
+      description: '',
+      params: {},
+      datasheetUrl: '',
+      productUrl: '',
+      imageUrl: '',
+      supplier: '',
+      location: 'A-01',
+      batch: '',
+      qty: 10,
+      unitCost: 2,
+      minStock: 0,
+      moq: 0,
+      notes: ''
+    };
+    const inbound = await repo.inbound([inboundInput], { method: 'manual', actor: '甲', createdAt: T(1) });
+    const itemId = inbound.results[0].item.id;
+    await repo.outbound([{ id: 'out-1', preferredItemId: itemId, qty: 4 }], {
+      method: 'quick',
+      actor: '甲',
+      createdAt: T(2)
+    });
+    await repo.inbound(
+      [
+        {
+          ...inboundInput,
+          qty: 5,
+          unitCost: 4
+        }
+      ],
+      { method: 'manual', actor: '甲', createdAt: T(20) }
+    );
+    const before = await repo.loadSyncData();
+    const expectedReplay = replayStockCost(before.movements);
+    expect(before.movements).toHaveLength(3);
+
+    const result = await repo.compactHistory({
+      cutoffAt: CUTOFF,
+      actor: '测试员',
+      now: NOW
+    });
+    expect(result.compactedMovements).toBe(2);
+    expect(result.removedOperations).toBe(2);
+    expect(result.openingMovements).toBe(1);
+    const after = await repo.loadSyncData();
+    expect(after.historyCompaction?.id).toBe(result.compaction.id);
+    expect(after.suppressedMovementIds).toEqual(
+      expect.arrayContaining(
+        before.movements.filter((m) => Date.parse(m.createdAt) < Date.parse(CUTOFF)).map((m) => m.id)
+      )
+    );
+    expect(after.movements).toHaveLength(2);
+    expect(after.operations).toHaveLength(2);
+    expect(replayStockCost(after.movements)).toEqual(expectedReplay);
+    expect((await repo.db.items.get(itemId))?.stock).toBe(11);
+    expect(() => validateSyncData(after)).not.toThrow();
+    await expect(repo.undoOperation(result.compaction.openingOperationId, { actor: '甲' })).rejects.toThrow(
+      /期初结转单据不能撤销/
+    );
+
+    const restored = await setupRepo();
+    await restored.restoreBackup({
+      items: after.items,
+      movements: after.movements,
+      operations: after.operations,
+      itemAliases: after.itemAliases,
+      suppressedMovementIds: after.suppressedMovementIds,
+      historyCompaction: after.historyCompaction
+    });
+    const restoredData = await restored.loadSyncData();
+    expect(restoredData.historyCompaction).toEqual(after.historyCompaction);
+    expect(replayStockCost(restoredData.movements)).toEqual(expectedReplay);
+
+    await repo.clearAllInventory();
+    const cleared = await repo.loadSyncData();
+    expect(cleared.historyCompaction).toBeUndefined();
+    expect(cleared.suppressedMovementIds).toEqual([]);
+    expect(cleared.movements).toEqual([]);
+  });
+});

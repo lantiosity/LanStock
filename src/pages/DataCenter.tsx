@@ -22,6 +22,7 @@ import {
 import type { InventoryExportFormat } from '@/lib/exporters';
 import {
   backupFileName,
+  buildLocalBackupPayload,
   downloadJsonFile,
   downloadTemplateCsv,
   exportInventory,
@@ -371,19 +372,7 @@ export default function DataCenter() {
     try {
       const snapshot = await repo.loadSyncData();
       downloadJsonFile(
-        {
-          format: 'lanstock-backup',
-          version: 1,
-          exportedAt: new Date().toISOString(),
-          workspaceName: settings.workspaceName,
-          data: {
-            items: snapshot.items,
-            movements: snapshot.movements,
-            operations: snapshot.operations,
-            itemAliases: snapshot.itemAliases ?? {},
-            suppressedMovementIds: snapshot.suppressedMovementIds ?? []
-          }
-        },
+        buildLocalBackupPayload(snapshot, settings.workspaceName),
         backupFileName()
       );
       toast.success('完整备份已生成', `包含 ${snapshot.items.length} 个物料条目、${snapshot.movements.length} 条流水、${snapshot.operations.length} 张单据；不含同步令牌与口令。`);

@@ -11,6 +11,7 @@ import {
 import type {
   AppSettings,
   DeviceInfo,
+  HistoryCompaction,
   Item,
   Movement,
   Operation,
@@ -35,6 +36,8 @@ export type AppData = {
   serverStorage: ServerStorageConfig | null;
   /** 自然键归并后的历史标签 ID → 当前主条目 ID。 */
   itemAliases?: ItemAliasMap;
+  /** 最近一次手动历史流水压缩（期初结转）信息；未压缩时为空。 */
+  historyCompaction?: HistoryCompaction;
 };
 
 type AppContextValue = AppData & {
@@ -49,12 +52,13 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 async function loadEverything(): Promise<AppData> {
   const settings = await repo.init();
-  const [all, syncConfig, syncLogs, serverStorage, itemAliases] = await Promise.all([
+  const [all, syncConfig, syncLogs, serverStorage, itemAliases, historyCompaction] = await Promise.all([
     repo.loadAll(),
     repo.getSyncConfig(),
     repo.getSyncLogs(),
     repo.getServerStorageConfig(),
-    repo.getItemAliases()
+    repo.getItemAliases(),
+    repo.getHistoryCompaction()
   ]);
   return {
     settings,
@@ -65,7 +69,8 @@ async function loadEverything(): Promise<AppData> {
     syncConfig,
     syncLogs,
     serverStorage,
-    itemAliases
+    itemAliases,
+    historyCompaction
   };
 }
 

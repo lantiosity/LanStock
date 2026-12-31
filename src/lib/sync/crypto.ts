@@ -422,6 +422,7 @@ function validateMovement(value: unknown, index: number): void {
   assertOptionalStringField(movement, 'sourceKey', path);
   assertOptionalBooleanField(movement, 'isReversal', path);
   assertOptionalStringField(movement, 'reversesOperationId', path);
+  assertOptionalBooleanField(movement, 'isOpening', path);
   assertOptionalBooleanField(movement, 'isDemo', path);
 }
 
@@ -498,6 +499,36 @@ export function validateSyncData(value: unknown): asserts value is SyncData {
       if (typeof id !== 'string' || !id || id.length > MAX_ID_LENGTH) {
         invalidSyncData('suppressedMovementIds', '包含无效的流水 ID');
       }
+    }
+  }
+  if (d.historyCompaction !== undefined) {
+    const compaction = d.historyCompaction;
+    if (!isRecord(compaction)) invalidSyncData('historyCompaction', '必须为对象');
+    assertStringField(compaction, 'id', 'historyCompaction', { maxLength: MAX_ID_LENGTH });
+    assertTimeField(compaction, 'cutoffAt', 'historyCompaction');
+    assertTimeField(compaction, 'compactedAt', 'historyCompaction');
+    assertStringField(compaction, 'openingOperationId', 'historyCompaction', { maxLength: MAX_ID_LENGTH });
+    for (const key of ['compactedMovementCount', 'openingMovementCount'] as const) {
+      const count = compaction[key];
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+        invalidSyncData(`historyCompaction.${key}`, '必须为非负整数');
+      }
+    }
+    if (!Array.isArray(compaction.lineage) || compaction.lineage.length === 0 || compaction.lineage.length > 100) {
+      invalidSyncData('historyCompaction.lineage', '必须为非空的压缩链路数组');
+    }
+    const seenLineage = new Set<string>();
+    for (const id of compaction.lineage as unknown[]) {
+      if (typeof id !== 'string' || !id || id.length > MAX_ID_LENGTH || seenLineage.has(id)) {
+        invalidSyncData('historyCompaction.lineage', '包含无效或重复的压缩标识');
+      }
+      seenLineage.add(id as string);
+    }
+    if (compaction.lineage[compaction.lineage.length - 1] !== compaction.id) {
+      invalidSyncData('historyCompaction.lineage', '最后一个标识必须等于当前压缩 id');
+    }
+    if (!d.operations.some((operation) => isRecord(operation) && operation.id === compaction.openingOperationId)) {
+      invalidSyncData('historyCompaction.openingOperationId', '引用的期初结转单据不存在');
     }
   }
 }

@@ -23,8 +23,11 @@ export async function undoOperation(core: RepositoryCore, operationId: string, o
   const result = await core.runExclusive(async () => {
     return core.db.transaction('rw', core.db.items, core.db.movements, core.db.operations, async () => {
       const original = await core.db.operations.get(operationId);
-      if (!original) throw new Error('原单据不存在');
-      if (original.kind === 'reversal') throw new Error('冲正单不能再次撤销');
+    if (!original) throw new Error('原单据不存在');
+    if (original.kind === 'reversal') throw new Error('冲正单不能再次撤销');
+    if (original.id.startsWith('opening-op-')) {
+      throw new Error('期初结转单据不能撤销；如需恢复压缩前的完整历史，请使用压缩前导出的完整备份');
+    }
       const operations = await core.db.operations.toArray();
       if (operations.some((o) => o.reversesOperationId === operationId)) {
         throw new Error('该单据已撤销，请勿重复操作');

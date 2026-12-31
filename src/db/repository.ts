@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   DeviceInfo,
+  HistoryCompaction,
   InboundInput,
   Item,
   Movement,
@@ -26,12 +27,14 @@ import { stocktakeRows as stocktakeRowsImpl } from './repository/stocktake';
 import { upsertItemsMetadata as upsertItemsMetadataImpl } from './repository/metadata-import';
 import { importRows as importRowsImpl } from './repository/imports';
 import * as maintenance from './repository/maintenance';
+import { compactHistory as compactHistoryImpl } from './repository/compaction';
 import type {
   AdjustOptions,
   AdjustResult,
   BackupRestoreInput,
   CostBasisBatchResult,
   CostBasisUpdate,
+  HistoryCompactionResult,
   ImportMode,
   ImportOptions,
   ImportSummary,
@@ -53,6 +56,7 @@ export type {
   BackupRestoreInput,
   CostBasisBatchResult,
   CostBasisUpdate,
+  HistoryCompactionResult,
   ImportMode,
   ImportOptions,
   ImportSummary,
@@ -160,6 +164,10 @@ export class InventoryRepository {
     return syncPersistence.getItemAliases(this.core);
   }
 
+  getHistoryCompaction(): Promise<HistoryCompaction | undefined> {
+    return syncPersistence.getHistoryCompaction(this.core);
+  }
+
   /** 同步引擎专用：调用方已持有 runExclusive 锁。 */
   applyMergedUnlocked(data: SyncData, serverConfigToSave?: ServerStorageConfig): Promise<void> {
     return syncPersistence.applyMergedUnlocked(this.core, data, serverConfigToSave);
@@ -240,6 +248,14 @@ export class InventoryRepository {
 
   clearAllInventory(): Promise<void> {
     return maintenance.clearAllInventory(this.core);
+  }
+
+  /**
+   * 手动将 cutoffAt 之前的流水压缩为期初结转。调用方应先导出完整备份；
+   * 压缩与后续同步合并由历史压缩元数据与 suppressedMovementIds 共同保护。
+   */
+  compactHistory(options: { cutoffAt: string; actor?: string; now?: Date }): Promise<HistoryCompactionResult> {
+    return compactHistoryImpl(this.core, options);
   }
 
   /**

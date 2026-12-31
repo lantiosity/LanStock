@@ -1,5 +1,5 @@
 import Papa from 'papaparse';
-import type { Item, Movement, Operation } from '@/types';
+import type { HistoryCompaction, Item, Movement, Operation, SyncData } from '@/types';
 import { downloadBlob, formatDateTime, localDateTimeKey, timestampForFile } from './format';
 import { cleanText, roundCost } from './normalize';
 
@@ -373,8 +373,31 @@ export type LocalBackupPayload = {
     operations: Operation[];
     itemAliases?: Record<string, string>;
     suppressedMovementIds?: string[];
+    historyCompaction?: HistoryCompaction;
   };
 };
+
+/** 构造完整备份载荷（含完整备份所需的别名、抑制流水与历史压缩元数据）。 */
+export function buildLocalBackupPayload(
+  snapshot: SyncData,
+  workspaceName: string,
+  exportedAt = new Date().toISOString()
+): LocalBackupPayload {
+  return {
+    format: 'lanstock-backup',
+    version: 1,
+    exportedAt,
+    workspaceName,
+    data: {
+      items: snapshot.items,
+      movements: snapshot.movements,
+      operations: snapshot.operations,
+      itemAliases: snapshot.itemAliases ?? {},
+      suppressedMovementIds: snapshot.suppressedMovementIds ?? [],
+      ...(snapshot.historyCompaction ? { historyCompaction: snapshot.historyCompaction } : {})
+    }
+  };
+}
 
 export function downloadJsonFile(data: unknown, filename: string): void {
   downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' }), filename);

@@ -102,6 +102,7 @@ export async function clearAllInventory(core: RepositoryCore): Promise<void> {
       await core.db.devices.clear();
       await core.db.meta.delete(STORAGE_KEYS.itemAliases);
       await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+      await core.db.meta.delete(STORAGE_KEYS.historyCompaction);
     });
     const s = await core.ensureSettingsRecord();
     const now = new Date().toISOString();
@@ -149,6 +150,11 @@ export async function restoreBackup(core: RepositoryCore, backup: BackupRestoreI
         await core.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
       } else {
         await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+      }
+      if (normalized.historyCompaction) {
+        await core.db.meta.put({ key: STORAGE_KEYS.historyCompaction, value: normalized.historyCompaction });
+      } else {
+        await core.db.meta.delete(STORAGE_KEYS.historyCompaction);
       }
       for (const item of normalized.items) clock.observe(item.lww);
       await core.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
