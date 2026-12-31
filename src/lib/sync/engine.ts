@@ -181,11 +181,17 @@ export type GitSyncSessionTarget = {
 };
 
 /**
- * 同步会话标识：仓库、令牌、创建时间任一变化（或断开后配置为空）都视为新会话。
- * 修改加密/口令的 overrides 不会改变连接会话标识。
+ * 同步会话标识：仓库、令牌、创建时间或安全设置（加密开关/口令）任一变化
+ * （或断开后配置为空）都视为新会话，迟到的旧任务不得覆盖新安全设置。
  */
 export function gitSyncSessionKey(
-  config: Pick<SyncConfig, 'provider' | 'repoId' | 'owner' | 'repo' | 'branch' | 'token' | 'createdAt'> | null | undefined
+  config:
+    | Pick<
+        SyncConfig,
+        'provider' | 'repoId' | 'owner' | 'repo' | 'branch' | 'token' | 'createdAt' | 'encryption' | 'passphrase'
+      >
+    | null
+    | undefined
 ): string | null {
   if (!config || !config.token || !config.repo) return null;
   return [
@@ -195,7 +201,9 @@ export function gitSyncSessionKey(
     config.repo,
     config.branch ?? '',
     config.token,
-    config.createdAt ?? ''
+    config.createdAt ?? '',
+    config.encryption ? 'encrypted' : 'plain',
+    config.passphrase ?? ''
   ].join('\u0000');
 }
 
@@ -464,6 +472,8 @@ export type GitSyncOverrides = {
   encryption?: boolean;
   passphrase?: string;
   decodePassphrase?: string;
+  /** 依次尝试的远端口令候选：本机旧口令失败时可用用户刚输入的新口令读取其他设备已更新的远端。 */
+  decodePassphrases?: string[];
 };
 
 export type GitSyncTaskRepository = {
@@ -583,24 +593,49 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
       passphrase: overrides?.passphrase !== undefined ? overrides.passphrase : base.passphrase
     };
     const device = await repo.getDeviceInfo();
-    const result = await runSync(
-      {
-        repo: repoInfoFromConfig(effective),
-        token: effective.token,
-        encryption: effective.encryption,
-        passphrase: effective.passphrase,
-        decodePassphrase: overrides?.decodePassphrase ?? (base.encryption ? base.passphrase : undefined)
-      },
-      {
-        git,
-        withLock: (fn) => repo.runExclusive(fn),
-        loadLocal: () => repo.loadSyncData(),
-        applyMerged: (data) => repo.applyMergedUnlocked(data),
-        device,
-        now: deps.now,
-        assertSessionActive: assertActive
+    const decodeCandidates: Array<string | undefined> = [];
+    for (const candidate of [
+      ...(overrides?.decodePassphrases ?? []),
+      overrides?.decodePassphrase,
+      base.encryption ? base.passphrase : undefined
+    ]) {
+      if (candidate === undefined || decodeCandidates.includes(candidate)) continue;
+      decodeCandidates.push(candidate);
+    }
+    const attempts: Array<string | undefined> = decodeCandidates.length > 0 ? decodeCandidates : [undefined];
+    let result: SyncRunResult | null = null;
+    let lastDecodeError: unknown = null;
+    for (let index = 0; index < attempts.length; index += 1) {
+      try {
+        result = await runSync(
+          {
+            repo: repoInfoFromConfig(effective),
+            token: effective.token,
+            encryption: effective.encryption,
+            passphrase: effective.passphrase,
+            decodePassphrase: attempts[index]
+          },
+          {
+            git,
+            withLock: (fn) => repo.runExclusive(fn),
+            loadLocal: () => repo.loadSyncData(),
+            applyMerged: (data) => repo.applyMergedUnlocked(data),
+            device,
+            now: deps.now,
+            assertSessionActive: assertActive
+          }
+        );
+        lastDecodeError = null;
+        break;
+      } catch (err) {
+        lastDecodeError = err;
+        const wrongPassphrase =
+          err instanceof SyncCryptoError &&
+          (err.code === 'WRONG_PASSPHRASE' || err.code === 'PASSPHRASE_REQUIRED');
+        if (!wrongPassphrase || index === attempts.length - 1) throw err;
       }
-    );
+    }
+    if (!result) throw lastDecodeError ?? new Error('同步未能完成');
 
     // 返回成功后、落盘配置前再做一次会话核对：断开后不得恢复配置/日志/刷新状态。
     await assertActive();
@@ -626,6 +661,13 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
         throw new SyncSessionAbortedError();
       }
       await repo.saveSyncConfig(updated);
+      // 本任务自身成功更新安全设置后，后续阶段以新配置作为会话基线；
+      // 其他仍持有旧口令会话标识的迟到任务会在核对时被取消。
+      const committedKey = gitSyncSessionKey(updated);
+      if (committedKey) {
+        expectedKey = committedKey;
+        deps.onSessionKey?.(committedKey);
+      }
       committed = true;
       try {
         await repo.appendSyncLog({

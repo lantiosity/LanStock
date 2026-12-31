@@ -1111,10 +1111,20 @@ function ConnectedSync() {
         setSecOpen(false);
         return;
       }
-      // 首次同步尚未成功时（例如刚才输错口令），远端应使用刚输入的新口令来解密；
-      // 已成功同步过再修改口令时，则用旧口令读取远端，再用新口令重新加密写入。
-      const decodePassphrase = latest.lastSyncAt ? latest.passphrase : secEncryption ? newPass : latest.passphrase;
-      const outcome = await syncNow({ encryption: secEncryption, passphrase: newPass, decodePassphrase }, { quiet: true });
+      // 优先用本机旧口令读取远端；若其他设备已改用新口令，则回退尝试刚输入的新口令。
+      const decodeCandidates: string[] = [];
+      if (latest.encryption && latest.passphrase) decodeCandidates.push(latest.passphrase);
+      if (secEncryption && newPass && !decodeCandidates.includes(newPass)) decodeCandidates.push(newPass);
+      const decodePassphrase = decodeCandidates[0] ?? (secEncryption ? newPass : latest.passphrase);
+      const outcome = await syncNow(
+        {
+          encryption: secEncryption,
+          passphrase: newPass,
+          decodePassphrase,
+          ...(decodeCandidates.length > 0 ? { decodePassphrases: decodeCandidates } : {})
+        },
+        { quiet: true }
+      );
       if (outcome.ok) {
         toast.success('安全设置已更新', secEncryption ? '仓库中的同步文件已使用新的设置重新写入；其他设备也需要使用相同的同步口令。' : '加密已关闭，新的同步文件将以明文写入仓库。');
         setSecOpen(false);

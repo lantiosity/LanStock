@@ -376,18 +376,21 @@ describe('N01 Git 同步断开后的旧任务取消', () => {
     }
   });
 
-  it('会话校验：仓库/令牌/创建时间任一变化或启用团队存储都会使旧会话失效', async () => {
+  it('会话校验：仓库/令牌/创建时间/安全设置任一变化或启用团队存储都会使旧会话失效', async () => {
     const repo = await makeRepo();
     const config = syncConfig({ createdAt: '2026-01-01T00:00:00.000Z' });
     await repo.saveSyncConfig(config);
     const key = gitSyncSessionKey(config)!;
     await expect(assertGitSyncSessionActive(repo, key)).resolves.toBeUndefined();
-    // 口令/加密 overrides 不属于连接会话标识
+    // G06：口令/加密设置变化后旧任务必须失效，避免迟到成功把新设置回滚成旧值。
     await repo.saveSyncConfig({ ...config, passphrase: 'whatever', encryption: true });
-    await expect(assertGitSyncSessionActive(repo, key)).resolves.toBeUndefined();
-    // 令牌变化
-    await repo.saveSyncConfig({ ...config, token: 'git-token-2' });
+    const securityKey = gitSyncSessionKey({ ...config, passphrase: 'whatever', encryption: true })!;
+    expect(securityKey).not.toBe(key);
     await expect(assertGitSyncSessionActive(repo, key)).rejects.toMatchObject({ code: 'SYNC_ABORTED' });
+    await expect(assertGitSyncSessionActive(repo, securityKey)).resolves.toBeUndefined();
+    // 令牌变化
+    await repo.saveSyncConfig({ ...config, passphrase: 'whatever', encryption: true, token: 'git-token-2' });
+    await expect(assertGitSyncSessionActive(repo, securityKey)).rejects.toMatchObject({ code: 'SYNC_ABORTED' });
     // 新的创建时间（同仓库重新绑定）
     await repo.saveSyncConfig({ ...config, createdAt: '2026-01-02T00:00:00.000Z' });
     await expect(assertGitSyncSessionActive(repo, gitSyncSessionKey(config)!)).rejects.toMatchObject({ code: 'SYNC_ABORTED' });
