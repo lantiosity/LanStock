@@ -8,8 +8,8 @@ RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm run build
 
-# 生产依赖阶段：只安装 dependencies，避免把 electron / @playwright/test / electron-builder / 7zip-bin 等
-# devDependencies 带入运行时镜像；--ignore-scripts 避免安装期执行任意依赖脚本。
+# 生产依赖阶段：dependencies 只保留 Node 服务实际 import 的 express；React、Capacitor、ExcelJS、
+# 字体与构建/测试工具都在 devDependencies，不会进入运行时镜像。--ignore-scripts 避免安装期执行依赖脚本。
 FROM node:24-bookworm-slim AS prod-deps
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@12.31.0 --activate
