@@ -102,10 +102,11 @@ pnpm run typecheck   # TypeScript 类型检查
 pnpm run lint        # ESLint 检查
 pnpm test            # 单元与服务端测试（不依赖网络）
 pnpm test:e2e        # Playwright 端到端测试（本机 Chrome）
+pnpm run test:e2e:core # 离线核心 E2E（CI 使用；不含真实立创联网用例）
 pnpm run build       # Web 生产构建
 ```
 
-在线立创及跨端用例依赖外部网络、模拟器或本机工具链。
+GitHub Actions 的 CI 还会执行 Electron Linux x64 打包 smoke 与 Android 调试包构建 smoke；在线立创及真机跨端用例仍依赖外部网络、模拟器或本机工具链。
 
 ## 文档导航
 

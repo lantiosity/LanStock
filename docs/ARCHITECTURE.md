@@ -180,6 +180,13 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - **页面样式默认使用 CSS Modules**：同步中心与团队服务器共享的向导、OAuth、连接状态、设备、日志、安全弹窗样式集中在 `src/pages/sync-center/sync-center.module.css`，不再写入 `src/styles/pages-admin.css` 或 `responsive.css`；`responsive.css` 只保留跨页面通用布局的响应式规则。全局设计系统（按钮、输入框、徽标、主题变量、`is-` 与 `status-` 状态类）继续由 `base.css` / `shell.css` / `themes.css` 提供，模块样式通过 `:global()` 或组件内同时保留全局类名来组合；被自动化用例使用的结构类另保留同名兼容钩子，但其外观只来自 CSS Module。
 - **渐进范围**：本轮未迁移 `server/lcsc.ts`、`desktop/update-install.ts`、`src/lib/sync/merge.ts`、`server/git.ts` 及 `pages-main.css`、`pages-flows.css`、`pages-about.css` 等历史大模块/全局样式；后续新增页面或改动这些模块时，按相同原则先确立领域/组件边界，再逐步迁移，避免一次性大范围改写引入回归。
 
+### 2.9 运行时依赖、构建与 CI
+
+- **依赖分层**：`package.json` 的 `dependencies` 只保留 Node 服务端直接导入的 `express`；React、Capacitor、ExcelJS、字体、图标与前端构建工具均在 `devDependencies`，由 Vite 打包进 `dist`，不会进入 Docker 运行时镜像。Electron 主进程由 esbuild 将 `desktop/main.ts` 与服务端依赖打到单个 `dist-desktop/main.cjs`（仅 electron 外部化），打包后的桌面应用不携带 `node_modules`；Android 工程在构建期通过 devDependencies 执行 Capacitor 同步与 Gradle 构建。新增依赖时应按实际运行位置归类，仅 Node 运行时未打包的包才放入 `dependencies`。
+- **未使用依赖清理**：已移除未被引用的 `dexie-react-hooks` 与 `@radix-ui/react-tooltip`，并同步更新 `pnpm-lock.yaml`。
+- **CI 覆盖**：`.github/workflows/ci.yml` 包含 `verify`（typecheck、lint、单测、Web 构建）、`e2e-core`（`test:e2e:core` 离线核心 Playwright 用例，CI 使用随 Playwright 安装的 Chromium；不含真实立创联网用例）、`electron-smoke`（构建并打包 Linux x64 Electron 应用）与 `android-smoke`（生成 Android 资源与 Web 包、Capacitor 同步、Gradle 调试包）。
+- **ESLint 门禁**：`no-useless-escape`、`no-control-regex`、`no-useless-assignment` 与 `no-promise-executor-return` 不再全局豁免，均显式设为 `error`。控制字符的检测、替换与保留白名单集中在 `shared/control-chars.ts`，避免在正则字面量中散落控制字符转义。
+
 ## 3. 同步协议
 
 ### 3.1 HLC
