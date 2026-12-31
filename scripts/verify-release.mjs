@@ -621,6 +621,7 @@ async function verifyAndroid(artifact, abs, issues) {
     if (
       !bridgeText.includes('/api/lcsc/search') ||
       !bridgeText.includes('/api/git/file/put') ||
+      !bridgeText.includes('/api/git/files/put') ||
       !bridgeText.includes('/api/update/status')
     ) {
       issues.push('桥接 chunk 未包含完整 API 路由');

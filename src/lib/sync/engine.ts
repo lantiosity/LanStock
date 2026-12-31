@@ -4,6 +4,8 @@ import type {
   GitOAuthProviderId,
   GitOAuthTokenGrant,
   GitProviderId,
+  GitPutFilesRequest,
+  GitPutFilesResponse,
   GitPutFileResponse,
   GitRepoInfo
 } from '@shared/contracts';
@@ -33,6 +35,7 @@ export type GitSyncClient = {
     revision?: string | null;
     identity?: GitCommitIdentity;
   }): Promise<GitPutFileResponse>;
+  putFiles?(args: GitPutFilesRequest): Promise<GitPutFilesResponse>;
 };
 
 export type SyncRunDeps = {

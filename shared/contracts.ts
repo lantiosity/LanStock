@@ -217,6 +217,34 @@ export type GitPutFileResponse = {
   commit: string | null;
 };
 
+/** 批量提交中的单个 UTF-8 文本文件（例如立创主图资产 JSON）。 */
+export type GitBatchFileEntry = {
+  path: string;
+  contentBase64: string;
+};
+
+/**
+ * GitHub / GitLab 多文件单提交请求：对尚不存在的文件创建一次 Tree/Commit，
+ * 已存在的同名文件保持不变，避免重复提交与覆盖。
+ */
+export type GitPutFilesRequest = {
+  provider: GitProviderId;
+  token: string;
+  repo: GitRepoInfo;
+  message: string;
+  files: GitBatchFileEntry[];
+  identity?: GitCommitIdentity;
+};
+
+export type GitPutFilesResponse = {
+  /** 本次新提交的 SHA；全部文件已存在时为 null。 */
+  commit: string | null;
+  /** 本次新创建的文件路径。 */
+  created: string[];
+  /** 已存在而跳过的文件路径。 */
+  existing: string[];
+};
+
 /* ------------------------------ Git 直接登录授权（OAuth 设备授权） ------------------------------ */
 
 /** 支持 OAuth 2.0 设备授权的平台（GitHub / GitLab 17.1+）；Gitee 暂不支持。 */

@@ -18,6 +18,8 @@ import type {
   GitGetRepoRequest,
   GitGetRepoResponse,
   GitProviderId,
+  GitPutFilesRequest,
+  GitPutFilesResponse,
   GitPutFileRequest,
   GitPutFileResponse,
   GitRepoInfo,
@@ -83,6 +85,7 @@ export interface GitService {
   getRepo(request: GitGetRepoRequest): Promise<GitGetRepoResponse>;
   getFile(request: GitGetFileRequest): Promise<GitGetFileResponse>;
   putFile(request: GitPutFileRequest): Promise<GitPutFileResponse>;
+  putFiles?(request: GitPutFilesRequest): Promise<GitPutFilesResponse>;
 }
 
 /* ------------------------------ 基础工具 ------------------------------ */
@@ -375,7 +378,7 @@ interface GitContext {
 }
 
 interface GitCallSpec {
-  method: 'GET' | 'POST' | 'PUT';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH';
   url: string;
   headers: Record<string, string>;
   body?: string;
@@ -1134,6 +1137,247 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
   };
 }
 
+const GIT_BATCH_MAX_FILES = 100;
+const GIT_BATCH_MAX_FILE_BYTES = 8 * 1024 * 1024;
+const GIT_BATCH_RETRY_LIMIT = 3;
+
+type ValidatedBatchFile = {
+  path: string;
+  contentBase64: string;
+  contentText: string;
+};
+
+/** 批量文件只接受 UTF-8 文本（立创主图资产 JSON）；二进制内容不适用于该接口。 */
+function validateBatchFiles(value: unknown): ValidatedBatchFile[] {
+  if (!Array.isArray(value) || value.length === 0) throw badRequest('files 必须为非空数组');
+  if (value.length > GIT_BATCH_MAX_FILES) {
+    throw badRequest(`单次批量提交最多 ${GIT_BATCH_MAX_FILES} 个文件`);
+  }
+  const seen = new Set<string>();
+  const files: ValidatedBatchFile[] = [];
+  for (const raw of value) {
+    const item = asRecord(raw);
+    if (!item) throw badRequest('files 中的每项必须为对象');
+    const filePath = validateFilePath(item.path);
+    if (seen.has(filePath)) throw badRequest(`files 包含重复路径：${filePath}`);
+    seen.add(filePath);
+    const contentBase64 = normalizeContentBase64(item.contentBase64);
+    const padding = contentBase64.endsWith('==') ? 2 : contentBase64.endsWith('=') ? 1 : 0;
+    const byteLength = Math.floor((contentBase64.length * 3) / 4) - padding;
+    if (byteLength > GIT_BATCH_MAX_FILE_BYTES) {
+      throw badRequest(`文件内容过大：${filePath}（单个文件最多 8MB）`);
+    }
+    files.push({ path: filePath, contentBase64, contentText: decodeBase64Utf8(contentBase64) });
+  }
+  return files;
+}
+
+function encodeRefSegments(ref: string): string {
+  return ref
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
+async function putGitHubFiles(
+  ctx: GitContext,
+  token: string,
+  repo: RepoRef,
+  message: string,
+  files: ValidatedBatchFile[],
+  identity: GitCommitIdentity | null
+): Promise<GitPutFilesResponse> {
+  const base = ctx.apiBases.github;
+  const repoUrl = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`;
+  const allPaths = files.map((file) => file.path);
+
+  for (let attempt = 0; attempt < GIT_BATCH_RETRY_LIMIT; attempt += 1) {
+    const refRes = await callGitApi(ctx, 'github', token, {
+      method: 'GET',
+      url: `${repoUrl}/git/ref/heads/${encodeRefSegments(repo.branch)}`,
+      headers: githubHeaders(token)
+    });
+    const headSha = text(asRecord(ensureOk('github', refRes).object)?.sha).trim();
+    if (!headSha) throw upstreamFormatError('github');
+
+    const commitRes = await callGitApi(ctx, 'github', token, {
+      method: 'GET',
+      url: `${repoUrl}/git/commits/${encodeURIComponent(headSha)}`,
+      headers: githubHeaders(token)
+    });
+    const treeSha = text(asRecord(ensureOk('github', commitRes).tree)?.sha).trim();
+    if (!treeSha) throw upstreamFormatError('github');
+
+    const treeRes = await callGitApi(ctx, 'github', token, {
+      method: 'GET',
+      url: `${repoUrl}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`,
+      headers: githubHeaders(token)
+    });
+    const treeData = ensureOk('github', treeRes);
+    const existingPaths = new Set<string>();
+    // 仓库文件树过大被截断时无法判断已存在文件，按全部待创建处理（内容相同，最多产生一次额外提交）。
+    if (treeData.truncated !== true && Array.isArray(treeData.tree)) {
+      for (const entry of treeData.tree) {
+        const row = asRecord(entry);
+        if (row?.type === 'blob' && typeof row.path === 'string') existingPaths.add(row.path);
+      }
+    }
+    const missing = files.filter((file) => !existingPaths.has(file.path));
+    const existing = allPaths.filter((filePath) => !missing.some((file) => file.path === filePath));
+    if (missing.length === 0) return { commit: null, created: [], existing };
+
+    const createTreeRes = await callGitApi(ctx, 'github', token, {
+      method: 'POST',
+      url: `${repoUrl}/git/trees`,
+      headers: githubHeaders(token, true),
+      body: JSON.stringify({
+        base_tree: treeSha,
+        tree: missing.map((file) => ({
+          path: file.path,
+          mode: '100644',
+          type: 'blob',
+          content: file.contentText
+        }))
+      })
+    });
+    const newTreeSha = text(ensureOk('github', createTreeRes).sha).trim();
+    if (!newTreeSha) throw upstreamFormatError('github');
+
+    const createCommitRes = await callGitApi(ctx, 'github', token, {
+      method: 'POST',
+      url: `${repoUrl}/git/commits`,
+      headers: githubHeaders(token, true),
+      body: JSON.stringify({
+        message,
+        tree: newTreeSha,
+        parents: [headSha],
+        ...(identity ? { author: identity, committer: identity } : {})
+      })
+    });
+    const newCommitSha = text(ensureOk('github', createCommitRes).sha).trim();
+    if (!newCommitSha) throw upstreamFormatError('github');
+
+    const updateRefRes = await callGitApi(ctx, 'github', token, {
+      method: 'PATCH',
+      url: `${repoUrl}/git/refs/heads/${encodeRefSegments(repo.branch)}`,
+      headers: githubHeaders(token, true),
+      body: JSON.stringify({ sha: newCommitSha, force: false })
+    });
+    try {
+      ensureOk('github', updateRefRes, (res) =>
+        res.status === 409 || res.status === 422 ? FILE_CONFLICT_MESSAGE : null
+      );
+    } catch (error) {
+      if (error instanceof GitServiceError && error.code === 'CONFLICT' && attempt < GIT_BATCH_RETRY_LIMIT - 1) {
+        continue;
+      }
+      throw error;
+    }
+    return { commit: newCommitSha, created: missing.map((file) => file.path), existing };
+  }
+  throw new GitServiceError(409, 'CONFLICT', FILE_CONFLICT_MESSAGE);
+}
+
+async function listGitLabPaths(ctx: GitContext, token: string, repo: RepoRef, directory: string): Promise<Set<string>> {
+  const base = ctx.apiBases.gitlab;
+  const project = encodeURIComponent(gitlabProjectRef(repo));
+  const paths = new Set<string>();
+  if (!directory) return paths;
+  for (let page = 1; page <= 100; page += 1) {
+    const url = `${base}/projects/${project}/repository/tree?ref=${encodeURIComponent(repo.branch)}&path=${encodeURIComponent(directory)}&recursive=true&per_page=100&page=${page}`;
+    const res = await callGitApi(ctx, 'gitlab', token, { method: 'GET', url, headers: gitlabHeaders(token) });
+    if (res.status === 404) break;
+    if (!res.ok) throw mapGitHttpStatus('gitlab', res.status, res.message);
+    if (!Array.isArray(res.data)) throw upstreamFormatError('gitlab');
+    for (const entry of res.data) {
+      const row = asRecord(entry);
+      if (row?.type === 'blob' && typeof row.path === 'string') paths.add(row.path);
+    }
+    if (res.data.length < 100) break;
+  }
+  return paths;
+}
+
+async function putGitLabFiles(
+  ctx: GitContext,
+  token: string,
+  repo: RepoRef,
+  message: string,
+  files: ValidatedBatchFile[],
+  identity: GitCommitIdentity | null
+): Promise<GitPutFilesResponse> {
+  const base = ctx.apiBases.gitlab;
+  const project = encodeURIComponent(gitlabProjectRef(repo));
+  const directories = Array.from(
+    new Set(files.map((file) => (file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : '')))
+  );
+  const allPaths = files.map((file) => file.path);
+
+  for (let attempt = 0; attempt < GIT_BATCH_RETRY_LIMIT; attempt += 1) {
+    const existingPaths = new Set<string>();
+    if (directories.length === 1) {
+      for (const found of await listGitLabPaths(ctx, token, repo, directories[0])) existingPaths.add(found);
+    }
+    const missing = files.filter((file) => !existingPaths.has(file.path));
+    const existing = allPaths.filter((filePath) => !missing.some((file) => file.path === filePath));
+    if (missing.length === 0) return { commit: null, created: [], existing };
+
+    const url = `${base}/projects/${project}/repository/commits`;
+    const body: Record<string, unknown> = {
+      branch: repo.branch,
+      commit_message: message,
+      actions: missing.map((file) => ({
+        action: 'create',
+        file_path: file.path,
+        content: file.contentBase64,
+        encoding: 'base64'
+      }))
+    };
+    if (identity) {
+      body.author_name = identity.name;
+      body.author_email = identity.email;
+    }
+    const res = await callGitApi(ctx, 'gitlab', token, {
+      method: 'POST',
+      url,
+      headers: gitlabHeaders(token, true),
+      body: JSON.stringify(body)
+    });
+    try {
+      const data = ensureOk('gitlab', res, (r) =>
+        (r.status === 400 || r.status === 409) &&
+        /already exists|already been taken|changed|conflict|已存在/i.test(r.message)
+          ? FILE_CONFLICT_MESSAGE
+          : null
+      );
+      return {
+        commit: text(data.id).trim() || text(data.short_id).trim() || null,
+        created: missing.map((file) => file.path),
+        existing
+      };
+    } catch (error) {
+      if (error instanceof GitServiceError && error.code === 'CONFLICT' && attempt < GIT_BATCH_RETRY_LIMIT - 1) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new GitServiceError(409, 'CONFLICT', FILE_CONFLICT_MESSAGE);
+}
+
+async function putRepositoryFiles(ctx: GitContext, rawReq: unknown): Promise<GitPutFilesResponse> {
+  const req = requireObject(rawReq);
+  const provider = normalizeProvider(req.provider);
+  const token = requireToken(req.token);
+  const repo = validateRepo(provider, req.repo);
+  const message = validateCommitMessage(req.message);
+  const files = validateBatchFiles(req.files);
+  const identity = validateCommitIdentity(req.identity);
+  if (provider === 'github') return putGitHubFiles(ctx, token, repo, message, files, identity);
+  if (provider === 'gitlab') return putGitLabFiles(ctx, token, repo, message, files, identity);
+  throw new GitServiceError(400, 'BAD_REQUEST', 'Gitee 暂不支持多文件批量提交，请使用逐文件同步');
+}
+
 /* ------------------------------ 服务工厂 ------------------------------ */
 
 const defaultGitFetch: GitFetchLike = (url, init) => globalThis.fetch(url, init);
@@ -1157,6 +1401,7 @@ export function createGitService(fetchImpl: GitFetchLike = defaultGitFetch, opti
     createRepo: (request) => createRepository(ctx, request),
     getRepo: (request) => getRepository(ctx, request),
     getFile: (request) => getRepositoryFile(ctx, request),
-    putFile: (request) => putRepositoryFile(ctx, request)
+    putFile: (request) => putRepositoryFile(ctx, request),
+    putFiles: (request) => putRepositoryFiles(ctx, request)
   };
 }

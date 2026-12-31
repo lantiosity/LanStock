@@ -12,6 +12,8 @@ import {
   hydrateImageCache,
   loadCachedImageRecord
 } from '@/lib/image-cache';
+import type { ImageAsset } from '@shared/contracts';
+import { assetToCachedRecord, createImageAsset, imageAssetId, type CachedImageRecord } from '@/lib/image-assets';
 import {
   classifyImageSyncFailure,
   createSerialTaskQueue,
@@ -24,6 +26,7 @@ import {
   isGitImageAssetBinding,
   isImageSyncPaused,
   prepareImageSyncGitConfig,
+  planImageAssetBatches,
   resolveImageAssetStore,
   resolveImageStoreConnection,
   syncImageAsset,
@@ -238,7 +241,128 @@ export function ImageSyncHost() {
           : interval;
       let nextWakeAt: number | null = null;
 
-      for (const url of urls) {
+      const batchStore = throttledGit && effectiveBinding.store?.putMany ? effectiveBinding.store : null;
+      if (batchStore?.putMany) {
+        // GitHub / GitLab 批量模式：逐张读取远端并准备本地缓存（不按 1.5 秒节流），
+        // 然后把缺失的主图按文件数与请求体预算分批，一次提交写入多张。
+        const putMany = batchStore.putMany.bind(batchStore);
+        const nowIso = () => new Date().toISOString();
+        const pendingUrls = urls.filter((url) => {
+          const meta = getCachedImageMetaSync(url);
+          return meta?.syncedStore !== effectiveBinding.key;
+        });
+        const prepared: Array<{ url: string; record: CachedImageRecord; asset: ImageAsset }> = [];
+        const preparedById = new Map<string, { url: string; record: CachedImageRecord; asset: ImageAsset }>();
+        const recordFailure = (url: string, error: unknown): void => {
+          const failure = classifyImageSyncFailure(error, Date.now());
+          const attempts = (failedRef.current.get(url)?.attempts ?? 0) + 1;
+          const retryAt = Date.now() + imageSyncRetryDelayMs(attempts, failure);
+          failedRef.current.set(url, { attempts, retryAt, kind: failure.kind });
+          nextWakeAt = Math.max(nextWakeAt ?? 0, retryAt);
+        };
+        const pauseBatch = (failure: ReturnType<typeof classifyImageSyncFailure>): void => {
+          rateLimitStopsRef.current += 1;
+          batchPausedUntilRef.current = Date.now() + imageSyncBatchPauseMs(rateLimitStopsRef.current, failure);
+          if (failure.kind === 'auth') authBackoffUntilRef.current = batchPausedUntilRef.current;
+          nextWakeAt = Math.max(nextWakeAt ?? 0, batchPausedUntilRef.current);
+        };
+        const markSuccess = (url: string): void => {
+          failedRef.current.delete(url);
+          rateLimitStopsRef.current = 0;
+          authBackoffUntilRef.current = 0;
+        };
+
+        for (const url of pendingUrls) {
+          if (shouldStop()) return null;
+          const pausedUntil = batchPausedUntilRef.current;
+          if (pausedUntil > Date.now()) {
+            nextWakeAt = Math.max(nextWakeAt ?? 0, pausedUntil);
+            break;
+          }
+          const failed = failedRef.current.get(url);
+          if (failed && failed.retryAt > Date.now()) continue;
+          try {
+            const id = imageAssetId(url);
+            const remote = await batchStore.get(id);
+            lastGitActivityAtRef.current = Date.now();
+            if (shouldStop()) return null;
+            if (remote) {
+              const existing = await loadCachedImageRecord(url);
+              const record = assetToCachedRecord(remote, effectiveBinding.key, existing?.cachedAt ?? nowIso());
+              await cacheImageRecord(record);
+              markSuccess(url);
+              continue;
+            }
+            let record = await loadCachedImageRecord(url);
+            if (!record) {
+              const downloaded = await downloadLcscImage(url);
+              if (shouldStop()) return null;
+              record = {
+                url,
+                id,
+                dataUrl: downloaded.dataUrl,
+                contentType: downloaded.contentType,
+                bytes: downloaded.bytes,
+                cachedAt: nowIso()
+              };
+              await cacheImageRecord(record);
+            }
+            const asset = createImageAsset(record, nowIso());
+            if (!asset) throw new Error('主图缓存数据无效，无法同步');
+            const item = { url, record, asset };
+            prepared.push(item);
+            preparedById.set(asset.id, item);
+          } catch (error) {
+            if (isImageSyncPaused(error) || shouldStop()) return null;
+            const failure = classifyImageSyncFailure(error, Date.now());
+            if (failure.pausesBatch) {
+              pauseBatch(failure);
+              break;
+            }
+            recordFailure(url, error);
+          }
+        }
+
+        if (prepared.length > 0 && !shouldStop()) {
+          for (const batch of planImageAssetBatches(prepared.map((item) => item.asset))) {
+            if (shouldStop()) return null;
+            if (batchPausedUntilRef.current > Date.now()) {
+              nextWakeAt = Math.max(nextWakeAt ?? 0, batchPausedUntilRef.current);
+              break;
+            }
+            const remaining = lastGitActivityAtRef.current + IMAGE_SYNC_GIT_MIN_INTERVAL_MS - Date.now();
+            if (remaining > 0) {
+              await sleepInterruptible(remaining, shouldStop);
+              if (shouldStop()) return null;
+            }
+            try {
+              await putMany(batch);
+              lastGitActivityAtRef.current = Date.now();
+              for (const asset of batch) {
+                const item = preparedById.get(asset.id);
+                if (!item) continue;
+                const synced: CachedImageRecord = {
+                  ...item.record,
+                  syncedStore: effectiveBinding.key,
+                  syncedAt: asset.updatedAt
+                };
+                await cacheImageRecord(synced);
+                markSuccess(item.url);
+              }
+            } catch (error) {
+              lastGitActivityAtRef.current = Date.now();
+              if (isImageSyncPaused(error) || shouldStop()) return null;
+              const failure = classifyImageSyncFailure(error, Date.now());
+              if (failure.pausesBatch) pauseBatch(failure);
+              for (const asset of batch) {
+                const item = preparedById.get(asset.id);
+                if (item) recordFailure(item.url, error);
+              }
+              if (failure.pausesBatch) break;
+            }
+          }
+        }
+      } else for (const url of urls) {
         if (shouldStop()) return null;
         const meta = getCachedImageMetaSync(url);
         if (!effectiveBinding.store && meta) continue;

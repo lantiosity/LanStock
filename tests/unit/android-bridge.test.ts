@@ -946,6 +946,7 @@ describe('Android 原生 API 桥接：Git 加密同步代理', () => {
       ['/api/git/verify', { method: 'POST', body: JSON.stringify({ provider: 'github', token: '' }) }, 400, 'BAD_REQUEST'],
       ['/api/git/file/put', { method: 'POST', body: JSON.stringify({ provider: 'github', token: 'x', repo: {}, path: 'a', message: 'm' }) }, 400, 'BAD_REQUEST'],
       ['/api/git/file/put', { method: 'POST', body: JSON.stringify({ provider: 'github', token: 'x', repo: {}, path: 'a', message: 'm', contentBase64: '***' }) }, 400, 'BAD_REQUEST'],
+      ['/api/git/files/put', { method: 'POST', body: JSON.stringify({ provider: 'github', token: 'x', repo: {}, message: 'm' }) }, 400, 'BAD_REQUEST'],
       ['/api/git/unknown', { method: 'POST', body: '{}' }, 404, 'NOT_FOUND'],
       ['/api/unknown', {}, 404, 'NOT_FOUND']
     ];

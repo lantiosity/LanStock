@@ -19,6 +19,8 @@ export function createFakeGitRemote() {
     putFileCalls: 0,
     assetGetCalls: 0,
     assetPutCalls: 0,
+    assetBatchPutCalls: 0,
+    batchCommitCounter: 0,
     assets: new Map<string, { content: string; version: number }>(),
     lastIdentity: null as { name: string; email: string } | null
   };
@@ -153,6 +155,45 @@ export function createFakeGitRemote() {
         version: String(state.version),
         revision: String(state.version),
         commit: `commit-${state.version}`
+      });
+    }
+
+    if (url.pathname.endsWith('/api/git/files/put')) {
+      const files = Array.isArray(body.files) ? (body.files as Array<Record<string, unknown>>) : [];
+      const identity =
+        body.identity && typeof body.identity === 'object'
+          ? {
+              name: String((body.identity as Record<string, unknown>).name ?? ''),
+              email: String((body.identity as Record<string, unknown>).email ?? '')
+            }
+          : null;
+      const created: string[] = [];
+      const existing: string[] = [];
+      for (const file of files) {
+        const path = typeof file.path === 'string' ? file.path : '';
+        if (!path.startsWith('lanstock-images/')) {
+          return json(400, { error: { code: 'BAD_REQUEST', message: '模拟批量提交仅支持主图资产' } });
+        }
+        if (state.assets.has(path)) {
+          existing.push(path);
+          continue;
+        }
+        state.assets.set(path, {
+          content: Buffer.from(String(file.contentBase64 ?? ''), 'base64').toString('utf8'),
+          version: 1
+        });
+        created.push(path);
+      }
+      state.assetPutCalls += created.length;
+      if (created.length > 0) {
+        state.assetBatchPutCalls++;
+        state.batchCommitCounter++;
+        state.lastIdentity = identity;
+      }
+      return json(200, {
+        commit: created.length > 0 ? `asset-batch-${state.batchCommitCounter}` : null,
+        created,
+        existing
       });
     }
 

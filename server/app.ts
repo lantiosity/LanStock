@@ -18,6 +18,8 @@ import type {
   GitGetRepoResponse,
   GitOAuthProviderId,
   GitProviderId,
+  GitPutFilesRequest,
+  GitPutFilesResponse,
   GitPutFileRequest,
   GitPutFileResponse,
   GitRepoInfo,
@@ -397,6 +399,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const gitPutJsonParser = express.json({ limit: GIT_PUT_JSON_BODY_LIMIT });
   app.use('/api/storage', storageJsonParser);
   app.use('/api/git/file/put', gitPutJsonParser);
+  app.use('/api/git/files/put', gitPutJsonParser);
   app.use('/api', defaultJsonParser);
 
   /* ------------------------------ 健康检查 ------------------------------ */
@@ -696,6 +699,34 @@ export function createApp(options: CreateAppOptions = {}): Express {
         revision: body.revision as string | null | undefined,
         ...(body.identity !== undefined
           ? { identity: body.identity as GitPutFileRequest['identity'] }
+          : {})
+      });
+      res.json(response);
+    })
+  );
+
+  app.post(
+    '/api/git/files/put',
+    wrap(async (req, res) => {
+      const body = readJsonObject(req);
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const repo = requireRecordField(body, 'repo', '仓库信息') as unknown as GitRepoInfo;
+      const message = requireStringField(body, 'message', '提交说明');
+      if (!Array.isArray(body.files) || body.files.length === 0) {
+        throw new GitServiceError(400, 'BAD_REQUEST', '缺少待提交文件列表（files）');
+      }
+      if (!git.putFiles) {
+        throw new GitServiceError(400, 'BAD_REQUEST', '当前 Git 服务不支持多文件批量提交');
+      }
+      const response: GitPutFilesResponse = await git.putFiles({
+        provider,
+        token,
+        repo,
+        message,
+        files: body.files as GitPutFilesRequest['files'],
+        ...(body.identity !== undefined
+          ? { identity: body.identity as GitPutFilesRequest['identity'] }
           : {})
       });
       res.json(response);

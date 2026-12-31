@@ -14,6 +14,7 @@ import {
   classifyImageSyncFailure,
   createGitImageAssetStore,
   createSerialTaskQueue,
+  IMAGE_ASSET_BATCH_MAX_FILES,
   IMAGE_SYNC_AUTH_BACKOFF_MS,
   IMAGE_SYNC_GIT_MIN_INTERVAL_MS,
   IMAGE_SYNC_LOCAL_MIN_INTERVAL_MS,
@@ -25,6 +26,7 @@ import {
   imageSyncRetryDelayMs,
   isImageSyncPaused,
   prepareImageSyncGitConfig,
+  planImageAssetBatches,
   resolveImageStoreConnection,
   resolveImageAssetStore,
   syncImageAsset,
@@ -387,6 +389,83 @@ describe('Git 主图资产仓库与连接模式选择', () => {
 
     expect(resolveImageAssetStore(null, null)).toEqual({ key: '', store: null });
     expect(resolveImageAssetStore({ ...makeSyncConfig(), token: '' }, null)).toEqual({ key: '', store: null });
+  });
+
+  it('GitHub / GitLab 主图仓库提供 putMany：多张主图合并为一次多文件提交', async () => {
+    for (const provider of ['github', 'gitlab'] as const) {
+      const putFiles = vi.fn(
+        async (_args: Parameters<NonNullable<GitSyncClient['putFiles']>>[0]) => ({
+          commit: 'batch-commit',
+          created: [],
+          existing: []
+        })
+      );
+      const git = {
+        getFile: vi.fn(),
+        putFile: vi.fn(),
+        putFiles
+      } as unknown as GitSyncClient;
+      const identity = gitCommitIdentityForDevice({ id: 'device-1', name: '测试设备' });
+      const config = makeSyncConfig({ provider, owner: 'lan-dev', repo: 'lanstock-sync' });
+      const store = createGitImageAssetStore(config, git, identity);
+      expect(store.putMany).toBeTypeOf('function');
+      const assets = [
+        makeAsset({ id: 'a'.repeat(16), url: 'https://alimg.szlcsc.com/upload/public/product/middle/a.jpg' }),
+        makeAsset({ id: 'b'.repeat(16), url: 'https://alimg.szlcsc.com/upload/public/product/middle/b.jpg' })
+      ];
+      await store.putMany!(assets);
+      expect(putFiles).toHaveBeenCalledTimes(1);
+      expect(putFiles.mock.calls[0][0]).toMatchObject({
+        provider,
+        repo: { provider, owner: 'lan-dev', name: 'lanstock-sync' },
+        identity
+      });
+      const called = putFiles.mock.calls[0][0] as {
+        files: Array<{ path: string; contentBase64: string }>;
+        message: string;
+      };
+      expect(called.message).toContain('立创主图 2 张');
+      expect(called.files).toEqual(
+        assets.map((asset) => ({
+          path: imageAssetPath(asset.id),
+          contentBase64: Buffer.from(serializeImageAsset(asset), 'utf8').toString('base64')
+        }))
+      );
+    }
+  });
+
+  it('Gitee 主图仓库不提供批量接口，继续逐张上传', () => {
+    const git = {
+      getFile: vi.fn(),
+      putFile: vi.fn(),
+      putFiles: vi.fn()
+    } as unknown as GitSyncClient;
+    const store = createGitImageAssetStore(makeSyncConfig({ provider: 'gitee', repoUrl: 'https://gitee.com/lan-dev/r' }), git);
+    expect(store.putMany).toBeUndefined();
+  });
+
+  it('主图分批同时受 20 张上限与请求体预算约束', () => {
+    const tiny = Array.from({ length: 25 }, (_, index) =>
+      makeAsset({
+        id: index.toString(16).padStart(16, '0'),
+        url: `https://alimg.szlcsc.com/upload/public/product/middle/${index}.jpg`
+      })
+    );
+    const batches = planImageAssetBatches(tiny);
+    expect(batches.map((batch) => batch.length)).toEqual([IMAGE_ASSET_BATCH_MAX_FILES, 5]);
+
+    const largeDataUrl = `data:image/jpeg;base64,${'A'.repeat(1_048_576)}`;
+    const large = Array.from({ length: 14 }, (_, index) =>
+      makeAsset({
+        id: (100 + index).toString(16).padStart(16, '0'),
+        url: `https://alimg.szlcsc.com/upload/public/product/middle/large-${index}.jpg`,
+        dataUrl: largeDataUrl
+      })
+    );
+    const budgetBatches = planImageAssetBatches(large);
+    expect(budgetBatches.length).toBeGreaterThan(1);
+    expect(budgetBatches.every((batch) => batch.length < large.length)).toBe(true);
+    expect(budgetBatches.flat().map((asset) => asset.id)).toHaveLength(large.length);
   });
 });
 

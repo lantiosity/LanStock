@@ -18,6 +18,8 @@ import type {
   GitOAuthStartResponse,
   GitOAuthStatusResponse,
   GitProviderId,
+  GitPutFilesRequest,
+  GitPutFilesResponse,
   GitPutFileRequest,
   GitPutFileResponse,
   GitRepoInfo,
@@ -131,6 +133,9 @@ export const gitClient = {
   }): Promise<GitPutFileResponse> {
     const body: GitPutFileRequest = args;
     return postJson<GitPutFileResponse>('/api/git/file/put', body);
+  },
+  async putFiles(args: GitPutFilesRequest): Promise<GitPutFilesResponse> {
+    return postJson<GitPutFilesResponse>('/api/git/files/put', args);
   }
 };
 

@@ -6,7 +6,7 @@
  * 从而在没有任何本地/远程 Node 服务的情况下，完整支持：
  *   - /api/lcsc/search、/api/lcsc/product/:code（立创查询）
  *   - /api/git/verify、/api/git/repo/create、/api/git/repo/get、
- *     /api/git/file/get、/api/git/file/put（多端加密同步所依赖的 Git 私有仓库操作）
+ *     /api/git/file/get、/api/git/file/put、/api/git/files/put（多端加密同步与主图批量提交所依赖的 Git 私有仓库操作）
  *
  * 请求校验与错误映射与 server/app.ts 的路由保持一致；同步文件格式与桌面端完全相同。
  */
@@ -18,6 +18,8 @@ import type {
   GitGetRepoResponse,
   GitOAuthProviderId,
   GitProviderId,
+  GitPutFilesRequest,
+  GitPutFilesResponse,
   GitPutFileRequest,
   GitPutFileResponse,
   GitRepoInfo,
@@ -528,6 +530,29 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
         revision: body.revision as string | null | undefined,
         ...(body.identity !== undefined
           ? { identity: body.identity as GitPutFileRequest['identity'] }
+          : {})
+      });
+      return json(200, response);
+    }
+    if (pathname === '/api/git/files/put') {
+      const provider = requireProviderField(body);
+      const token = requireStringField(body, 'token', '访问令牌');
+      const repo = requireRecordField(body, 'repo', '仓库信息');
+      const message = requireStringField(body, 'message', '提交说明');
+      if (!Array.isArray(body.files) || body.files.length === 0) {
+        throw new GitServiceError(400, 'BAD_REQUEST', '缺少待提交文件列表（files）');
+      }
+      if (!git.putFiles) {
+        throw new GitServiceError(400, 'BAD_REQUEST', '当前 Git 服务不支持多文件批量提交');
+      }
+      const response: GitPutFilesResponse = await git.putFiles({
+        provider,
+        token,
+        repo: repo as unknown as GitRepoInfo,
+        message,
+        files: body.files as GitPutFilesRequest['files'],
+        ...(body.identity !== undefined
+          ? { identity: body.identity as GitPutFilesRequest['identity'] }
           : {})
       });
       return json(200, response);

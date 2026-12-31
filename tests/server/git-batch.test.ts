@@ -1,0 +1,269 @@
+import { describe, expect, it } from 'vitest';
+import {
+  GitServiceError,
+  createGitService,
+  normalizeGitHubRepo,
+  normalizeGitLabRepo,
+  type GitFetchLike
+} from '../../server/git';
+import type { GitRepoInfo } from '../../shared/contracts';
+
+const GH_TOKEN = 'ghp_LanStockBatchToken1234567890';
+const GL_TOKEN = 'glpat-LanStockBatchToken12345';
+const ghRepo: GitRepoInfo = normalizeGitHubRepo({
+  id: 1,
+  name: 'lanstock-data',
+  owner: { login: 'octo-org' },
+  private: true,
+  html_url: 'https://github.com/octo-org/lanstock-data',
+  default_branch: 'main'
+});
+const glRepo: GitRepoInfo = normalizeGitLabRepo({
+  id: 2,
+  path: 'lanstock-data',
+  path_with_namespace: 'group/sub/lanstock-data',
+  namespace: { full_path: 'group/sub' },
+  web_url: 'https://gitlab.com/group/sub/lanstock-data',
+  default_branch: 'main'
+});
+const giteeRepo: GitRepoInfo = {
+  ...ghRepo,
+  provider: 'gitee',
+  fullName: 'owner/lanstock-data',
+  url: 'https://gitee.com/owner/lanstock-data'
+};
+
+type Call = { method: string; url: string; body: string | undefined; headers: Record<string, string> };
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+function makeFetch(handler: (call: Call, index: number) => Response | Promise<Response>) {
+  const calls: Call[] = [];
+  const impl: GitFetchLike = async (url, init) => {
+    const headers: Record<string, string> = {};
+    if (init?.headers && typeof init.headers === 'object' && !Array.isArray(init.headers) && !(init.headers instanceof Headers)) {
+      for (const [key, value] of Object.entries(init.headers)) headers[key.toLowerCase()] = String(value);
+    }
+    const call = { method: init?.method ?? 'GET', url, body: typeof init?.body === 'string' ? init.body : undefined, headers };
+    calls.push(call);
+    return handler(call, calls.length);
+  };
+  return { calls, git: createGitService(impl) };
+}
+
+const identity = { name: '测试设备', email: 'lanstock+device@lanstock.local' };
+const files = [
+  { path: 'lanstock-images/aaa.json', contentBase64: Buffer.from('{"id":"aaa"}').toString('base64') },
+  { path: 'lanstock-images/bbb.json', contentBase64: Buffer.from('{"id":"bbb"}').toString('base64') }
+];
+
+describe('Git 多文件单提交 API', () => {
+  it('GitHub：一次 Tree/Commit/Ref 更新写入多个文件，返回新提交与创建/已存在列表', async () => {
+    const { git, calls } = makeFetch((call) => {
+      if (call.method === 'GET' && call.url.endsWith('/git/ref/heads/main')) return json({ object: { sha: 'head-sha' } });
+      if (call.method === 'GET' && call.url.endsWith('/git/commits/head-sha')) return json({ tree: { sha: 'tree-sha' } });
+      if (call.method === 'GET' && call.url.endsWith('/git/trees/tree-sha?recursive=1')) return json({ truncated: false, tree: [] });
+      if (call.method === 'POST' && call.url.endsWith('/git/trees')) return json({ sha: 'new-tree-sha' });
+      if (call.method === 'POST' && call.url.endsWith('/git/commits')) return json({ sha: 'new-commit-sha' });
+      if (call.method === 'PATCH' && call.url.endsWith('/git/refs/heads/main')) return json({ object: { sha: 'new-commit-sha' } });
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const result = await git.putFiles!({
+      provider: 'github',
+      token: GH_TOKEN,
+      repo: ghRepo,
+      message: 'sync: 立创主图 2 张',
+      files,
+      identity
+    });
+    expect(result).toEqual({
+      commit: 'new-commit-sha',
+      created: ['lanstock-images/aaa.json', 'lanstock-images/bbb.json'],
+      existing: []
+    });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'GET https://api.github.com/repos/octo-org/lanstock-data/git/ref/heads/main',
+      'GET https://api.github.com/repos/octo-org/lanstock-data/git/commits/head-sha',
+      'GET https://api.github.com/repos/octo-org/lanstock-data/git/trees/tree-sha?recursive=1',
+      'POST https://api.github.com/repos/octo-org/lanstock-data/git/trees',
+      'POST https://api.github.com/repos/octo-org/lanstock-data/git/commits',
+      'PATCH https://api.github.com/repos/octo-org/lanstock-data/git/refs/heads/main'
+    ]);
+    expect(calls.some((c) => c.url.includes('/contents/'))).toBe(false);
+    const treeBody = JSON.parse(calls[3].body!);
+    expect(treeBody.base_tree).toBe('tree-sha');
+    expect(treeBody.tree).toEqual([
+      { path: 'lanstock-images/aaa.json', mode: '100644', type: 'blob', content: '{"id":"aaa"}' },
+      { path: 'lanstock-images/bbb.json', mode: '100644', type: 'blob', content: '{"id":"bbb"}' }
+    ]);
+    expect(JSON.parse(calls[4].body!)).toMatchObject({
+      message: 'sync: 立创主图 2 张',
+      tree: 'new-tree-sha',
+      parents: ['head-sha'],
+      author: identity,
+      committer: identity
+    });
+    expect(JSON.parse(calls[5].body!)).toEqual({ sha: 'new-commit-sha', force: false });
+  });
+
+  it('GitHub：Tree 中已存在的文件跳过，全部存在时不产生提交', async () => {
+    const { git, calls } = makeFetch((call) => {
+      if (call.method === 'GET' && call.url.includes('/git/ref/heads/main')) return json({ object: { sha: 'head-sha' } });
+      if (call.method === 'GET' && call.url.includes('/git/commits/head-sha')) return json({ tree: { sha: 'tree-sha' } });
+      if (call.method === 'GET' && call.url.includes('/git/trees/tree-sha')) {
+        return json({
+          truncated: false,
+          tree: files.map((file) => ({ path: file.path, type: 'blob' }))
+        });
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const result = await git.putFiles!({
+      provider: 'github',
+      token: GH_TOKEN,
+      repo: ghRepo,
+      message: 'sync: 立创主图 2 张',
+      files
+    });
+    expect(result).toEqual({
+      commit: null,
+      created: [],
+      existing: ['lanstock-images/aaa.json', 'lanstock-images/bbb.json']
+    });
+    expect(calls).toHaveLength(3);
+  });
+
+  it('GitHub：Ref 更新冲突时重新读取最新 Tree，仅创建尚未存在的文件', async () => {
+    let treeGets = 0;
+    const { git, calls } = makeFetch((call) => {
+      if (call.method === 'GET' && call.url.includes('/git/ref/heads/main')) return json({ object: { sha: 'head-sha' } });
+      if (call.method === 'GET' && call.url.includes('/git/commits/head-sha')) return json({ tree: { sha: 'tree-sha' } });
+      if (call.method === 'GET' && call.url.includes('/git/trees/tree-sha')) {
+        treeGets += 1;
+        return json({
+          truncated: false,
+          tree: treeGets > 1 ? [{ path: 'lanstock-images/aaa.json', type: 'blob' }] : []
+        });
+      }
+      if (call.method === 'POST' && call.url.endsWith('/git/trees')) return json({ sha: 'new-tree-sha' });
+      if (call.method === 'POST' && call.url.endsWith('/git/commits')) return json({ sha: 'new-commit-sha' });
+      if (call.method === 'PATCH' && call.url.endsWith('/git/refs/heads/main')) {
+        const patchCalls = calls.filter((c) => c.method === 'PATCH').length;
+        if (patchCalls === 1) return json({ message: 'Reference does not match expected value' }, 422);
+        return json({ object: { sha: 'new-commit-sha' } });
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const result = await git.putFiles!({
+      provider: 'github',
+      token: GH_TOKEN,
+      repo: ghRepo,
+      message: 'sync: 立创主图',
+      files
+    });
+    expect(result).toEqual({
+      commit: 'new-commit-sha',
+      created: ['lanstock-images/bbb.json'],
+      existing: ['lanstock-images/aaa.json']
+    });
+    const treePosts = calls.filter((c) => c.method === 'POST' && c.url.endsWith('/git/trees'));
+    expect(treePosts).toHaveLength(2);
+    expect(JSON.parse(treePosts[1].body!).tree.map((entry: { path: string }) => entry.path)).toEqual([
+      'lanstock-images/bbb.json'
+    ]);
+  });
+
+  it('GitLab：列出目录后通过单次 Commits API 创建多个文件（base64 actions）', async () => {
+    const { git, calls } = makeFetch((call) => {
+      if (call.method === 'GET' && call.url.includes('/repository/tree')) {
+        return json([{ path: 'lanstock-images/aaa.json', type: 'blob' }]);
+      }
+      if (call.method === 'POST' && call.url.endsWith('/repository/commits')) return json({ id: 'gl-commit-sha' });
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const result = await git.putFiles!({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: glRepo,
+      message: 'sync: 立创主图',
+      files,
+      identity
+    });
+    expect(result).toEqual({
+      commit: 'gl-commit-sha',
+      created: ['lanstock-images/bbb.json'],
+      existing: ['lanstock-images/aaa.json']
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toContain('/projects/2/repository/tree?');
+    expect(calls[0].url).toContain('path=lanstock-images');
+    expect(calls[0].url).toContain('recursive=true');
+    const body = JSON.parse(calls[1].body!);
+    expect(body).toMatchObject({
+      branch: 'main',
+      commit_message: 'sync: 立创主图',
+      author_name: identity.name,
+      author_email: identity.email
+    });
+    expect(body.actions).toEqual([
+      {
+        action: 'create',
+        file_path: 'lanstock-images/bbb.json',
+        content: files[1].contentBase64,
+        encoding: 'base64'
+      }
+    ]);
+  });
+
+  it('GitLab：全部已存在时不调用 Commits API；并发文件已存在导致失败时重读并重试', async () => {
+    let treeCalls = 0;
+    const { git, calls } = makeFetch((call) => {
+      if (call.method === 'GET' && call.url.includes('/repository/tree')) {
+        treeCalls += 1;
+        if (treeCalls === 1) return json([{ path: 'lanstock-images/aaa.json', type: 'blob' }]);
+        return json([
+          { path: 'lanstock-images/aaa.json', type: 'blob' },
+          { path: 'lanstock-images/bbb.json', type: 'blob' }
+        ]);
+      }
+      if (call.method === 'POST' && call.url.endsWith('/repository/commits')) {
+        return json({ message: 'A file with this name already exists' }, 400);
+      }
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const result = await git.putFiles!({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: glRepo,
+      message: 'sync: 立创主图',
+      files
+    });
+    expect(result).toEqual({
+      commit: null,
+      created: [],
+      existing: ['lanstock-images/aaa.json', 'lanstock-images/bbb.json']
+    });
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(treeCalls).toBe(2);
+  });
+
+  it('Gitee 不支持批量提交；空文件列表与重复路径被拒绝', async () => {
+    const { git, calls } = makeFetch(() => json({}));
+    await expect(
+      git.putFiles!({ provider: 'gitee', token: 'gitee-token', repo: giteeRepo, message: 'sync', files })
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    await expect(
+      git.putFiles!({ provider: 'github', token: GH_TOKEN, repo: ghRepo, message: 'sync', files: [] })
+    ).rejects.toBeInstanceOf(GitServiceError);
+    await expect(
+      git.putFiles!({
+        provider: 'github',
+        token: GH_TOKEN,
+        repo: ghRepo,
+        message: 'sync',
+        files: [files[0], files[0]]
+      })
+    ).rejects.toThrow(/重复路径/);
+    expect(calls).toHaveLength(0);
+  });
+});

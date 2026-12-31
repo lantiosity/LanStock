@@ -23,6 +23,8 @@ import {
 export type ImageAssetStore = {
   get(id: string): Promise<ImageAsset | null>;
   put(asset: ImageAsset): Promise<void>;
+  /** GitHub / GitLab：一次提交写入多张新主图；Gitee 与团队存储不提供该能力。 */
+  putMany?(assets: ImageAsset[]): Promise<void>;
 };
 
 export type ImageAssetStoreBinding = {
@@ -78,6 +80,9 @@ export const IMAGE_SYNC_RETRY_MAX_MS = 15 * 60_000;
 export const IMAGE_SYNC_AUTH_BACKOFF_MS = 5 * 60_000;
 export const IMAGE_SYNC_RATE_LIMIT_BASE_MS = 60_000;
 export const IMAGE_SYNC_MAX_RETRY_AFTER_MS = 6 * 60 * 60_000;
+/** 单次批量提交的最大主图数量与请求体预算（服务端 /api/git/files/put 上限为 25 MiB）。 */
+export const IMAGE_ASSET_BATCH_MAX_FILES = 20;
+export const IMAGE_ASSET_BATCH_MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 
 export function isGitImageAssetBinding(binding: Pick<ImageAssetStoreBinding, 'key'>): boolean {
   return binding.key.startsWith('git:');
@@ -117,6 +122,35 @@ export function createSerialTaskQueue(): <T>(task: () => Promise<T>) => Promise<
     );
     return run;
   };
+}
+
+/**
+ * 将待上传主图拆为可直接交给 Git 批量接口的分组：
+ * 同时受文件数量与估算请求体字节数限制，避免大图批次触碰 25 MiB 请求体上限。
+ */
+export function planImageAssetBatches(assets: ImageAsset[]): ImageAsset[][] {
+  const batches: ImageAsset[][] = [];
+  let current: ImageAsset[] = [];
+  let currentBytes = 512;
+  const encoder = new TextEncoder();
+  for (const asset of assets) {
+    const path = imageAssetPath(asset.id);
+    const contentBase64Bytes = Math.ceil(encoder.encode(serializeImageAsset(asset)).length / 3) * 4;
+    const entryBytes = contentBase64Bytes + path.length + 80;
+    if (
+      current.length > 0 &&
+      (current.length >= IMAGE_ASSET_BATCH_MAX_FILES ||
+        currentBytes + entryBytes > IMAGE_ASSET_BATCH_MAX_REQUEST_BYTES)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 512;
+    }
+    current.push(asset);
+    currentBytes += entryBytes;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
 }
 
 export type ImageSyncFailureKind = 'auth' | 'forbidden' | 'rate-limit' | 'conflict' | 'network' | 'other';
@@ -338,7 +372,7 @@ export function createGitImageAssetStore(
 ): ImageAssetStore {
   const repo = repoInfoFromConfig(config);
   const auth = { provider: config.provider, token: config.token, repo };
-  return {
+  const store: ImageAssetStore = {
     async get(id) {
       const file = await git.getFile({ ...auth, path: imageAssetPath(id) });
       if (!file.exists || !file.content) return null;
@@ -369,6 +403,23 @@ export function createGitImageAssetStore(
       }
     }
   };
+  // GitHub / GitLab 支持多文件一次提交；Gitee 仍逐张走文件 API。
+  if (config.provider !== 'gitee' && typeof git.putFiles === 'function') {
+    const putFiles = git.putFiles.bind(git);
+    store.putMany = async (assets) => {
+      if (assets.length === 0) return;
+      await putFiles({
+        ...auth,
+        message: `sync: 立创主图 ${assets.length} 张`,
+        files: assets.map((asset) => ({
+          path: imageAssetPath(asset.id),
+          contentBase64: utf8ToBase64(serializeImageAsset(asset))
+        })),
+        ...(identity ? { identity } : {})
+      });
+    };
+  }
+  return store;
 }
 
 export function createServerImageAssetStore(serverUrl: string, token: string): ImageAssetStore {

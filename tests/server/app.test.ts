@@ -37,6 +37,8 @@ import type {
   GitGetFileResponse,
   GitGetRepoRequest,
   GitGetRepoResponse,
+  GitPutFilesRequest,
+  GitPutFilesResponse,
   GitPutFileRequest,
   GitPutFileResponse,
   GitRepoInfo,
@@ -250,8 +252,15 @@ function makeFakeGit() {
       commit: 'commit-2'
     })
   );
-  const service: GitService = { verify, createRepo, getRepo, getFile, putFile };
-  return { service, verify, createRepo, getRepo, getFile, putFile };
+  const putFiles = vi.fn(
+    async (request: GitPutFilesRequest): Promise<GitPutFilesResponse> => ({
+      commit: 'commit-batch',
+      created: request.files.map((file) => file.path),
+      existing: []
+    })
+  );
+  const service: GitService = { verify, createRepo, getRepo, getFile, putFile, putFiles };
+  return { service, verify, createRepo, getRepo, getFile, putFile, putFiles };
 }
 
 /* ========================================================================== */
@@ -788,6 +797,51 @@ describe('POST /api/git/* 路由转发', () => {
     });
     expect(res.status).toBe(200);
     expect(fakeGit.putFile).toHaveBeenCalledWith(expect.objectContaining({ identity }));
+  });
+
+  it('POST /api/git/files/put 透传多文件批量请求并返回创建/已存在列表', async () => {
+    const fakeGit = makeFakeGit();
+    const { request } = await startApp({ lcsc: makeFakeLcsc().service, git: fakeGit.service, staticDir: MISSING_STATIC_DIR });
+    const identity = { name: '车间测试电脑', email: 'lanstock+ws-01@lanstock.local' };
+    const files = [
+      { path: 'lanstock-images/a.json', contentBase64: 'e30=' },
+      { path: 'lanstock-images/b.json', contentBase64: 'e30=' }
+    ];
+    const res = await postJson(request, '/api/git/files/put', {
+      provider: 'github',
+      token: 'ghp_route_test_token',
+      repo: REPO,
+      message: 'sync: 立创主图 2 张',
+      files,
+      identity
+    });
+    expect(res.status).toBe(200);
+    expect(fakeGit.putFiles).toHaveBeenCalledWith({
+      provider: 'github',
+      token: 'ghp_route_test_token',
+      repo: REPO,
+      message: 'sync: 立创主图 2 张',
+      files,
+      identity
+    });
+    expect(await res.json()).toEqual({
+      commit: 'commit-batch',
+      created: ['lanstock-images/a.json', 'lanstock-images/b.json'],
+      existing: []
+    });
+  });
+
+  it('POST /api/git/files/put 缺少 files 时返回 400 且不调用服务', async () => {
+    const fakeGit = makeFakeGit();
+    const { request } = await startApp({ lcsc: makeFakeLcsc().service, git: fakeGit.service, staticDir: MISSING_STATIC_DIR });
+    const res = await postJson(request, '/api/git/files/put', {
+      provider: 'github',
+      token: 'ghp_route_test_token',
+      repo: REPO,
+      message: 'sync'
+    });
+    expect(res.status).toBe(400);
+    expect(fakeGit.putFiles).not.toHaveBeenCalled();
   });
 });
 
