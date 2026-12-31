@@ -68,7 +68,7 @@ const importRow = (over: Partial<ParsedInventoryRow> = {}): ParsedInventoryRow =
   ...over
 });
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
 
 class FakeBroadcastChannel {
   static instances: FakeBroadcastChannel[] = [];
@@ -960,7 +960,7 @@ describe('M-5.1 Web 多标签：Web Locks 跨标签互斥', () => {
       request: vi.fn(
         async (name: string, options: { mode: string }, callback: () => Promise<unknown> | unknown) => {
           calls.push({ name, mode: options.mode });
-          if (held) await new Promise<void>((resolve) => waiters.push(resolve));
+          if (held) await new Promise<void>((resolve) => { waiters.push(resolve); });
           held = true;
           try {
             return await callback();

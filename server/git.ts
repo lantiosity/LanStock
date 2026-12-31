@@ -25,6 +25,7 @@ import type {
   GitVerifyResponse
 } from '../shared/contracts';
 import { APP_VERSION } from '../shared/version';
+import { hasControlChars } from '../shared/control-chars';
 
 export const GIT_USER_AGENT = `LanStock/${APP_VERSION}`;
 export const GIT_REQUEST_TIMEOUT_MS = 20_000;
@@ -140,7 +141,7 @@ function requireToken(value: unknown): string {
   if (typeof value !== 'string') throw badRequest('缺少访问令牌 token');
   const token = value.trim();
   if (!token) throw badRequest('缺少访问令牌 token');
-  if (/[\s\u0000-\u001f\u007f]/.test(token)) {
+  if (/\s/.test(token) || hasControlChars(token, { includeDel: true })) {
     throw badRequest('访问令牌 token 格式不正确（请只粘贴令牌本身，不要包含空格、换行或 Bearer 前缀）');
   }
   if (token.length > 4096) throw badRequest('访问令牌 token 过长');
@@ -151,7 +152,7 @@ function validateName(value: unknown, label: string, allowSlash: boolean): strin
   if (typeof value !== 'string' || value.trim() === '') throw badRequest(`缺少${label}`);
   const name = value.trim();
   if (name.length > 255) throw badRequest(`${label}过长`);
-  if (/[\u0000-\u001f\u007f]/.test(name)) throw badRequest(`${label}包含非法字符`);
+  if (hasControlChars(name, { includeDel: true })) throw badRequest(`${label}包含非法字符`);
   if (allowSlash) {
     const segments = name.split('/');
     if (name.startsWith('/') || name.endsWith('/') || segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
@@ -169,7 +170,7 @@ function optionalId(value: unknown, label: string): string | null {
   if (typeof value !== 'string') throw badRequest(`${label} 格式不正确`);
   const id = value.trim();
   if (!id) return null;
-  if (id.length > 300 || /[\u0000-\u001f\u007f]/.test(id)) throw badRequest(`${label} 格式不正确`);
+  if (id.length > 300 || hasControlChars(id, { includeDel: true })) throw badRequest(`${label} 格式不正确`);
   return id;
 }
 
@@ -184,7 +185,7 @@ function validateFilePath(value: unknown): string {
   const normalized = value.trim().replace(/\\/g, '/').replace(/^\/+/, '');
   if (!normalized) throw badRequest('缺少文件路径 path');
   if (normalized.length > 1024) throw badRequest('文件路径 path 过长');
-  if (/[\u0000-\u001f\u007f]/.test(normalized)) throw badRequest('文件路径 path 包含非法字符');
+  if (hasControlChars(normalized, { includeDel: true })) throw badRequest('文件路径 path 包含非法字符');
   const segments = normalized.split('/');
   if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
     throw badRequest('文件路径 path 不合法（不能包含空段、"." 或 ".."）');
@@ -206,8 +207,14 @@ function validateCommitIdentity(value: unknown): GitCommitIdentity | null {
   const name = text(raw.name).trim();
   const email = text(raw.email).trim();
   if (!name) throw badRequest('提交身份缺少名称 name');
-  if (name.length > 80 || /[\u0000-\u001f\u007f]/.test(name)) throw badRequest('提交身份名称 name 格式不正确');
-  if (!email || email.length > 254 || /[\s\u0000-\u001f\u007f]/.test(email) || !/^[^@<>]+@[^@<>]+$/.test(email)) {
+  if (name.length > 80 || hasControlChars(name, { includeDel: true })) throw badRequest('提交身份名称 name 格式不正确');
+  if (
+    !email ||
+    email.length > 254 ||
+    /\s/.test(email) ||
+    hasControlChars(email, { includeDel: true }) ||
+    !/^[^@<>]+@[^@<>]+$/.test(email)
+  ) {
     throw badRequest('提交身份邮箱 email 格式不正确');
   }
   return { name, email };
@@ -237,7 +244,13 @@ function validateRepo(provider: GitProviderId, rawRepo: unknown): RepoRef {
   const owner = validateName(repo.owner, '仓库所有者 repo.owner', provider === 'gitlab');
   const name = validateName(repo.name, '仓库名称 repo.name', false);
   const branch = optionalText(repo.branch, '仓库分支 repo.branch') || GIT_DEFAULT_BRANCHES[provider];
-  if (branch.length > 250 || /[\s\u0000-\u001f\u007f]/.test(branch) || branch.startsWith('/') || branch.endsWith('/')) {
+  if (
+    branch.length > 250 ||
+    /\s/.test(branch) ||
+    hasControlChars(branch, { includeDel: true }) ||
+    branch.startsWith('/') ||
+    branch.endsWith('/')
+  ) {
     throw badRequest('仓库分支 repo.branch 不合法');
   }
   const id = text(repo.id).trim();
@@ -443,7 +456,7 @@ async function callGitApi(
       throw new GitServiceError(502, 'NETWORK', `无法连接 ${name}，请检查网络后重试`);
     }
 
-    let raw = '';
+    let raw: string;
     try {
       raw = await response.text();
     } catch {

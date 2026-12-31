@@ -6,6 +6,7 @@
  * - 远程 Web 或无法读取系统身份时：设备名回退到浏览器平台推断，用户名回退为“我”。
  */
 import type { SystemIdentityResponse } from '@shared/contracts';
+import { replaceControlChars } from '@shared/control-chars';
 
 export type SystemIdentity = {
   deviceName: string;
@@ -24,8 +25,7 @@ const IDENTITY_REQUEST_TIMEOUT_MS = 2500;
 
 export function sanitizeSystemIdentityText(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return '';
-  const cleaned = value
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  const cleaned = replaceControlChars(value, ' ', { includeDel: true })
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned.slice(0, maxLength);

@@ -6,6 +6,7 @@
  * 局域网或公网客户端始终得到 available=false，由前端回退到浏览器可推断的平台名称。
  */
 import os from 'node:os';
+import { replaceControlChars } from '../shared/control-chars';
 
 export interface LocalSystemIdentity {
   deviceName: string;
@@ -20,8 +21,7 @@ export type SystemIdentityRequestLike = {
 /** 清理控制字符、压缩空白并按设置字段上限截断。 */
 export function sanitizeSystemIdentityText(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return '';
-  const cleaned = value
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  const cleaned = replaceControlChars(value, ' ', { includeDel: true })
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned.slice(0, maxLength);
@@ -29,13 +29,13 @@ export function sanitizeSystemIdentityText(value: unknown, maxLength: number): s
 
 /** 读取当前 Node 进程所在设备的名称与系统用户名，无法获取时对应字段为空串。 */
 export function getLocalSystemIdentity(): LocalSystemIdentity {
-  let hostname = '';
+  let hostname: string;
   try {
     hostname = os.hostname();
   } catch {
     hostname = '';
   }
-  let username = '';
+  let username: string;
   try {
     username = os.userInfo().username;
   } catch {
@@ -60,7 +60,7 @@ export function isLoopbackAddress(address: string | undefined): boolean {
 function isLocalHostHeader(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
   const host = hostHeader.trim().toLowerCase();
-  let hostname = '';
+  let hostname: string;
   if (host.startsWith('[')) {
     const end = host.indexOf(']');
     if (end <= 0) return false;

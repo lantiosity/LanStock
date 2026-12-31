@@ -343,7 +343,7 @@ describe('F04 排队等待写锁期间切换团队模式', () => {
       movements: before.movements,
       operations: before.operations
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
     release();
     await blocker;
     await enabling;
@@ -398,7 +398,7 @@ describe('F04 排队等待写锁期间切换团队模式', () => {
     await held;
     const disconnecting = repoA.saveServerStorageConfig(null);
     const reloading = repoB.replaceLocalWithServerData(serverData, config);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
     release();
     await blocker;
     await disconnecting;

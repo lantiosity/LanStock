@@ -129,7 +129,7 @@ describe('立创主图 / 参数补全', () => {
     const lookup = vi.fn(async (code: string): Promise<LcscProduct | null> => {
       active += 1;
       maxActive = Math.max(maxActive, active);
-      await new Promise((resolve) => setTimeout(resolve, 8));
+      await new Promise((resolve) => { setTimeout(resolve, 8); });
       active -= 1;
       if (code === 'C0001') return null;
       if (code === 'C0002') throw new Error('network down');

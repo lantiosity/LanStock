@@ -156,7 +156,7 @@ export function parseOrderMatrix(matrix: Matrix, opts: { fileName?: string } = {
     const orderedRaw = header.columns.qtyOrdered !== undefined ? cell(header.columns.qtyOrdered) : '';
     const qtyShipped = shippedRaw !== '' ? parseQty(shippedRaw) : null;
     const qtyOrdered = orderedRaw !== '' ? parseQty(orderedRaw) : null;
-    let qty: number | null = null;
+    let qty: number;
     if (shippedRaw !== '') {
       // 发货数量列有显式值时必须按它判断：0 表示尚未发货，不能回退到订购数量，否则会把未收到的货当已入库。
       if (qtyShipped === null) {

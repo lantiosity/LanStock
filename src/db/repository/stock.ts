@@ -112,7 +112,7 @@ export async function inboundInTransaction(core: RepositoryCore,
 
       let item: Item;
       let created = false;
-      let metadataChanged = false;
+      let metadataChanged: boolean;
       let stockBefore = 0;
 
       if (existing) {

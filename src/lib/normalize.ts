@@ -51,7 +51,7 @@ export function normHeader(value: unknown): string {
   return String(value ?? '')
     .replace(/^\uFEFF/, '')
     .toLowerCase()
-    .replace(/[\s_\-—–:：/\\()（）\[\]【】{}<>《》.,，。;；'"“”‘’#]/g, '')
+    .replace(/[\s_\-—–:：/\\()（）\u005B\u005D【】{}<>《》.,，。;；'"“”‘’#]/g, '')
     .trim();
 }
 

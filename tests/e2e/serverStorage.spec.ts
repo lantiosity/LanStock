@@ -70,7 +70,7 @@ async function waitForServer(url: string): Promise<void> {
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
   }
   throw new Error(`团队服务器未就绪：${lastError}`);
 }
@@ -136,8 +136,8 @@ test.describe('团队服务器集中存储', () => {
       if (running.exitCode === null) {
         running.kill();
         await Promise.race([
-          new Promise<void>((resolve) => running.once('exit', () => resolve())),
-          new Promise<void>((resolve) => setTimeout(resolve, 3000))
+          new Promise<void>((resolve) => { running.once('exit', () => resolve()); }),
+          new Promise<void>((resolve) => { setTimeout(resolve, 3000); })
         ]);
       }
     }

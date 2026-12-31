@@ -54,7 +54,7 @@ async function sleepInterruptible(ms: number, shouldStop: () => boolean): Promis
     if (shouldStop()) return;
     const remaining = end - Date.now();
     if (remaining <= 0) return;
-    await new Promise((resolve) => setTimeout(resolve, Math.min(100, remaining)));
+    await new Promise((resolve) => { setTimeout(resolve, Math.min(100, remaining)); });
   }
 }
 
@@ -324,7 +324,7 @@ export function ImageSyncHost() {
     const cancelIdle = scheduleIdle(() => {
       void gateRef.current(async () => {
         if (shouldStop()) return;
-        let nextWakeAt: number | null = null;
+        let nextWakeAt: number | null;
         try {
           nextWakeAt = await runPass();
         } catch {

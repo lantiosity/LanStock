@@ -12,6 +12,7 @@ import zlib from 'node:zlib';
 import yauzl from 'yauzl';
 import { extract as tarExtract } from 'tar-stream';
 import type { AppUpdateAsset, AppUpdateSource, AppUpdateStatus } from '../shared/contracts';
+import { hasControlChars, replaceControlChars } from '../shared/control-chars';
 import { UPDATE_GITHUB_MIRROR_PREFIXES, getUpdateAssetSources, probeUpdateSources } from '../shared/update';
 import type { UpdateAdapter, UpdateController, UpdateProgressCallback } from '../server/update';
 
@@ -459,7 +460,7 @@ function extractTarStream(tarStream: Readable, destDir: string, onAbort: () => v
         rawName.startsWith('/') ||
         /[A-Za-z]:/.test(rawName) ||
         rawName.includes(':') ||
-        /[\u0000-\u001f]/.test(rawName) ||
+        hasControlChars(rawName) ||
         segments.some((segment) => segment === '..' || (segment !== '' && segment !== '.' && /[. ]$/.test(segment))) ||
         !isInsideDir(root, target)
       ) {
@@ -498,7 +499,7 @@ function extractTarStream(tarStream: Readable, destDir: string, onAbort: () => v
             return pipeline(stream, writer).then(async () => {
               if (settled) return;
               if (!writer.closed) {
-                await new Promise<void>((resolveClosed) => writer.once('close', () => resolveClosed()));
+                await new Promise<void>((resolveClosed) => { writer.once('close', () => resolveClosed()); });
               }
               if (mode > 0) {
                 try {
@@ -594,7 +595,7 @@ export async function extractTarXzArchive(archivePath: string, destDir: string, 
           } catch {
             // 忽略终止异常
           }
-          await Promise.race([closed, new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 1500))]);
+          await Promise.race([closed, new Promise<void>((resolveDelay) => { setTimeout(resolveDelay, 1500); })]);
         }
         child.stdout?.destroy();
         await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
@@ -783,7 +784,7 @@ function validateSevenZipEntries(entries: SevenZipListEntry[], destRoot: string)
       if (segment === '' || segment === '.') continue;
       if (segment === '..') throw new Error(ARCHIVE_UNSAFE_PATH_MESSAGE);
       // Windows 会忽略尾随的点与空格，`.. `、`...` 等等价于 `..`，一律拒绝。
-      if (/[. ]$/.test(segment) || /[\u0000-\u001f]/.test(segment)) {
+      if (/[. ]$/.test(segment) || hasControlChars(segment)) {
         throw new Error(ARCHIVE_UNSAFE_PATH_MESSAGE);
       }
     }
@@ -986,8 +987,7 @@ export function installErrorLogPath(userDataDir: string): string {
 
 /** 写入上次安装失败日志：只保留单行简明原因并限制长度，避免记录任何敏感数据。 */
 export async function writeInstallErrorLog(userDataDir: string, message: string): Promise<void> {
-  const clean = String(message ?? '')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
+  const clean = replaceControlChars(String(message ?? ''), ' ', { preserve: '\t\n\r' })
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, INSTALL_ERROR_MAX_CHARS);
@@ -1016,9 +1016,7 @@ export async function consumeInstallErrorLog(
   } catch {
     // 删除失败不阻塞启动提示；下次启动会再次尝试。
   }
-  const clean = raw
-    .replace(/^\uFEFF/, '')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ')
+  const clean = replaceControlChars(raw.replace(/^\uFEFF/, ''), ' ', { preserve: '\t\n\r' })
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, Math.max(1, Math.trunc(maxChars)));
@@ -1379,7 +1377,7 @@ export function createDesktopUpdateAdapter(options: DesktopUpdateAdapterOptions)
         // OTA 包根目录即 resources/app，只替换应用资源，不触碰 Electron 运行时。
         const stagedAppDir = path.join(extractDir, 'resources', 'app');
         await verifyExtractedAppVersion(extractDir, release.version);
-        let hasMain = false;
+        let hasMain: boolean;
         try {
           hasMain = (await fsp.stat(path.join(stagedAppDir, 'main.cjs'))).isFile();
         } catch {
@@ -1458,7 +1456,7 @@ export function createDesktopUpdateAdapter(options: DesktopUpdateAdapterOptions)
         spawnError = error;
       });
       // 等待异步 spawn 的错误事件，避免在更新程序未能启动时提前退出应用。
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      await new Promise((resolve) => { setTimeout(resolve, 120); });
       if (spawnError) throw new Error('无法启动更新重启程序，请检查系统权限后重试');
       child.unref();
       setTimeout(() => options.quit?.(), 150);

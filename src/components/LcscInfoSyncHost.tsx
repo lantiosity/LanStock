@@ -50,7 +50,7 @@ function scheduleIdle(callback: () => void, delayMs: number): () => void {
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
 /** 导入后价格补全任务失败/被抢占后的重试间隔。 */

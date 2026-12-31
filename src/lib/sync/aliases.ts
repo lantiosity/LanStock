@@ -1,3 +1,5 @@
+import { hasControlChars } from '@shared/control-chars';
+
 /**
  * 物料归并后的历史 ID → 当前主条目 ID 映射。
  * 映射随同步快照与完整备份保存，旧标签和旧设备快照都能据此定位到主条目。
@@ -12,7 +14,7 @@ function validAliasId(value: unknown): value is string {
     typeof value === 'string' &&
     value.length > 0 &&
     value.length <= MAX_ALIAS_ID_LENGTH &&
-    !/[\u0000-\u001f\u007f]/.test(value)
+    !hasControlChars(value, { includeDel: true })
   );
 }
 

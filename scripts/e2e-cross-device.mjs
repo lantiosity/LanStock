@@ -230,12 +230,12 @@ async function connectAndroidWebView() {
       const pid = adb(['shell', 'pidof', E2E_PACKAGE]);
       adb(['forward', '--remove-all']);
       adb(['forward', 'tcp:9222', `localabstract:webview_devtools_remote_${pid}`]);
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise((resolve) => { setTimeout(resolve, 600); });
       const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
       const pages = browser.contexts().flatMap((ctx) => ctx.pages());
       let page = pages.find((candidate) => candidate.url().includes('localhost'));
       if (!page) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        await new Promise((resolve) => { setTimeout(resolve, 1000); });
         const again = browser.contexts().flatMap((ctx) => ctx.pages());
         page = again.find((candidate) => candidate.url().includes('localhost'));
       }
@@ -247,7 +247,7 @@ async function connectAndroidWebView() {
     } catch (error) {
       if (attempt === 1) throw error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await new Promise((resolve) => { setTimeout(resolve, 1500); });
   }
   throw new Error('无法连接 Android WebView DevTools');
 }
@@ -256,7 +256,7 @@ async function launchAndroid() {
   adb(['shell', 'am', 'force-stop', E2E_PACKAGE]);
   adb(['shell', 'monkey', '-p', E2E_PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1']);
   for (let i = 0; i < 40; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await new Promise((resolve) => { setTimeout(resolve, 700); });
     const pid = spawnSync(ADB, ['shell', 'pidof', E2E_PACKAGE], { encoding: 'utf8' }).stdout.trim();
     const unix = spawnSync(ADB, ['shell', 'cat', '/proc/net/unix'], { encoding: 'utf8' }).stdout;
     if (pid && unix.includes(`webview_devtools_remote_${pid}`)) break;
@@ -282,7 +282,7 @@ async function launchAndroid() {
         }
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await new Promise((resolve) => { setTimeout(resolve, 800); });
   }
   await expect(session.page.locator('h1').first()).toBeVisible({ timeout: 60_000 });
   return session;
@@ -494,7 +494,7 @@ async function main() {
       await pageB.locator('.inventory-filters .filter-search input').fill('');
       await androidSession.browser.close().catch(() => {});
       adb(['shell', 'am', 'force-stop', E2E_PACKAGE]);
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await new Promise((resolve) => { setTimeout(resolve, 1200); });
       androidSession = await launchAndroid();
       pageB = androidSession.page;
       await pageB.waitForFunction(() => document.querySelector('.workspace-count')?.textContent === '15', null, {

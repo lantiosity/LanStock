@@ -635,7 +635,7 @@ describe('主图同步失败分类、退避与批量串行', () => {
       active += 1;
       maxActive = Math.max(maxActive, active);
       events.push(`start:${name}`);
-      await new Promise((resolve) => setTimeout(resolve, ms));
+      await new Promise((resolve) => { setTimeout(resolve, ms); });
       events.push(`end:${name}`);
       active -= 1;
       if (fail) throw new Error(`${name} failed`);

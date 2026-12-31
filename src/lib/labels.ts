@@ -187,7 +187,7 @@ function requestPreviewPrint(printable: Window): void {
  * - `autoPrint` 时在文档加载完成后（已 complete 则延后到下一个任务）自动调用 `focus()` + `print()`。
  */
 function bindLabelPreviewWindow(printable: Window, autoPrint: boolean): void {
-  let doc: Document | null = null;
+  let doc: Document | null;
   try {
     doc = printable.document ?? null;
   } catch {

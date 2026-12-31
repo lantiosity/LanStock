@@ -228,8 +228,8 @@ export async function lookupLcscEnrichmentProduct(target: {
     try {
       const detail = await lookupLcscDetail(code);
       if (detail) return detail;
-    } catch (err) {
-      lastError = err;
+    } catch {
+      // 详情接口失败后由搜索接口兜底；搜索无论返回还是抛错都不会再使用详情错误。
     }
     try {
       return await lookupLcsc(code);
@@ -467,7 +467,7 @@ export async function lookupLcscPrices(
   const concurrency = Math.min(8, Math.max(1, Math.floor(options.concurrency ?? 4)));
   const cooldownMs = Math.max(0, options.cooldownMs ?? 55_000);
   const maxBlockedRounds = Math.max(1, Math.floor(options.maxBlockedRounds ?? 8));
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
   const now = options.now ?? Date.now;
   let nextIndex = 0;
   let done = 0;

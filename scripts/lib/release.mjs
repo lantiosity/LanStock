@@ -271,7 +271,7 @@ function buildVersionReadme(manifest) {
 
 async function listVersionManifests() {
   const manifests = [];
-  let entries = [];
+  let entries;
   try {
     entries = await fsp.readdir(RELEASE_ROOT, { withFileTypes: true });
   } catch {

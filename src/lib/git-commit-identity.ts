@@ -1,4 +1,5 @@
 import type { GitCommitIdentity } from '@shared/contracts';
+import { replaceControlChars } from '@shared/control-chars';
 import type { DeviceInfo } from '@/types';
 
 /**
@@ -9,7 +10,7 @@ import type { DeviceInfo } from '@/types';
  */
 export function gitCommitIdentityForDevice(device: Pick<DeviceInfo, 'id' | 'name'>): GitCommitIdentity {
   const rawName = typeof device.name === 'string' ? device.name : '';
-  const normalized = rawName.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normalized = replaceControlChars(rawName, ' ', { includeDel: true }).replace(/\s+/g, ' ').trim();
   const name = normalized.slice(0, 80) || 'LanStock 设备';
   const safeId = (typeof device.id === 'string' ? device.id : '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 64);
   const email = `lanstock+${safeId || 'device'}@lanstock.local`;

@@ -83,13 +83,13 @@ export default tseslint.config(
     }
   },
   {
-    // 以下规则在现有代码中已有大量与本次改动无关的历史写法，先关闭以保持门禁可通过，
-    // 待后续统一清理后再逐步提升为 error；preserve-caught-error 已全部修复并以 error 强制。
+    // 四条历史豁免规则（no-useless-escape、no-control-regex、no-useless-assignment、
+    // no-promise-executor-return）已完成全仓清理并显式恢复为 error；高价值缺陷规则继续保持 error。
     rules: {
-      'no-useless-escape': 'off',
-      'no-control-regex': 'off',
-      'no-useless-assignment': 'off',
-      'no-promise-executor-return': 'off',
+      'no-useless-escape': 'error',
+      'no-control-regex': 'error',
+      'no-useless-assignment': 'error',
+      'no-promise-executor-return': 'error',
       'preserve-caught-error': 'error',
       'no-unsafe-finally': 'error'
     }

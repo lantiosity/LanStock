@@ -1,4 +1,5 @@
 import type { QrParsed } from '@/types';
+import { stripControlChars } from '@shared/control-chars';
 import { extractLcscCode, normCode, normMpn, parseQty } from '../normalize';
 
 /**
@@ -9,9 +10,7 @@ import { extractLcscCode, normCode, normMpn, parseQty } from '../normalize';
  * 4. 立创商品链接、纯 C 编号
  */
 export function parseQrPayload(input: string): QrParsed {
-  const raw = String(input ?? '')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
-    .trim();
+  const raw = stripControlChars(String(input ?? ''), { preserve: '\t\n\r' }).trim();
   if (!raw) return { kind: 'unknown', raw, hint: '二维码内容为空' };
 
   // 1) LanStock 物料标签
@@ -181,7 +180,7 @@ export function extractPlainMpn(raw: string): string {
   if (/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:\/.*)?$/.test(text)) return '';
   if (text.includes('.') && text.includes('/')) return '';
   if (/^localhost[:/]/i.test(text)) return '';
-  if (/[{}\[\]:;,=?"'<>\\|]/.test(text)) return '';
+  if (/[{}\u005B\u005D:;,=?"'<>\\|]/.test(text)) return '';
   if (!/^[A-Za-z0-9][A-Za-z0-9._+\-#/()]*$/.test(text)) return '';
   if (!/[A-Za-z]/.test(text) || !/\d/.test(text)) return '';
   return normMpn(text);

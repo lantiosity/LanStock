@@ -96,7 +96,7 @@ function release(over: Record<string, unknown> = {}): AppUpdateRelease {
 }
 
 async function tick(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
 }
 
 function expectedMirrorSources(officialUrl: string): AppUpdateSource[] {
@@ -1140,7 +1140,7 @@ describe('下载源测速', () => {
       }
       // 拉开快慢源差距，避免并行测试负载下 5ms / 30ms 的调度抖动导致排序翻转。
       const delay = url.includes('fast') ? 5 : 80;
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await new Promise((resolve) => { setTimeout(resolve, delay); });
       return new Response(new Uint8Array(1024), { status: 206 });
     });
     const ordered = await probeUpdateSources(sources, fetchImpl, {
@@ -1172,7 +1172,7 @@ describe('下载源测速', () => {
       const headers = new Headers(init?.headers);
       calls.push({ method: init?.method, range: headers.get('range') ?? undefined });
       // HEAD 测速断言同样需要稳定的快慢差距，避免 CI 并行负载导致 5ms / 20ms 翻转。
-      await new Promise((resolve) => setTimeout(resolve, url.includes('fast') ? 5 : 100));
+      await new Promise((resolve) => { setTimeout(resolve, url.includes('fast') ? 5 : 100); });
       return new Response(null, { status: 200, headers: { 'content-length': '11854601' } });
     });
     const ordered = await probeUpdateSources(sources, fetchImpl, {

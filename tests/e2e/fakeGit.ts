@@ -39,7 +39,7 @@ export function createFakeGitRemote() {
   async function handle(route: Route): Promise<void> {
     const request = route.request();
     const url = new URL(request.url());
-    let body: Record<string, unknown> = {};
+    let body: Record<string, unknown>;
     try {
       body = (request.postDataJSON() as Record<string, unknown>) ?? {};
     } catch {

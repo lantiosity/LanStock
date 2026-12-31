@@ -86,12 +86,21 @@ export function toInventoryExportRecords(items: Item[]): InventoryExportRecord[]
  * 或以制表 / 回车 / 换行开头时，前置一个单引号，避免 Excel / WPS 等把用户数据当作公式执行。
  * 只处理字符串，数值类型原样保留（负数数量、金额等不会被误转义成文本）。
  */
-const CSV_FORMULA_PREFIX = /^[\s\u0000-\u001f]*[=+\-@]/;
 const CSV_CONTROL_PREFIX = /^[\t\r\n]/;
+
+/** 跳过前导空白/控制字符后判断首个有效字符是否为公式触发符，避免在正则中内嵌控制字符范围。 */
+function hasCsvFormulaPrefix(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (char.charCodeAt(0) <= 0x1f || /\s/.test(char)) continue;
+    return char === '=' || char === '+' || char === '-' || char === '@';
+  }
+  return false;
+}
 
 function sanitizeCsvCell(value: unknown): unknown {
   if (typeof value !== 'string' || value === '') return value;
-  if (CSV_FORMULA_PREFIX.test(value) || CSV_CONTROL_PREFIX.test(value)) return `'${value}`;
+  if (hasCsvFormulaPrefix(value) || CSV_CONTROL_PREFIX.test(value)) return `'${value}`;
   return value;
 }
 
@@ -329,7 +338,7 @@ const TEMPLATE_HEADERS: Record<TemplateKind, string[]> = {
 };
 
 export function downloadTemplateCsv(kind: TemplateKind): void {
-  let rows: Array<Array<string | number>> = [];
+  let rows: Array<Array<string | number>>;
   if (kind === 'inventory') {
     rows = [
       ['', 'SAMPLE-RES-10K', '示例品牌', '0603', '电阻', '10kΩ 1% 0.1W 示例行，请替换为真实数据', 500, 0.012, 'A-01', '', 100, '手动录入', 5000, '', '', '库位可按实际修改'],

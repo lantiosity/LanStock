@@ -318,7 +318,7 @@ async function main() {
   const originalManifest = await fsp.readFile(MANIFEST, 'utf8');
   // 联调构建可能覆盖 .env.android.local；若原本存在（例如用户配置了 OAuth Client ID），结束后恢复原内容。
   const originalEnvLocal = isE2e && fs.existsSync(ENV_LOCAL) ? await fsp.readFile(ENV_LOCAL, 'utf8') : null;
-  let restoreFailure = null;
+  let restoreFailure;
   try {
     if (isE2e) {
       const config = JSON.parse(originalConfig);

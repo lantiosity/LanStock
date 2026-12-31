@@ -182,7 +182,7 @@ export function createFakeGitServer(options = {}) {
     },
     async close() {
       server.closeAllConnections?.();
-      await new Promise((resolve) => server.close(() => resolve()));
+      await new Promise((resolve) => { server.close(() => resolve()); });
     }
   };
 }

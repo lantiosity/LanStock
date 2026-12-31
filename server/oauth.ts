@@ -179,7 +179,7 @@ async function callOAuthEndpoint(
       if (controller.signal.aborted) throw timeoutError(provider);
       throw new GitServiceError(502, 'NETWORK', `无法连接 ${config.name} 授权服务，请检查网络后重试`);
     }
-    let raw = '';
+    let raw: string;
     try {
       raw = await response.text();
     } catch {

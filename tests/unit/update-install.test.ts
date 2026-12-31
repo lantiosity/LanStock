@@ -425,7 +425,7 @@ describe('桌面更新多源下载', () => {
       if (range) {
         // 拉开各来源的模拟延迟，避免并行构建占满 CPU 时探测结果因 250ms 宽限期抖动而偶发乱序。
         const delay = url.includes('gh-proxy.org') ? 400 : url.includes('gh-proxy.com') ? 100 : 5;
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        await new Promise((resolve) => { setTimeout(resolve, delay); });
         return new Response(new Uint8Array(body), { status: 206 });
       }
       if (url === githubUrl) return new Response('server error', { status: 500 });
@@ -456,8 +456,8 @@ describe('桌面更新多源下载', () => {
       calls.push({ url, range });
       if (range) {
         // 拉开快 / 慢来源的模拟延迟，避免并行测试占满 CPU 时探测排序偶发翻转。
-        if (url === mirrorUrl) await new Promise((resolve) => setTimeout(resolve, 5));
-        else await new Promise((resolve) => setTimeout(resolve, url === githubUrl ? 80 : 160));
+        if (url === mirrorUrl) await new Promise((resolve) => { setTimeout(resolve, 5); });
+        else await new Promise((resolve) => { setTimeout(resolve, url === githubUrl ? 80 : 160); });
         return new Response(new Uint8Array(body), { status: 206 });
       }
       if (url === mirrorUrl) return new Response(new Uint8Array(corrupt), { status: 200 });
@@ -707,7 +707,7 @@ describe('桌面更新适配器', () => {
     expect(script).toContain(`TARGET='${targetDir}'`);
     expect(script).toContain(`STAGED='${path.join(userDataDir, 'updates', '9.9.9', 'extracted', 'LanStock-linux-x64')}'`);
     expect(unref).toHaveBeenCalledTimes(1);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
     expect(quit).toHaveBeenCalledTimes(1);
   });
 
@@ -1112,7 +1112,7 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     expect(script).toContain('nohup "./$EXE"');
     expect(script).not.toContain('APP="$TARGET/resources/app"');
     expect(unref).toHaveBeenCalledTimes(1);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
     expect(quit).toHaveBeenCalledTimes(1);
   });
 
@@ -1257,7 +1257,7 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     expect((await fsp.readdir(path.join(targetDir, 'resources'))).filter((name) => name.includes('.lanstock-update-probe-'))).toEqual([]);
     expect(script).toContain(`LOG=${shQuote(installErrorLogPath(userDataDir))}`);
     expect(unref).toHaveBeenCalledTimes(1);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
     expect(quit).toHaveBeenCalledTimes(1);
   });
 
@@ -1403,7 +1403,7 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
       expect(script).toContain('Start-Process -FilePath $exe');
       expect(script).not.toContain('Join-Path $resources');
       expect(unref).toHaveBeenCalledTimes(1);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => { setTimeout(resolve, 200); });
       expect(quit).toHaveBeenCalledTimes(1);
     }
   });
@@ -1448,7 +1448,7 @@ describe('Windows OTA 脚本真实执行', () => {
     expect(await fsp.readFile(path.join(resourcesDir, 'keep.txt'), 'utf8')).toBe('keep');
     expect(fs.existsSync(path.join(targetDir, 'LanStock.exe'))).toBe(true);
     // 等待 Start-Process 启动的 dummy where.exe 退出，避免清理临时目录时文件被占用。
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => { setTimeout(resolve, 400); });
   });
 
   it.skipIf(process.platform !== 'win32')('替换失败时回滚原 resources/app', async () => {
@@ -1515,7 +1515,7 @@ describe('Windows 完整包脚本真实执行', () => {
     expect(fs.existsSync(stagedDir)).toBe(false);
     expect(fs.existsSync(backupDir)).toBe(false);
     expect(fs.existsSync(logFile)).toBe(false);
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => { setTimeout(resolve, 400); });
   });
 
   it.skipIf(process.platform !== 'win32')('staged 复制失败时移除残缺目标、恢复备份并写入失败日志', async () => {

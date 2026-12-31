@@ -343,7 +343,7 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
           );
         },
         async install() {
-          let granted = false;
+          let granted: boolean;
           try {
             granted = Boolean((await updatePlugin.getInstallPermission())?.granted);
           } catch {

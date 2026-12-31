@@ -58,7 +58,7 @@ async function mockLcscProduct(
   await page.route(
     /\/api\/lcsc\/(product|detail|item|price)\//,
     async (route) => {
-      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (delayMs > 0) await new Promise((resolve) => { setTimeout(resolve, delayMs); });
       const pathname = new URL(route.request().url()).pathname;
       if (pathname.startsWith('/api/lcsc/item/')) {
         return fulfillJson(route, { item: detailProduct });
@@ -482,7 +482,7 @@ test.describe('立创主图、参数补全与图标偏好', () => {
             body: JSON.stringify({ error: { code: 'LCSC_UPSTREAM', message: '立创商城暂时不可用' } })
           });
         }
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await new Promise((resolve) => { setTimeout(resolve, 250); });
         return fulfillJson(route, { item: byCode[code] ?? null });
       }
       if (pathname.startsWith('/api/lcsc/product/')) {
@@ -617,7 +617,7 @@ test.describe('立创主图、参数补全与图标偏好', () => {
           });
         }
         activeDetailCalls.push(code);
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+        await new Promise((resolve) => { setTimeout(resolve, 2000); });
         return fulfillJson(route, { item: byCode[code] ?? null });
       }
       if (pathname.startsWith('/api/lcsc/product/')) {

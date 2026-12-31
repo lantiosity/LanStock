@@ -480,7 +480,7 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
       if (code === 'C8734') {
         throw Object.assign(new Error('立创商城返回异常响应（HTTP 418）'), { status: 418 });
       }
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      await new Promise((resolve) => { setTimeout(resolve, 25); });
       return makeProduct();
     });
     const result = await enrichInventoryLcscInfo({
@@ -493,7 +493,7 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
       priceConcurrency: 2,
       priceCooldownMs: 60_000,
       priceSleep: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await new Promise((resolve) => { setTimeout(resolve, 5); });
       },
       priceNow: () => 1000,
       onProgress: (item) => {

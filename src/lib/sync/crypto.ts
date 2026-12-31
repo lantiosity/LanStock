@@ -1,4 +1,5 @@
 import type { SyncData, SyncEnvelope } from '@/types';
+import { hasControlChars } from '@shared/control-chars';
 
 export const PBKDF2_ITERATIONS = 310_000;
 export const SYNC_KDF_MIN_ITERATIONS = 100_000;
@@ -297,7 +298,7 @@ function isSafeLww(value: unknown): value is string {
     typeof value === 'string' &&
     value.length > 0 &&
     value.length <= MAX_LWW_LENGTH &&
-    !/[\u0000-\u001f\u007f]/.test(value)
+    !hasControlChars(value, { includeDel: true })
   );
 }
 

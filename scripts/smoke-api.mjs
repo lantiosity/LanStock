@@ -58,7 +58,7 @@ function check(condition, message) {
 
 async function getJson(pathname) {
   const res = await fetch(baseUrl + pathname, { headers: { Accept: 'application/json' }, redirect: 'manual' });
-  let body = null;
+  let body;
   try {
     body = await res.json();
   } catch {

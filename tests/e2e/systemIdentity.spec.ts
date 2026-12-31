@@ -1,16 +1,16 @@
 import os from 'node:os';
 import { expect, test } from '@playwright/test';
+import { replaceControlChars } from '../../shared/control-chars';
 
 function clean(value: string, maxLength: number): string {
-  return value
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  return replaceControlChars(value, ' ', { includeDel: true })
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLength);
 }
 
 function expectedLocalIdentity() {
-  let username = '';
+  let username: string;
   try {
     username = os.userInfo().username;
   } catch {

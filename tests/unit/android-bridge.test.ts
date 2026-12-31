@@ -457,7 +457,7 @@ describe('Android 原生 API 桥接：应用自动更新', () => {
         if ((options.method ?? 'GET').toUpperCase() !== 'HEAD') {
           throw new Error(`完整下载应由原生插件执行，而不是 JS fetch：${options.url}`);
         }
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await new Promise((resolve) => { setTimeout(resolve, 5); });
         return nativeResponse(200, '', {
           'content-type': 'application/octet-stream',
           'content-length': '11854601'

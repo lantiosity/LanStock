@@ -8,7 +8,7 @@ test.describe('PWA 离线能力', () => {
       if (!('serviceWorker' in navigator)) return { supported: false, active: false, controller: false };
       const registration = await navigator.serviceWorker.ready;
       // 等待 clientsClaim 完成接管
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => { setTimeout(resolve, 900); });
       return {
         supported: true,
         active: Boolean(registration.active),

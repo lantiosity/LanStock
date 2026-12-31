@@ -300,7 +300,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   const staticDir = path.resolve(options.staticDir ?? path.resolve(process.cwd(), DEFAULT_STATIC_DIR));
   const indexHtmlPath = path.join(staticDir, 'index.html');
-  let hasIndexHtml = false;
+  let hasIndexHtml: boolean;
   try {
     hasIndexHtml = fs.statSync(indexHtmlPath).isFile();
   } catch {
