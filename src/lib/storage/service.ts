@@ -31,6 +31,8 @@ export type ServerExecutionOptions = {
   beforeCommit?: () => Promise<void> | void;
   /** 测试或多标签页模拟时可注入独立仓储实例；默认使用全局 repo。 */
   repo?: ServerStorageRepository;
+  /** 首次连接：先只预览并上传合并快照，不写入共享本地库。 */
+  deferApply?: boolean;
 };
 
 export type ServerSyncOutcome =
@@ -95,13 +97,15 @@ export async function assertServerStorageActive(
 function serverDeps(
   target: ServerStorageRepository,
   config: Pick<ServerStorageConfig, 'serverUrl' | 'token'>,
-  beforeCommit?: () => Promise<void> | void
+  beforeCommit?: () => Promise<void> | void,
+  deferApply = false
 ) {
   return {
     transport: createServerStorageTransport(config.serverUrl, config.token),
     withLock: <T,>(fn: () => Promise<T>) => target.runExclusive(fn),
     loadLocal: () => target.loadSyncData(),
     applyMerged: (data: SyncData) => target.applyMergedUnlocked(data),
+    ...(deferApply ? { deferApply: true } : {}),
     ...(beforeCommit ? { assertSessionActive: beforeCommit } : {})
   };
 }
@@ -116,7 +120,10 @@ export async function executeServerSync(
   try {
     const guard = options.beforeCommit ?? (() => assertServerStorageActive(config, target));
     const device = await target.getDeviceInfo();
-    const result = await runServerSync({ ...serverDeps(target, config, guard), device });
+    const result = await runServerSync({
+      ...serverDeps(target, config, guard, options.deferApply === true),
+      device
+    });
     return { ok: true, ...result };
   } catch (err) {
     return {

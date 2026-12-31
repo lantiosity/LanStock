@@ -9,7 +9,7 @@ import {
   type ReactNode
 } from 'react';
 import type { ServerStorageConfig } from '@/types';
-import type { MergeStats } from '@/lib/sync/merge';
+import { mergeSyncData, type MergeStats } from '@/lib/sync/merge';
 import { repo } from '@/db/repository';
 import { computeDataSignature } from '@/lib/sync/signature';
 import {
@@ -394,6 +394,8 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
           const outcome = await executeServerSync(
             { serverUrl: baseUrl, token },
             {
+              // 首次连接先只上传合并结果，不把远端库存写入共享本地库；避免另一个目标在此期间读走。
+              deferApply: true,
               beforeCommit: async () => {
                 if (!epochCurrent()) throw new ServerSyncAbortedError(ABORTED_RESULT);
                 await assertTeamServerConnectAllowed(repo);
@@ -421,7 +423,13 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
               lastError: '',
               lastRevision: outcome.revision
             };
-            await repo.saveServerStorageConfig(saved);
+            // 在共享目标互斥锁内完成“合并当前本地最新数据 + 写入团队配置”的同一事务：
+            // 若上传等待期间本机有新写入，重新合并保留；冲突时根本不改动共享本地库存或配置。
+            await repo.runExclusive(async () => {
+              const localNow = await repo.loadSyncData();
+              const mergedNow = mergeSyncData(localNow, outcome.merged).merged;
+              await repo.applyMergedUnlocked({ ...mergedNow, generatedAt: outcome.at }, saved);
+            });
             configRef.current = saved;
             return { kind: 'saved' as const, saved };
           });

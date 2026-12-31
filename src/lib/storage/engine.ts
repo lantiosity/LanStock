@@ -19,6 +19,11 @@ export type ServerSyncDeps = {
   device: DeviceInfo;
   now?: () => Date;
   /**
+   * 首次连接使用：只在内存中计算并上传合并快照，不写入共享本地库；
+   * 调用方在目标互斥锁内确认没有其他目标后再原子提交本地数据与团队配置。
+   */
+  deferApply?: boolean;
+  /**
    * 提交前确认当前会话仍然有效（仍启用团队服务器且连接标识一致）。
    * 旧任务在退出/切换团队模式后必须被拒绝，不得继续上传或替换本地数据。
    */
@@ -176,7 +181,7 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
       const local = touchDevice(await deps.loadLocal(), deps.device, nowIso);
       const result = remoteData ? mergeSyncData(local, remoteData) : { merged: local, stats: emptyMergeStats() };
       const merged: SyncData = { ...result.merged, generatedAt: nowIso };
-      await deps.applyMerged(merged);
+      if (!deps.deferApply) await deps.applyMerged(merged);
       return { merged, stats: result.stats, nowIso };
     });
     totalStats = addStats(totalStats, step.stats);
@@ -189,7 +194,8 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
       await assertActive();
       // 提交等待期间本机可能又有新增数据；与已上传快照对比，保留 pending 供界面层继续推送。
       const latestLocal = await deps.withLock(() => deps.loadLocal());
-      const pending = syncDataContentSignature(latestLocal) !== syncDataContentSignature(step.merged);
+      const pending =
+        !deps.deferApply && syncDataContentSignature(latestLocal) !== syncDataContentSignature(step.merged);
       return {
         merged: step.merged,
         stats: totalStats,
