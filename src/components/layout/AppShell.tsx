@@ -34,10 +34,7 @@ export function AppShell() {
     historyIndex,
     direction: 'forward'
   });
-  if (
-    routeTransitionRef.current.key !== location.key ||
-    routeTransitionRef.current.pathname !== location.pathname
-  ) {
+  if (routeTransitionRef.current.pathname !== location.pathname) {
     const direction = resolveRouteDirection({
       navigationType: navigationType as RouteNavigationType,
       previousPathname: routeTransitionRef.current.pathname,
@@ -50,6 +47,17 @@ export function AppShell() {
       pathname: location.pathname,
       historyIndex,
       direction
+    };
+  } else if (
+    routeTransitionRef.current.key !== location.key ||
+    routeTransitionRef.current.historyIndex !== historyIndex
+  ) {
+    // 同一 pathname 下仅筛选/抽屉等查询参数变化：保留进入方向与动画类名，
+    // 只同步历史位置信息供后续真正页面切换判定方向，避免整页入场动画重播。
+    routeTransitionRef.current = {
+      ...routeTransitionRef.current,
+      key: location.key,
+      historyIndex
     };
   }
   const transitionDirection = routeTransitionRef.current.direction;

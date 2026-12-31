@@ -93,6 +93,52 @@ test.describe('页面切换动画', () => {
     expect(style.animationName).toBe('androidPageEnterForward');
     expect(durationInMs(style.animationDuration)).toBeLessThanOrEqual(250);
   });
+
+  test('后退到库存页后更改筛选查询参数不会重新播放整页进入动画', async ({ page }) => {
+    await page.goto('/inventory');
+    await expect(page.getByRole('heading', { level: 1, name: '库存管理' })).toBeVisible();
+    await page.locator('.nav-item', { hasText: '设置' }).click();
+    await expect(page).toHaveURL(/\/settings$/);
+    await expect(page.locator('.page-transition')).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/inventory$/);
+    await expect(page.getByRole('heading', { level: 1, name: '库存管理' })).toBeVisible();
+    const back = await pageTransitionStyle(page);
+    expect(back.direction).toBe('back');
+    expect(back.animationName).toBe('pageEnterBack');
+
+    // 等后退进入动画结束后监听后续 animationstart，确保同路径查询变化不会重新触发。
+    await page.waitForTimeout(500);
+    await page.evaluate(() => {
+      const target = window as Window & { __pageTransitionAnimationStarts?: string[] };
+      target.__pageTransitionAnimationStarts = [];
+      document.addEventListener(
+        'animationstart',
+        (event) => {
+          const element = event.target as Element | null;
+          if (element instanceof Element && element.classList.contains('page-transition')) {
+            target.__pageTransitionAnimationStarts!.push((event as AnimationEvent).animationName);
+          }
+        },
+        true
+      );
+    });
+
+    await page.locator('.status-tab', { hasText: '待补货' }).click();
+    await expect(page).toHaveURL(/status=restock/);
+    await expect(page.locator('.page-transition')).toHaveAttribute('data-transition-direction', 'back');
+    const afterFilter = await pageTransitionStyle(page);
+    expect(afterFilter.direction).toBe('back');
+    expect(afterFilter.animationName).toBe('pageEnterBack');
+    await page.locator('.status-tab', { hasText: '库存正常' }).click();
+    await expect(page).toHaveURL(/status=ok/);
+    await page.waitForTimeout(250);
+    const starts = await page.evaluate(
+      () => (window as Window & { __pageTransitionAnimationStarts?: string[] }).__pageTransitionAnimationStarts ?? []
+    );
+    expect(starts).toEqual([]);
+  });
 });
 
 test.describe('移动端页面切换与底部导航反馈', () => {
