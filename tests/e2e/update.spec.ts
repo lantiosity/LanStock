@@ -158,7 +158,7 @@ test.describe('软件自动更新', () => {
     const channelGroup = card.getByRole('radiogroup', { name: '更新渠道' });
     await expect(channelGroup).toBeVisible();
     await expect(channelGroup.getByRole('radio')).toHaveText(['Alpha', 'RC', 'Release']);
-    await expect(channelGroup.getByRole('radio', { name: 'RC 渠道' })).toHaveAttribute('aria-checked', 'true');
+    await expect(channelGroup.getByRole('radio', { name: 'Release 渠道' })).toHaveAttribute('aria-checked', 'true');
     await channelGroup.getByRole('radio', { name: 'Alpha 渠道' }).click();
     await expect(channelGroup.getByRole('radio', { name: 'Alpha 渠道' })).toHaveAttribute('aria-checked', 'true');
     expect(await page.evaluate(() => localStorage.getItem('lanstock.update.channel.v1'))).toBe('alpha');
@@ -321,9 +321,9 @@ test.describe('软件自动更新', () => {
     await page.goto('/settings/update');
     const card = page.locator('#software-update');
     const channelGroup = card.getByRole('radiogroup', { name: '更新渠道' });
-    await expect(channelGroup.getByRole('radio', { name: 'RC 渠道' })).toHaveAttribute('aria-checked', 'true');
+    await expect(channelGroup.getByRole('radio', { name: 'Release 渠道' })).toHaveAttribute('aria-checked', 'true');
     await expect(card).toContainText('当前已是最新版本');
-    expect(checkedChannels).toEqual(['rc']);
+    expect(checkedChannels).toEqual(['release']);
     expect(downloadCalls).toBe(0);
 
     await channelGroup.getByRole('radio', { name: 'Alpha 渠道' }).click();
@@ -331,7 +331,7 @@ test.describe('软件自动更新', () => {
     await expect(card.locator('.update-release')).toContainText('LanStock 0.4.0-alpha.1');
     await expect(card.locator('.update-release')).toContainText('预发布');
     await expect(card).toContainText('已就绪');
-    expect(checkedChannels).toEqual(['rc', 'alpha']);
+    expect(checkedChannels).toEqual(['release', 'alpha']);
     expect(downloadCalls).toBe(1);
     expect(await page.evaluate(() => localStorage.getItem('lanstock.update.channel.v1'))).toBe('alpha');
   });
