@@ -36,7 +36,8 @@ const STAGE_DIR = path.join(ROOT, 'build', 'desktop-stage');
 const BUILD_OUT_DIR = path.join(ROOT, 'build', 'desktop');
 const DESKTOP_RELEASE_DIR = path.join(RELEASE_DIR, 'desktop');
 const ASSETS_DIR = path.join(ROOT, 'build-resources');
-const MIRROR = (process.env.ELECTRON_MIRROR || 'https://registry.npmmirror.com/-/binary/electron/').replace(/\/?$/, '/');
+const MIRROR_TEMPLATE =
+  process.env.ELECTRON_MIRROR?.trim() || 'https://registry.npmmirror.com/-/binary/electron/';
 // Electron 官方发布校验清单（信任根）：GitHub Releases 为官方发布通道；ELECTRON_MIRROR 仅用于下载 zip，
 // 绝不能作为校验清单的信任来源。Linux armv7l 固定使用 Electron 40.10.6（当前 Electron 45 不再提供该架构），
 // 其哈希固化自官方 v40.10.6 SHASUMS256.txt：
@@ -158,7 +159,12 @@ async function ensureElectronZip(platform, arch, electronVersion) {
     await fsp.rm(destination, { force: true });
   }
   await fsp.mkdir(CACHE_DIR, { recursive: true });
-  const url = `${MIRROR}${electronVersion}/${filename}`;
+  // 默认镜像按 <version>/<filename> 组织；也支持 {version} 占位符，
+  // 例如 GitHub 官方发布源可用 https://github.com/electron/electron/releases/download/v{version}/。
+  const base = MIRROR_TEMPLATE.includes('{version}')
+    ? MIRROR_TEMPLATE.replace(/\{version\}/g, electronVersion)
+    : `${MIRROR_TEMPLATE.replace(/\/?$/, '/')}${electronVersion}`;
+  const url = `${base.replace(/\/?$/, '/')}${filename}`;
   console.log(`下载 Electron ${electronVersion} ${platform}-${arch} … ${url}`);
   const response = await fetch(url, { signal: AbortSignal.timeout(10 * 60 * 1000) });
   if (!response.ok || !response.body) throw new Error(`下载失败 HTTP ${response.status}: ${url}`);
@@ -302,29 +308,29 @@ DEST="\${HOME}/.local/opt/lanstock"
 BIN_DIR="\${HOME}/.local/bin"
 APPS="\${HOME}/.local/share/applications"
 
-if [ "\$SELF_DIR" = "\$DEST" ]; then
-  echo "已位于安装目录：\$DEST"
+if [ "$SELF_DIR" = "$DEST" ]; then
+  echo "已位于安装目录：$DEST"
 else
-  rm -rf "\$DEST"
-  mkdir -p "\$(dirname "\$DEST")"
-  cp -a "\$SELF_DIR" "\$DEST"
+  rm -rf "$DEST"
+  mkdir -p "$(dirname "$DEST")"
+  cp -a "$SELF_DIR" "$DEST"
 fi
-chmod +x "\$DEST/LanStock" "\$DEST/chrome-sandbox" "\$DEST/chrome_crashpad_handler" 2>/dev/null || true
-mkdir -p "\$BIN_DIR" "\$APPS"
-ln -sf "\$DEST/LanStock" "\$BIN_DIR/lanstock"
-cat > "\$APPS/lanstock.desktop" <<EOF
+chmod +x "$DEST/LanStock" "$DEST/chrome-sandbox" "$DEST/chrome_crashpad_handler" 2>/dev/null || true
+mkdir -p "$BIN_DIR" "$APPS"
+ln -sf "$DEST/LanStock" "$BIN_DIR/lanstock"
+cat > "$APPS/lanstock.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=LanStock
 Comment=本地优先、多端同步的元器件库存管理
-Exec="\$DEST/LanStock" %U
+Exec="$DEST/LanStock" %U
 Terminal=false
 Categories=Office;Utility;Engineering;
 StartupWMClass=LanStock
-Icon=\$DEST/icon.png
+Icon=$DEST/icon.png
 EOF
-chmod 644 "\$APPS/lanstock.desktop"
-echo "LanStock 已安装到 \$DEST，桌面菜单项已写入 \$APPS/lanstock.desktop"
+chmod 644 "$APPS/lanstock.desktop"
+echo "LanStock 已安装到 $DEST，桌面菜单项已写入 $APPS/lanstock.desktop"
 `;
 
 async function archiveEntryMode(absPath, relPath) {
