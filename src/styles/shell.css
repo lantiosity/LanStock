@@ -261,6 +261,7 @@
 .nav-item svg {
   flex-shrink: 0;
   opacity: 0.88;
+  transition: transform 0.22s cubic-bezier(0.22, 0.8, 0.36, 1), color 0.18s ease, opacity 0.18s ease;
 }
 
 .nav-item:hover {
@@ -273,6 +274,7 @@
   color: var(--on-brand);
   font-weight: 700;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  animation: navActiveIn 0.26s cubic-bezier(0.22, 0.8, 0.36, 1) both;
 }
 
 .nav-item.is-active::before {
@@ -289,6 +291,18 @@
 .nav-item.is-active svg {
   color: var(--accent-bright);
   opacity: 1;
+  transform: translateX(1px) scale(1.06);
+}
+
+@keyframes navActiveIn {
+  from {
+    opacity: 0.55;
+    transform: translateX(-5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
 }
 
 .sidebar-foot {
@@ -577,12 +591,48 @@
 }
 
 .page-transition {
-  animation: pageIn 0.3s cubic-bezier(0.22, 0.8, 0.36, 1) both;
+  animation: pageIn 0.32s cubic-bezier(0.22, 0.8, 0.36, 1) both;
+}
+
+.page-transition.is-route-forward {
+  animation: pageEnterForward 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.page-transition.is-route-back {
+  animation: pageEnterBack 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @keyframes pageIn {
-  from { opacity: 0; transform: translateY(7px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translate3d(0, 10px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes pageEnterForward {
+  from {
+    opacity: 0;
+    transform: translate3d(22px, 8px, 0);
+  }
+  55% {
+    opacity: 1;
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pageEnterBack {
+  from {
+    opacity: 0;
+    transform: translate3d(-22px, 8px, 0);
+  }
+  55% {
+    opacity: 1;
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
 /* ------------------------------ 浮层：Modal / Drawer ------------------------------ */
@@ -1101,12 +1151,32 @@
   background: var(--surface);
   box-shadow: 0 -20px 60px rgba(8, 24, 20, 0.28);
   transform: translateX(-50%);
-  animation: sheetUp 0.26s cubic-bezier(0.22, 0.8, 0.36, 1) both;
+  animation: sheetUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes sheetUp {
-  from { opacity: 0.5; transform: translateX(-50%) translateY(32px); }
-  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+  from { opacity: 0.6; transform: translate3d(-50%, 105%, 0); }
+  to { opacity: 1; transform: translate3d(-50%, 0, 0); }
+}
+
+.mobile-more-sheet.is-closing {
+  animation: sheetDown 0.24s cubic-bezier(0.4, 0, 0.2, 1) both;
+  pointer-events: none;
+}
+
+@keyframes sheetDown {
+  from { opacity: 1; transform: translate3d(-50%, 0, 0); }
+  to { opacity: 0.55; transform: translate3d(-50%, 105%, 0); }
+}
+
+.modal-overlay.is-closing {
+  animation: overlayOut 0.2s ease both;
+  pointer-events: none;
+}
+
+@keyframes overlayOut {
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 
 .sheet-handle {

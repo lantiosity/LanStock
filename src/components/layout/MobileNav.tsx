@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
@@ -26,13 +26,60 @@ const MORE_LINKS = [
   { to: '/about', label: '关于 LanStock', desc: '版本、技术栈与应用信息', icon: Info }
 ];
 
+/** 与 `.mobile-more-sheet.is-closing` 的退出动画时长匹配，并留少量缓冲后卸载弹层。 */
+const MORE_SHEET_EXIT_MS = 280;
+
 export function MobileNav() {
   const [moreOpen, setMoreOpen] = useState(false);
+  const [sheetMounted, setSheetMounted] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
+  const sheetPresentRef = useRef(false);
   const location = useLocation();
 
-  useEffect(() => {
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const openMore = useCallback(() => {
+    clearCloseTimer();
+    sheetPresentRef.current = true;
+    setSheetMounted(true);
+    setMoreOpen(true);
+  }, [clearCloseTimer]);
+
+  const closeMore = useCallback(() => {
+    if (!sheetPresentRef.current) return;
     setMoreOpen(false);
-  }, [location.pathname, location.search]);
+    if (closeTimerRef.current !== null) return;
+    const reduceMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) {
+      sheetPresentRef.current = false;
+      setSheetMounted(false);
+      return;
+    }
+    // 保留 Radix 焦点管理与遮罩语义，同时让退出动画播完后再卸载。
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      sheetPresentRef.current = false;
+      setSheetMounted(false);
+    }, MORE_SHEET_EXIT_MS);
+  }, []);
+
+  useEffect(() => {
+    closeMore();
+  }, [location.pathname, location.search, closeMore]);
+
+  useEffect(
+    () => () => {
+      clearCloseTimer();
+    },
+    [clearCloseTimer]
+  );
 
   const moreActive = MORE_LINKS.some((l) => location.pathname.startsWith(l.to));
 
@@ -55,41 +102,50 @@ export function MobileNav() {
           <ArrowUpFromLine size={20} />
           <span>出库</span>
         </NavLink>
-        <button type="button" className={cn('mobile-nav-item', moreActive && 'is-active')} onClick={() => setMoreOpen(true)}>
+        <button type="button" className={cn('mobile-nav-item', moreActive && 'is-active')} onClick={openMore}>
           <MoreHorizontal size={20} />
           <span>更多</span>
         </button>
       </nav>
 
-      <Dialog.Root open={moreOpen} onOpenChange={setMoreOpen}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="modal-overlay" />
-          <Dialog.Content className="mobile-more-sheet" aria-describedby={undefined}>
-            <div className="sheet-handle" />
-            <div className="sheet-head">
-              <Dialog.Title>更多功能</Dialog.Title>
-              <Dialog.Close asChild>
-                <button type="button" className="icon-btn" aria-label="关闭">
-                  <X size={18} />
-                </button>
-              </Dialog.Close>
-            </div>
-            <div className="sheet-grid">
-              {MORE_LINKS.map((link) => {
-                const Icon = link.icon;
-                return (
-                  <Link key={link.to} to={link.to} className="sheet-link" onClick={() => setMoreOpen(false)}>
-                    <span className="sheet-link-icon"><Icon size={20} /></span>
-                    <span>
-                      <strong>{link.label}</strong>
-                      <small>{link.desc}</small>
-                    </span>
-                  </Link>
-                );
-              })}
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
+      <Dialog.Root open={moreOpen} onOpenChange={(open) => (open ? openMore() : closeMore())}>
+        {sheetMounted ? (
+          <Dialog.Portal forceMount>
+            <Dialog.Overlay
+              forceMount
+              className={cn('modal-overlay', !moreOpen && 'is-closing')}
+            />
+            <Dialog.Content
+              forceMount
+              className={cn('mobile-more-sheet', !moreOpen && 'is-closing')}
+              aria-describedby={undefined}
+            >
+              <div className="sheet-handle" />
+              <div className="sheet-head">
+                <Dialog.Title>更多功能</Dialog.Title>
+                <Dialog.Close asChild>
+                  <button type="button" className="icon-btn" aria-label="关闭">
+                    <X size={18} />
+                  </button>
+                </Dialog.Close>
+              </div>
+              <div className="sheet-grid">
+                {MORE_LINKS.map((link) => {
+                  const Icon = link.icon;
+                  return (
+                    <Link key={link.to} to={link.to} className="sheet-link" onClick={closeMore}>
+                      <span className="sheet-link-icon"><Icon size={20} /></span>
+                      <span>
+                        <strong>{link.label}</strong>
+                        <small>{link.desc}</small>
+                      </span>
+                    </Link>
+                  );
+                })}
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        ) : null}
       </Dialog.Root>
     </>
   );

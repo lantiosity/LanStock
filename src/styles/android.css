@@ -1,6 +1,6 @@
 /*
- * Android WebView 性能降级：玻璃模糊和整页入场动画在移动 GPU / 软件合成下开销较高，
- * 在原生 Android 目标中改用不透明背景与直接切换，保持同一布局与交互。
+ * Android WebView 性能降级：玻璃模糊等重效果在移动 GPU / 软件合成下开销较高，改用不透明背景；
+ * 页面切换保留短时、较小的位移与淡入，既提供方向反馈，也控制整页合成开销。
  */
 html[data-target='android'] .topbar,
 html[data-target='android'] .mobile-nav,
@@ -27,19 +27,51 @@ html[data-target='android'] .mobile-nav {
   background: var(--surface);
 }
 
-html[data-target='android'] .page-transition {
-  animation: none !important;
+html[data-target='android'] .page-transition.is-route-forward {
+  animation: androidPageEnterForward 0.22s cubic-bezier(0.22, 0.8, 0.36, 1) both !important;
+}
+
+html[data-target='android'] .page-transition.is-route-back {
+  animation: androidPageEnterBack 0.22s cubic-bezier(0.22, 0.8, 0.36, 1) both !important;
+}
+
+@keyframes androidPageEnterForward {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes androidPageEnterBack {
+  from {
+    opacity: 0;
+    transform: translate3d(-10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
 html[data-target='android'] .modal-overlay,
 html[data-target='android'] .modal-content,
 html[data-target='android'] .drawer-overlay,
 html[data-target='android'] .drawer-panel,
-html[data-target='android'] .mobile-more-sheet,
 html[data-target='android'] .qr-laser,
 html[data-target='android'] .live-dot,
 html[data-target='android'] .skeleton {
   animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-target='android'] .page-transition.is-route-forward,
+  html[data-target='android'] .page-transition.is-route-back {
+    animation: none !important;
+  }
 }
 
 html[data-target='android'] .inv-card {

@@ -1,5 +1,5 @@
-import { Suspense, useEffect, useState } from 'react';
-import { Link, Outlet, useLocation } from 'react-router-dom';
+import { Suspense, useEffect, useRef, useState } from 'react';
+import { Link, Outlet, useLocation, useNavigationType } from 'react-router-dom';
 import { AlertTriangle } from 'lucide-react';
 import { InlineAlert, Spinner } from '@/components/ui/Misc';
 import { Button, buttonClass } from '@/components/ui/Button';
@@ -9,12 +9,50 @@ import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { CommandPalette } from './CommandPalette';
 import { MobileNav } from './MobileNav';
+import {
+  readHistoryIndex,
+  resolveRouteDirection,
+  type RouteNavigationType,
+  type RouteTransitionDirection
+} from '@/lib/route-transition';
 
 export function AppShell() {
   const { serverStorage } = useApp();
   const { syncing, syncNow } = useServerStorage();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const location = useLocation();
+  const navigationType = useNavigationType();
+  const historyIndex = readHistoryIndex();
+  const routeTransitionRef = useRef<{
+    key: string;
+    pathname: string;
+    historyIndex: number | null;
+    direction: RouteTransitionDirection;
+  }>({
+    key: location.key,
+    pathname: location.pathname,
+    historyIndex,
+    direction: 'forward'
+  });
+  if (
+    routeTransitionRef.current.key !== location.key ||
+    routeTransitionRef.current.pathname !== location.pathname
+  ) {
+    const direction = resolveRouteDirection({
+      navigationType: navigationType as RouteNavigationType,
+      previousPathname: routeTransitionRef.current.pathname,
+      nextPathname: location.pathname,
+      previousHistoryIndex: routeTransitionRef.current.historyIndex,
+      nextHistoryIndex: historyIndex
+    });
+    routeTransitionRef.current = {
+      key: location.key,
+      pathname: location.pathname,
+      historyIndex,
+      direction
+    };
+  }
+  const transitionDirection = routeTransitionRef.current.direction;
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -66,7 +104,11 @@ export function AppShell() {
               </div>
             }
           >
-            <div key={location.pathname} className="page-transition">
+            <div
+              key={location.pathname}
+              className={`page-transition is-route-${transitionDirection}`}
+              data-transition-direction={transitionDirection}
+            >
               <Outlet />
             </div>
           </Suspense>
