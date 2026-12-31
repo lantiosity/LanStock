@@ -195,9 +195,17 @@ describe('R02 备份恢复：先校验与规范化，再清空并写入', () => 
       isDemo: false
     };
     backup.items.push(normalizedItem);
+    const baseMovement = backup.movements.find((movement) => movement.itemId === existing.id)!;
+    backup.movements.push({
+      ...baseMovement,
+      id: 'norm-movement',
+      itemId: 'norm-item',
+      delta: 6,
+      unitCost: 0.12345678
+    });
 
     const result = await repo.restoreBackup(backup);
-    expect(result).toEqual({ items: 2, movements: 1, operations: 1 });
+    expect(result).toEqual({ items: 2, movements: 2, operations: 1 });
 
     const all = await repo.loadAll();
     const restored = all.items.find((i) => i.id === 'norm-item')!;

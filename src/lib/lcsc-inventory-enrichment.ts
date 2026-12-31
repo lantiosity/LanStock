@@ -141,6 +141,21 @@ function metadataPatchFor(item: Item, product: Parameters<typeof applyLcscMetada
   return patch;
 }
 
+function metadataBaseFor(item: Item): Partial<MetadataBatchPatch> {
+  return {
+    imageUrl: item.imageUrl,
+    params: item.params,
+    category: item.category,
+    brand: item.brand,
+    pkg: item.pkg,
+    description: item.description,
+    datasheetUrl: item.datasheetUrl,
+    productUrl: item.productUrl,
+    supplier: item.supplier,
+    notes: item.notes
+  };
+}
+
 /**
  * 后台 / 主动补全库存物料的立创信息（主图、参数、类目、品牌、封装、描述、链接）。
  * 仅在开启 importPrice 时，为原本库存单价为 0 的条目按当前库存数量匹配立创阶梯价；
@@ -235,7 +250,14 @@ export async function enrichInventoryLcscInfo(
         const product = fetched.products[index];
         if (!product) return;
         const patch = metadataPatchFor(item, product);
-        if (Object.keys(patch).length > 0) updates.push({ itemId: item.id, patch, expectedLcscCode: item.lcscCode });
+        if (Object.keys(patch).length > 0) {
+          updates.push({
+            itemId: item.id,
+            patch,
+            expectedLcscCode: item.lcscCode,
+            base: metadataBaseFor(item)
+          });
+        }
       });
       if (updates.length > 0) {
         const res = await repository.updateItemMetadataBatch(updates);
@@ -287,7 +309,12 @@ export async function enrichInventoryLcscInfo(
         for (const item of codeItemsList) {
           const price = priceForQuantity(product, Math.max(1, Math.floor(item.stock)));
           if (Number.isFinite(price) && price > 0) {
-            updates.push({ itemId: item.id, unitCost: roundCost(price), expectedLcscCode: item.lcscCode });
+            updates.push({
+              itemId: item.id,
+              unitCost: roundCost(price),
+              expectedLcscCode: item.lcscCode,
+              pricing: { price: product.price, priceTiers: product.priceTiers }
+            });
           } else {
             priceMissing += 1;
           }

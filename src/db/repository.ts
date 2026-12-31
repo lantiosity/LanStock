@@ -46,6 +46,7 @@ import {
 import { shortCode, shortHash, uid } from '@/lib/utils';
 import { METHOD_LABELS, STORAGE_KEYS } from '@/lib/constants';
 import { mergeCategory, normalizeCategory } from '@/lib/category';
+import { priceForQuantity } from '@/lib/lcsc';
 import {
   detectSystemIdentity,
   guessDeviceName,
@@ -163,6 +164,11 @@ export type MetadataBatchUpdate = {
   patch: MetadataBatchPatch;
   /** 发起查询时条目的立创编号；写入前若已被用户修改，则丢弃过时补全结果。 */
   expectedLcscCode?: string;
+  /**
+   * 发起查询时各资料字段的值。写入前字段若已被用户修改则保留当前值，
+   * 仅把查询后仍未被改动的字段写入，避免等待期间的编辑被旧响应覆盖。
+   */
+  base?: Partial<MetadataBatchPatch>;
 };
 
 export type CostBasisUpdate = {
@@ -170,6 +176,11 @@ export type CostBasisUpdate = {
   unitCost: number;
   /** 发起价格查询时条目的立创编号；写入前若已变更，则跳过期价格。 */
   expectedLcscCode?: string;
+  /** 立创商品阶梯价；提供时按写入瞬间的实际库存数量重新选价。 */
+  pricing?: {
+    price: number;
+    priceTiers: Array<{ start: number; end: number; price: number }>;
+  };
 };
 
 export type CostBasisBatchResult = {
@@ -562,6 +573,29 @@ function normalizeBackupData(backup: unknown): {
       backupError(`第 ${index + 1} 条单据引用了不存在的原单据 ${operation.reversesOperationId}`);
     }
   });
+  // 库存缓存必须与流水重放一致，避免损坏/被篡改的缓存绕过校验后在出库时造成超额扣减。
+  // 无流水条目只兼容库存为 0 的历史占位记录；任何正库存都必须有流水依据。
+  const movementsByItem = new Map<string, Movement[]>();
+  for (const movement of movements) {
+    const list = movementsByItem.get(movement.itemId);
+    if (list) list.push(movement);
+    else movementsByItem.set(movement.itemId, [movement]);
+  }
+  items.forEach((item, index) => {
+    const list = movementsByItem.get(item.id);
+    if (!list || list.length === 0) {
+      if (item.stock !== 0) {
+        backupError(`第 ${index + 1} 条物料“${item.mpn || item.lcscCode}”库存为 ${item.stock} 但没有流水依据`);
+      }
+      return;
+    }
+    const replay = replayStockCost(list);
+    if (item.stock !== replay.stock) {
+      backupError(
+        `第 ${index + 1} 条物料“${item.mpn || item.lcscCode}”库存缓存为 ${item.stock}，与流水重算结果 ${replay.stock} 不一致`
+      );
+    }
+  });
   const itemAliases: ItemAliasMap = {};
   if (backup.itemAliases !== undefined && backup.itemAliases !== null) {
     if (!isPlainRecord(backup.itemAliases)) backupError('itemAliases 必须为历史 ID 到当前 ID 的对象');
@@ -917,7 +951,7 @@ export class InventoryRepository {
   }
 
   /** 同步引擎专用：调用方已持有 runExclusive 锁。 */
-  async applyMergedUnlocked(data: SyncData): Promise<void> {
+  async applyMergedUnlocked(data: SyncData, serverConfigToSave?: ServerStorageConfig): Promise<void> {
     await this.db.transaction('rw', this.db.items, this.db.movements, this.db.operations, this.db.devices, this.db.meta, async () => {
       // 合并/规范化会移除重复冲正、重复扫码流水、随之变空的单据，以及被自然键归并移除的重复物料；
       // 本机必须同步清理这些残留，否则本地仍保留重复操作/流水/物料，并在下次合并时被反复规范化。
@@ -958,6 +992,9 @@ export class InventoryRepository {
       const clock = await this.loadClock();
       for (const item of data.items) clock.observe(item.lww);
       await this.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
+      if (serverConfigToSave) {
+        await this.db.meta.put({ key: STORAGE_KEYS.serverStorage, value: serverConfigToSave });
+      }
     });
     // 同步合并落库后同样通知其它标签页刷新（本标签页由同步上下文负责刷新与状态保存）。
     notifyOtherTabsDataChanged();
@@ -1490,31 +1527,42 @@ export class InventoryRepository {
           }
           const patch = update.patch;
           const candidate: Item = { ...existing };
-          if (patch.brand !== undefined) candidate.brand = clampText(patch.brand, 80);
-          if (patch.pkg !== undefined) candidate.pkg = clampText(patch.pkg, 80);
-          if (patch.category !== undefined) candidate.category = normalizeCategory(patch.category);
-          if (patch.description !== undefined) candidate.description = clampText(patch.description, 500);
-          if (patch.params !== undefined) candidate.params = cleanParams(patch.params);
-          if (patch.datasheetUrl !== undefined) {
+          const base = update.base;
+          const unchangedFromBase = (key: keyof MetadataBatchPatch): boolean =>
+            !base || stableStringify(existing[key]) === stableStringify(base[key]);
+          if (patch.brand !== undefined && unchangedFromBase('brand')) candidate.brand = clampText(patch.brand, 80);
+          if (patch.pkg !== undefined && unchangedFromBase('pkg')) candidate.pkg = clampText(patch.pkg, 80);
+          if (patch.category !== undefined && unchangedFromBase('category')) {
+            candidate.category = normalizeCategory(patch.category);
+          }
+          if (patch.description !== undefined && unchangedFromBase('description')) {
+            candidate.description = clampText(patch.description, 500);
+          }
+          if (patch.params !== undefined && unchangedFromBase('params')) candidate.params = cleanParams(patch.params);
+          if (patch.datasheetUrl !== undefined && unchangedFromBase('datasheetUrl')) {
             if (cleanLine(patch.datasheetUrl) && !safeUrl(patch.datasheetUrl)) {
               throw new Error('数据手册链接需以 http:// 或 https:// 开头');
             }
             candidate.datasheetUrl = safeUrl(patch.datasheetUrl);
           }
-          if (patch.productUrl !== undefined) {
+          if (patch.productUrl !== undefined && unchangedFromBase('productUrl')) {
             if (cleanLine(patch.productUrl) && !safeUrl(patch.productUrl)) {
               throw new Error('商品链接需以 http:// 或 https:// 开头');
             }
             candidate.productUrl = safeUrl(patch.productUrl);
           }
-          if (patch.imageUrl !== undefined) {
+          if (patch.imageUrl !== undefined && unchangedFromBase('imageUrl')) {
             if (cleanLine(patch.imageUrl) && !safeUrl(patch.imageUrl)) {
               throw new Error('图片链接需以 http:// 或 https:// 开头');
             }
             candidate.imageUrl = safeUrl(patch.imageUrl);
           }
-          if (patch.supplier !== undefined) candidate.supplier = clampText(patch.supplier, 60);
-          if (patch.notes !== undefined) candidate.notes = clampText(patch.notes, 2000, true);
+          if (patch.supplier !== undefined && unchangedFromBase('supplier')) {
+            candidate.supplier = clampText(patch.supplier, 60);
+          }
+          if (patch.notes !== undefined && unchangedFromBase('notes')) {
+            candidate.notes = clampText(patch.notes, 2000, true);
+          }
           if (!candidate.category) {
             candidate.category = inferCategory({
               description: candidate.description,
@@ -1578,7 +1626,10 @@ export class InventoryRepository {
             skipped += 1;
             continue;
           }
-          const rounded = Number.isFinite(update.unitCost) ? roundCost(update.unitCost) : 0;
+          const resolvedPrice = update.pricing
+            ? priceForQuantity(update.pricing, Math.max(1, Math.floor(existing.stock)))
+            : update.unitCost;
+          const rounded = Number.isFinite(resolvedPrice) ? roundCost(resolvedPrice) : 0;
           if (rounded <= 0 || existing.unitCost !== 0) {
             skipped += 1;
             continue;
@@ -1787,6 +1838,27 @@ export class InventoryRepository {
           });
         }
 
+        // 盘点与成本补价的冲正不是简单的数量/成本加减：重放时需把原流水与冲正成对移出历史，
+        // 才能让盘点恢复上一张有效盘点、补价撤销移除其对后续采购成本基础的影响。
+        const needsHistoryReplay = origMovements.some(
+          (m) =>
+            m.delta === 0 ||
+            typeof m.stockTarget === 'number' ||
+            m.source === 'count' ||
+            (m.source === 'import' && /盘点/.test(m.note))
+        );
+        if (needsHistoryReplay) {
+          const touchedIds = new Set(reverseMovements.map((m) => m.itemId));
+          for (const itemId of touchedIds) {
+            const existingMovements = await this.db.movements.where('itemId').equals(itemId).toArray();
+            const nextMovements = [...existingMovements, ...reverseMovements.filter((m) => m.itemId === itemId)];
+            const replay = replayStockCost(nextMovements);
+            const current = working.get(itemId);
+            if (!current) continue;
+            working.set(itemId, { ...current, stock: replay.stock, unitCost: replay.unitCost });
+          }
+        }
+
         const operation: Operation = {
           id: newOpId,
           kind: 'reversal',
@@ -1866,6 +1938,7 @@ export class InventoryRepository {
         let unchanged = 0;
         let skipped = 0;
         const messages: string[] = [];
+        const resolvedTargetRows = new Map<string, number>();
         for (const row of rows) {
           if (row.qtyProvided === false) {
             // 缺列 / 空单元格与显式 0 不同：盘点覆盖模式绝不能把“未填写”当作实盘为 0。
@@ -1912,6 +1985,13 @@ export class InventoryRepository {
           }
           const existing = matches.byCode[0] ?? matches.byMpn[0];
           if (existing) {
+            const previousRow = resolvedTargetRows.get(existing.id);
+            if (previousRow !== undefined) {
+              throw new Error(
+                `盘点导入包含重复目标：第 ${previousRow} 行与第 ${row.rowNo} 行最终指向同一库存条目（${existing.mpn || existing.lcscCode}，库位 ${existing.location}${existing.batch ? '，批次 ' + existing.batch : ''}）。请合并为一行后重试，避免覆盖顺序与撤销结果不确定`
+              );
+            }
+            resolvedTargetRows.set(existing.id, row.rowNo);
             const candidate: Item = { ...existing };
             let metaChanged = false;
             const setText = (key: 'brand' | 'pkg' | 'description' | 'supplier' | 'notes', value: string, max: number, multiline = false) => {
@@ -2041,6 +2121,7 @@ export class InventoryRepository {
               ...(isDemo ? { isDemo: true } : {})
             };
             workingItems.push(item);
+            resolvedTargetRows.set(item.id, row.rowNo);
             touched.set(item.id, item);
             if (qty > 0) {
               adjusted++;

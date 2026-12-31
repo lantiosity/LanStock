@@ -197,13 +197,19 @@ export function findDuplicateInventoryTargets(rows: ParsedInventoryRow[]): Dupli
     }
     for (const list of mpnGroups.values()) {
       if (list.length < 2) continue;
-      for (let a = 0; a < list.length; a += 1) {
-        for (let b = a + 1; b < list.length; b += 1) {
-          const codeA = normCode(eligible[list[a]].lcscCode);
-          const codeB = normCode(eligible[list[b]].lcscCode);
-          // 两个不同的立创编号各自指向自己的条目；只要有一行缺少编号，型号匹配就可能落到同一条目。
-          if (!codeA || !codeB || codeA === codeB) union(list[a], list[b]);
-        }
+      const hasMissingCode = list.some((index) => !normCode(eligible[index].lcscCode));
+      if (hasMissingCode) {
+        // 同型号组内只要有一行缺少编号，它就可能与组内所有条目相互匹配；线性合并为一组。
+        for (let i = 1; i < list.length; i += 1) union(list[0], list[i]);
+        continue;
+      }
+      // 都有编号时，只有相同编号的行互相匹配（已在上方 codeOwner 中合并，这里补充重复编号保护）。
+      const byCode = new Map<string, number>();
+      for (const index of list) {
+        const code = normCode(eligible[index].lcscCode);
+        const previous = byCode.get(code);
+        if (previous === undefined) byCode.set(code, index);
+        else union(previous, index);
       }
     }
   }
@@ -475,9 +481,13 @@ export function applyInventoryMapping(
   }
   const duplicateTargets = findDuplicateInventoryTargets(rows);
   if (duplicateTargets.length > 0) {
+    const summarizeRowNos = (rowNos: number[], limit: number): string => {
+      const shown = rowNos.slice(0, limit).join('、');
+      return rowNos.length > limit ? `${shown} 等 ${rowNos.length} 行` : `${shown} 行`;
+    };
     const detail = duplicateTargets
       .slice(0, 5)
-      .map((group) => `第 ${group.rows.map((row) => row.rowNo).join('、')} 行均指向 ${group.label}`)
+      .map((group) => `第 ${summarizeRowNos(group.rows.map((row) => row.rowNo), 8)}均指向 ${group.label}`)
       .join('；');
     const more = duplicateTargets.length > 5 ? `；另有 ${duplicateTargets.length - 5} 组重复目标` : '';
     errors.push({
@@ -488,10 +498,14 @@ export function applyInventoryMapping(
     for (const group of duplicateTargets) {
       for (const row of group.rows) {
         duplicateRows.add(row);
-        const otherRowNos = group.rows.filter((other) => other !== row).map((other) => other.rowNo).join('、');
+        const otherRows = group.rows.filter((other) => other !== row);
+        const example = summarizeRowNos(
+          otherRows.slice(0, 3).map((other) => other.rowNo),
+          3
+        );
         errors.push({
           rowNo: row.rowNo,
-          message: `与第 ${otherRowNos} 行指向同一目标（${group.label}），属于重复目标行，已拒绝；请合并为一行后重试`
+          message: `与第 ${example}指向同一目标（${group.label}），属于重复目标行，已拒绝；请合并为一行后重试`
         });
       }
     }

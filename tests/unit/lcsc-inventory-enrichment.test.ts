@@ -404,7 +404,20 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
     expect(priceLookup.mock.calls.map(([code]) => code)).toEqual(['C7593', 'C8734']);
     expect(applyCostBasisUpdates).toHaveBeenCalledTimes(1);
     const updates = applyCostBasisUpdates.mock.calls[0][0] as unknown as Array<{ itemId: string; unitCost: number }>;
-    expect(updates).toEqual([{ itemId: 'item-c7593', unitCost: 0.38, expectedLcscCode: 'C7593' }]);
+    expect(updates).toEqual([
+      {
+        itemId: 'item-c7593',
+        unitCost: 0.38,
+        expectedLcscCode: 'C7593',
+        pricing: {
+          price: 0,
+          priceTiers: [
+            { start: 1, end: 9, price: 0.5 },
+            { start: 10, end: -1, price: 0.38 }
+          ]
+        }
+      }
+    ]);
     // 两个条目的价格查询都已实际发起（第二个触发 418 后停止），因此都标记为已尝试。
     expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593', 'item-c8734']);
   });
@@ -504,7 +517,20 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
     });
     expect(applyCostBasisUpdates).toHaveBeenCalledTimes(1);
     const updates = applyCostBasisUpdates.mock.calls[0][0] as unknown as Array<{ itemId: string; unitCost: number }>;
-    expect(updates).toEqual([{ itemId: 'item-c7593', unitCost: 0.38, expectedLcscCode: 'C7593' }]);
+    expect(updates).toEqual([
+      {
+        itemId: 'item-c7593',
+        unitCost: 0.38,
+        expectedLcscCode: 'C7593',
+        pricing: {
+          price: 0,
+          priceTiers: [
+            { start: 1, end: 9, price: 0.5 },
+            { start: 10, end: -1, price: 0.38 }
+          ]
+        }
+      }
+    ]);
     expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593', 'item-c8734']);
   });
 });
@@ -602,7 +628,20 @@ describe('库存立创信息补全：中断后仅标记实际处理过的条目'
     expect(result.attemptedItemIds).toEqual(['p1']);
     expect(priceLookup).toHaveBeenCalledTimes(1);
     const updates = applyCostBasisUpdates.mock.calls[0][0] as unknown as Array<{ itemId: string }>;
-    expect(updates).toEqual([{ itemId: 'p1', unitCost: 0.38, expectedLcscCode: 'C3001' }]);
+    expect(updates).toEqual([
+      {
+        itemId: 'p1',
+        unitCost: 0.38,
+        expectedLcscCode: 'C3001',
+        pricing: {
+          price: 0,
+          priceTiers: [
+            { start: 1, end: 9, price: 0.5 },
+            { start: 10, end: -1, price: 0.38 }
+          ]
+        }
+      }
+    ]);
   });
 
   it('资料阶段后因中断未执行价格阶段时，不把该条目视为已处理', async () => {
