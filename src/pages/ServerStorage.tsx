@@ -1,3 +1,4 @@
+import styles from '@/pages/sync-center/sync-center.module.css';
 import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -25,6 +26,7 @@ import { PageHeader, InlineAlert, SectionHeading } from '@/components/ui/Misc';
 import { Button, buttonClass } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Field';
 import { Badge } from '@/components/ui/Badge';
+import { cn } from '@/lib/cn';
 import { formatDateTime, formatNumber, relativeTime } from '@/lib/format';
 
 function defaultServerUrl(): string {
@@ -155,13 +157,13 @@ export default function ServerStorage() {
 
       {enabled && serverStorage ? (
         <>
-          <section className={`card connected-hero storage-hero status-${statusTone}`}>
-            <div className="connected-identity">
+      <section className={`card ${styles['connected-hero']} connected-hero storage-hero status-${statusTone}`}>
+            <div className={styles['connected-identity']}>
               <div className="storage-avatar">
                 <Server size={24} />
               </div>
-              <div className="connected-repo">
-                <div className="connected-repo-badges">
+          <div className={cn(styles['connected-repo'], 'connected-repo')}>
+                <div className={styles['connected-repo-badges']}>
                   <Badge tone="green" dot>
                     已连接团队服务器
                   </Badge>
@@ -169,7 +171,7 @@ export default function ServerStorage() {
                   {syncing ? <Badge tone="amber">保存中</Badge> : null}
                 </div>
                 <h2>{serverStorage.serverName || '团队库存服务器'}</h2>
-                <div className="connected-repo-sub">
+                <div className={styles['connected-repo-sub']}>
                   <span>
                     服务器：<code>{serverHost(serverStorage.serverUrl)}</code>
                   </span>
@@ -180,8 +182,8 @@ export default function ServerStorage() {
                 </div>
               </div>
             </div>
-            <div className="connected-status">
-              <span className="sync-status-orb">
+            <div className={styles['connected-status']}>
+              <span className={styles['sync-status-orb']}>
                 {syncing || busy === 'sync' ? (
                   <Loader2 size={20} className="spin" />
                 ) : serverStorage.lastStatus === 'error' ? (
@@ -190,7 +192,7 @@ export default function ServerStorage() {
                   <CheckCircle2 size={20} />
                 )}
               </span>
-              <div className="sync-status-copy">
+            <div className={cn(styles['sync-status-copy'], 'sync-status-copy')}>
                 <strong>{statusTitle}</strong>
                 <span>
                   {serverStorage.lastSyncAt
@@ -200,14 +202,14 @@ export default function ServerStorage() {
                 <p>{statusDescription}</p>
               </div>
             </div>
-            <div className="connected-controls">
-              <div className="auto-sync-toggle">
+          <div className={cn(styles['connected-controls'], 'connected-controls')}>
+              <div className={styles['auto-sync-toggle']}>
                 <div>
                   <strong>自动保存已开启</strong>
                   <small>每次入库、出库、盘点与资料修改都会在后台保存到团队服务器。</small>
                 </div>
               </div>
-              <div className="connected-control-buttons">
+              <div className={styles['connected-control-buttons']}>
                 <Button
                   variant="secondary"
                   icon={<RefreshCw size={15} />}
@@ -423,7 +425,7 @@ export default function ServerStorage() {
                   htmlFor="storage-token"
                   hint="管理员在服务器环境变量 LANSTOCK_STORAGE_TOKEN 中设置；令牌只保存在当前设备"
                 >
-                  <div className="token-input-wrap">
+                  <div className={styles['token-input-wrap']}>
                     <Input
                       id="storage-token"
                       type={showToken ? 'text' : 'password'}
@@ -438,7 +440,7 @@ export default function ServerStorage() {
                     />
                     <button
                       type="button"
-                      className="token-eye"
+                      className={styles['token-eye']}
                       onClick={() => setShowToken((value) => !value)}
                       aria-label={showToken ? '隐藏令牌' : '显示令牌'}
                     >

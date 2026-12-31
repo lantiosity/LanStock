@@ -48,7 +48,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 | 路由 / 装配 | `src/App.tsx`, `src/main.tsx` | React Router，页面级懒加载；Provider 顺序：Theme → Router → Toast → Confirm → App → ServerStorage → Sync |
 | 数据与状态 | `src/context/*` | `AppContext` 读取全部实体并订阅仓储变更；`SyncContext` 管理手动 / 自动同步与互斥 |
 | 外观主题 | `src/lib/theme.ts`, `src/context/ThemeContext.tsx`, `src/styles/themes.css` | 四套配色风格 × 浅色 / 深色 / 跟随系统；当前设备持久化、系统外观监听与 Android SystemBars 同步 |
-| 持久化 | `src/db/db.ts`, `src/db/repository.ts`, `src/lib/lock.ts` | 进程内互斥 + 浏览器跨标签 Web Locks（`navigator.locks`）写锁、`BroadcastChannel` 数据变更通知、事务内聚合、输入规范化、HLC 生成、撤销与导入等业务 |
+| 持久化 | `src/db/db.ts`, `src/db/repository.ts`, `src/db/repository/*`, `src/lib/lock.ts` | `InventoryRepository` 为兼容门面，领域实现按 core / stock / undo / items / stocktake / metadata-import / imports / sync / backup / maintenance 拆分；进程内互斥 + 浏览器跨标签 Web Locks（`navigator.locks`）写锁、`BroadcastChannel` 数据变更通知、事务内聚合、输入规范化、HLC 生成、撤销与导入等业务 |
 | 领域核心 | `src/lib/inventory.ts`, `src/lib/cost.ts`, `src/lib/selectors.ts` | 纯函数：条目匹配、FIFO 规划、成本、撤销判断、统计口径 |
 | 解析 / 导出 | `src/lib/parsers/*`, `src/lib/exporters.ts` | 二维码、订单、BOM、批量出库、库存导入、CSV / XLSX / JSON 导出 |
 | 立创补全 | `src/lib/lcsc-enrichment.ts`, `src/lib/lcsc-inventory-enrichment.ts`, `src/lib/lcsc-enrichment-runtime.ts`, `src/components/LcscInfoSyncHost.tsx` | 主图 / 参数 / 价格补全、现有库存立创信息补全与成本补全、后台空闲任务与全局任务互斥 |
@@ -172,6 +172,13 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - Web / 桌面：`printItemLabels` 在用户点击时同步调用 `window.open('', '_blank', ...)` 打开标签预览窗口（Electron 主进程允许该 `about:blank` 本地窗体）。预览文档不包含内联 `<script>`（生产 CSP 为 `script-src 'self'`，`about:blank` 继承 opener 的 CSP，内联脚本会被拦截）；文档加载完成后由 opener 通过同源引用绑定「打印 / 另存为 PDF」按钮的点击事件，并在开启自动打印时调用 `focus()` + `print()`；关闭自动打印时仍可手动点击打印；弹窗被拦截时返回中文错误。
 - Android：`printItemLabels` 针对 `VITE_TARGET=android` 生成 `native-print` 文档，通过动态注册的 `@capacitor/core` 插件 `LabelPrinter.printHtml` 传入 `android/app/src/main/java/cn/lanstock/app/LabelPrinterPlugin.java`。原生插件在离屏 WebView（禁用 JS，A4 可打印区域宽度 733 CSS px）加载 HTML，等待 `onPageFinished` 后调用 `PrintManager.print` 与 `WebView.createPrintDocumentAdapter`，以 ISO A4、彩色模式打开系统打印预览（可另存为 PDF），不依赖 WebView 不支持的多窗口 / `window.print`；插件在 `MainActivity` 注册并在销毁时清理 WebView。
 - 测试：`tests/unit/labels.test.ts` 覆盖 A4 双列文档、类目与 HTML 转义、native-print 模式、空列表 / 二维码数量校验、Android 原生分支、Web 预览顺序，以及文档不含内联脚本、opener 侧绑定按钮与自动打印时序；`tests/e2e/ux.spec.ts` 在生产 CSP 下验证弹窗二维码、型号、类目标签、尺寸工具栏、打印媒体隐藏、自动打印调用、点击预览窗口按钮再次触发打印，并断言无 CSP 违规。
+
+### 2.8 模块边界与样式作用域
+
+- **仓储按领域拆分**：`src/db/repository.ts` 只保留 `InventoryRepository` 公开门面、`createRepository` 与单例，方法签名和 `@/db/repository` 引用路径保持不变。`src/db/repository/core.ts` 持有数据库、写锁、HLC、设置与同步连接配置；领域模块只通过 `RepositoryCore` 和必要的同域函数协作，避免跨域共享私有状态。新增库存业务时优先在对应领域模块实现，再由门面转发，不再把实现堆回门面文件。
+- **同步中心按功能拆分**：`src/pages/SyncCenter.tsx` 只负责页面外壳与当前同步模式切换；`src/pages/sync-center/SetupWizard.tsx` 负责首次连接向导，`useOAuthAuthorization.ts` 与 `oauth.ts` 独立管理 OAuth 状态/轮询/持久化，`OAuthLoginPanel.tsx` 负责授权界面，`ConnectedSync.tsx` 负责已连接状态与绑定操作，`ConnectedPanels.tsx` 承载设备、日志、统计与说明面板，`SyncSecurityModal.tsx` 独立管理安全设置表单与提交。新增同步子功能应放入对应组件或 Hook，而不是继续扩展页面入口。
+- **页面样式默认使用 CSS Modules**：同步中心与团队服务器共享的向导、OAuth、连接状态、设备、日志、安全弹窗样式集中在 `src/pages/sync-center/sync-center.module.css`，不再写入 `src/styles/pages-admin.css` 或 `responsive.css`；`responsive.css` 只保留跨页面通用布局的响应式规则。全局设计系统（按钮、输入框、徽标、主题变量、`is-` 与 `status-` 状态类）继续由 `base.css` / `shell.css` / `themes.css` 提供，模块样式通过 `:global()` 或组件内同时保留全局类名来组合；被自动化用例使用的结构类另保留同名兼容钩子，但其外观只来自 CSS Module。
+- **渐进范围**：本轮未迁移 `server/lcsc.ts`、`desktop/update-install.ts`、`src/lib/sync/merge.ts`、`server/git.ts` 及 `pages-main.css`、`pages-flows.css`、`pages-about.css` 等历史大模块/全局样式；后续新增页面或改动这些模块时，按相同原则先确立领域/组件边界，再逐步迁移，避免一次性大范围改写引入回归。
 
 ## 3. 同步协议
 

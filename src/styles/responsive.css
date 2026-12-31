@@ -113,9 +113,7 @@
   .intake-layout,
   .data-layout,
   .settings-grid,
-  .storage-grid,
-  .sync-setup-grid,
-  .sync-grid {
+  .storage-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -167,19 +165,6 @@
     height: 190px;
   }
 
-  .sync-aside {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: start;
-  }
-
-  .sync-aside .sync-hero-card {
-    grid-column: 1 / -1;
-  }
-
-  .sync-aside .sync-help-note {
-    grid-column: 1 / -1;
-  }
 }
 
 /* ------------------------------ 移动端布局（≤ 860px） ------------------------------ */
@@ -1311,126 +1296,6 @@
     padding: 17px 15px 15px;
   }
 
-  /* 同步 */
-  .sync-wizard {
-    padding: 18px 15px 17px;
-    border-radius: 19px;
-  }
-
-  .wizard-head {
-    flex-wrap: wrap;
-  }
-
-  .wizard-head h2 {
-    font-size: 20px;
-  }
-
-  .wizard-steps {
-    gap: 6px 10px;
-  }
-
-  .wizard-step-line {
-    display: none;
-  }
-
-  .wizard-step-pill {
-    font-size: 11px;
-  }
-
-  .provider-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .provider-card {
-    padding: 9px 11px;
-  }
-
-  .token-input-row {
-    align-items: stretch;
-  }
-
-  .token-input-row .btn {
-    width: 100%;
-  }
-
-  .passphrase-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .security-toggle-row {
-    align-items: flex-start;
-  }
-
-  .wizard-foot .btn {
-    width: 100%;
-  }
-
-  .sync-aside {
-    display: flex;
-  }
-
-  .sync-hero-card {
-    padding: 21px 19px 18px;
-  }
-
-  .connected-hero {
-    padding: 16px 15px 14px;
-    border-radius: 19px;
-  }
-
-  .connected-identity {
-    flex-wrap: wrap;
-  }
-
-  .connected-repo h2 {
-    font-size: 19px;
-  }
-
-  .connected-status {
-    padding: 11px;
-  }
-
-  .connected-controls {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .connected-control-buttons {
-    width: 100%;
-  }
-
-  .connected-control-buttons .btn {
-    flex: 1;
-  }
-
-  .sync-stat-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 9px;
-  }
-
-  .sync-stat {
-    padding: 11px 13px;
-    border-radius: 15px;
-  }
-
-  .sync-stat strong {
-    font-size: 19px;
-  }
-
-  .sync-devices-card,
-  .sync-logs-card {
-    padding: 16px 15px 14px;
-  }
-
-  .sync-info-grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
-
-  .sync-info-tile {
-    padding: 14px 15px;
-  }
-
   /* 设置 */
   .settings-card {
     padding: 18px 15px 17px;
@@ -1530,14 +1395,6 @@
     border-right: none;
   }
 
-  .wizard-section-head p {
-    font-size: 11px;
-  }
-
-  .sync-flow-mini > div {
-    padding: 8px 2px;
-    font-size: 9.5px;
-  }
 }
 
 @media (max-width: 420px) {
@@ -1585,9 +1442,6 @@
     width: 128px;
   }
 
-  .wizard-section-head {
-    gap: 8px;
-  }
 
   .qr-frame {
     right: 10%;
