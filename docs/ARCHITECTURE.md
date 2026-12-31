@@ -187,6 +187,13 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 - **CI 覆盖**：`.github/workflows/ci.yml` 包含 `verify`（typecheck、lint、单测、Web 构建）、`e2e-core`（`test:e2e:core` 离线核心 Playwright 用例，CI 使用随 Playwright 安装的 Chromium；不含真实立创联网用例）、`electron-smoke`（构建并打包 Linux x64 Electron 应用）与 `android-smoke`（生成 Android 资源与 Web 包、Capacitor 同步、Gradle 调试包）。
 - **ESLint 门禁**：`no-useless-escape`、`no-control-regex`、`no-useless-assignment` 与 `no-promise-executor-return` 不再全局豁免，均显式设为 `error`。控制字符的检测、替换与保留白名单集中在 `shared/control-chars.ts`，避免在正则字面量中散落控制字符转义。
 
+### 2.10 数据规模与性能边界
+
+- **全量状态与签名**：`AppProvider` 在启动、仓储写入与其它标签页数据变化时调用 `repo.loadAll()` 读取全部 items / movements / operations / devices，再通过 `computeAppDataSignature` 对全量内容计算签名并替换顶层状态。这一设计保持实现简单、离线一致，但成本随流水总量线性增长；当前没有增量加载、服务端分页或历史流水归档压缩。经验建议规模为物料条目 ≤ 3,000、流水 ≤ 30,000、单据 ≤ 10,000、同步上传请求估算 ≤ 10 MiB（80% 为预警线）；该阈值集中在 `src/lib/capacity.ts`，设置页「数据规模评估」使用同一函数展示当前指标。
+- **同步传输上限**：服务端为 Git `file/put` 与团队存储 `PUT /api/storage/data` 设置 25 MiB JSON 请求体上限（`GIT_PUT_JSON_BODY_LIMIT` / `STORAGE_JSON_BODY_LIMIT`）。Git 加密同步的请求体同时包含 AES-GCM 密文的 Base64（envelope.payload）与整份信封的 Base64（contentBase64），并有少量 JSON 元数据；容量诊断按 `rawSnapshot → 加密/信封 → Base64 请求` 估算体积（加密约 1.7–1.8 倍，明文约 1.3 倍，团队存储约 1 倍），并在硬上限的 80% 与 100% 处预警。诊断值不含本机主图缓存、访问令牌与口令，也不会后台上传数据。
+- **主图同步放大**：主图作为独立资产写入 `lanstock-images/<id>.json`；`ImageSyncHost` 在 Git 模式下按 1.5 秒最小间隔逐张调用文件 API，因此每张主图会产生一次提交，批量首次同步的耗时与提交数随图片数量线性增长；团队服务器模式无 Git 提交开销，约 80 ms/张。文本同步与主图同步相互独立，主图不进入文本快照。
+- **中长期演进方向**（当前未实现，不改变现有同步格式兼容性）：对已归档且不再需要逐条审计的历史流水设计可验证的“期初结转 / 快照压缩”，并保留原始备份与审计元数据；在 GitHub / GitLab 侧使用 Tree / Commit API 将多张主图合并为单次提交；配合增量加载、索引化查询与签名分段降低全量读取成本。任何同步格式演进都需要版本协商与旧客户端降级策略，避免破坏现有 `lanstock-sync.json` 的向前兼容。
+
 ## 3. 同步协议
 
 ### 3.1 HLC

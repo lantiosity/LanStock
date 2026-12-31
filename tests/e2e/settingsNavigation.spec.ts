@@ -29,6 +29,11 @@ test.describe('设置页分组导航', () => {
     await expect(page.getByRole('heading', { level: 1, name: '演示数据与本机数据' })).toBeVisible();
     await expect(page.getByRole('button', { name: '载入演示数据', exact: true })).toBeVisible();
     await expect(page.locator('.settings-note-card')).toContainText('数据存在哪里');
+    const capacityCard = page.locator('section[aria-labelledby="data-capacity-title"]');
+    await expect(capacityCard).toBeVisible();
+    await expect(capacityCard.getByRole('heading', { level: 3, name: '数据规模评估' })).toBeVisible();
+    await expect(capacityCard).toContainText('建议范围内');
+    await expect(capacityCard).toContainText('25.0 MiB');
     await page.getByRole('link', { name: '返回设置' }).click();
 
     await page.locator('.settings-nav-card', { hasText: '软件更新' }).click();

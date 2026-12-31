@@ -29,6 +29,7 @@ import { Button } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Field';
 import { ThemeSettingsCard } from '@/components/settings/ThemeSettingsCard';
 import { UpdateSettingsCard } from '@/components/settings/UpdateSettingsCard';
+import { DataCapacityCard } from '@/components/DataCapacityCard';
 import { cn } from '@/lib/cn';
 import { formatDateTime, formatNumber } from '@/lib/format';
 import { inventoryTotals } from '@/lib/selectors';
@@ -480,6 +481,8 @@ export default function Settings() {
               </ul>
             )}
           </div>
+
+          <DataCapacityCard />
         </div>
       </>
     );
