@@ -12,26 +12,14 @@
     "build": "tsc --noEmit && vite build && tsup server/index.ts --format esm --platform node --target node22 --out-dir dist-server --clean --sourcemap",
     "build:web": "tsc --noEmit && vite build && tsup server/index.ts --format esm --platform node --target node22 --out-dir dist-server --clean --sourcemap",
     "build:electron:web": "vite build --mode electron --outDir dist-electron --emptyOutDir",
-    "build:electron:main": "node scripts/build-desktop-main.mjs",
-    "build:desktop:web": "pnpm run build:electron:web && pnpm run build:electron:main",
-    "desktop:dev": "pnpm run build:desktop:web && electron .",
     "electron:install": "node node_modules/electron/install.js",
-    "build:desktop": "node scripts/build-desktop.mjs",
-    "build:android:web": "node scripts/build-android-web.mjs",
-    "build:android": "node scripts/build-android.mjs",
-    "build:android:e2e": "node scripts/build-android.mjs --e2e",
-    "verify:release": "node scripts/verify-release.mjs",
-    "release:organize": "node scripts/organize-release.mjs",
-    "test:cross-device": "node scripts/e2e-cross-device.mjs",
     "start": "node dist-server/index.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "test:e2e:core": "playwright test tests/e2e/core.spec.ts tests/e2e/data.spec.ts tests/e2e/inventoryBackupImport.spec.ts tests/e2e/oauth.spec.ts tests/e2e/pageTransitions.spec.ts tests/e2e/pwa.spec.ts tests/e2e/serverStorage.spec.ts tests/e2e/settingsNavigation.spec.ts tests/e2e/sync.spec.ts tests/e2e/theme.spec.ts tests/e2e/ux.spec.ts",
-    "icons": "node scripts/generate-icons.mjs",
-    "lint": "eslint . --max-warnings=0",
-    "smoke:api": "node scripts/smoke-api.mjs"
+    "lint": "eslint . --max-warnings=0"
   },
   "dependencies": {
     "express": "^5.1.0"

@@ -628,7 +628,7 @@ export function createAndroidBridge(deps: AndroidBridgeDeps = {}): AndroidApiBri
 declare global {
   interface ImportMetaEnv {
     /**
-     * 仅 Android 联调构建（scripts/build-android.mjs --e2e）为 'true'：允许读取 VITE_GIT_API_BASE_* 覆盖。
+     * 仅 Android 联调构建为 'true'：允许读取 VITE_GIT_API_BASE_* 覆盖。
      * 正式发布构建由构建脚本显式置空；这里仍要求严格等于 'true'，避免 .env* 文件或进程环境意外开启覆盖。
      */
     readonly VITE_LANSTOCK_E2E?: string;
@@ -637,7 +637,7 @@ declare global {
 
 /**
  * 解析 Git API 基址覆盖：只有联调构建显式设置 VITE_LANSTOCK_E2E=true 时才生效。
- * 正式发布构建不设置该标志（build-android.mjs 会显式置空并清除 VITE_GIT_API_BASE_*），
+ * 正式发布构建不设置该标志（正式构建流程会显式置空并清除 VITE_GIT_API_BASE_*），
  * 因此即使环境变量或 .env* 文件里残留覆盖地址，正式桥接也只会使用官方 API 基址。
  * 参数按位置传入（联调标志、GitHub 基址、Gitee 基址、GitLab 基址），避免正式产物里残留
  * 环境变量名字面量，也便于构建时被静态折叠。

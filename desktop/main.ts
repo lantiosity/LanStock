@@ -434,7 +434,7 @@ async function bootstrap(): Promise<void> {
 
   const staticDir = resolveStaticDir();
   if (!fs.existsSync(path.join(staticDir, 'index.html'))) {
-    dialog.showErrorBox('LanStock 无法启动', `找不到界面资源目录：${staticDir}\n请先运行 pnpm run build:desktop。`);
+    dialog.showErrorBox('LanStock 无法启动', `找不到界面资源目录：${staticDir}\n请先完成桌面端构建。`);
     app.quit();
     return;
   }
