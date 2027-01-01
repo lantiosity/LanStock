@@ -979,7 +979,7 @@ describe('更新包格式与 OTA 优先级', () => {
   const version = '0.4.0';
   const electronVersion = '31.0.0';
 
-  it('优先选择新完整包（Windows .7z / Linux .tar.xz），旧格式仍可作为回退', () => {
+  it('优先选择新完整包（Windows .zip / Linux .tar.xz），历史 .7z 仍可作为回退', () => {
     const windowsZip = `LanStock-${version}-windows-x64-portable.zip`;
     const windows7z = `LanStock-${version}-windows-x64-portable.7z`;
     const windows = selectUpdateRelease(
@@ -988,7 +988,7 @@ describe('更新包格式与 OTA 优先级', () => {
       'windows',
       'x64'
     );
-    expect(windows?.asset).toMatchObject({ name: windows7z, packageKind: 'full' });
+    expect(windows?.asset).toMatchObject({ name: windowsZip, packageKind: 'full' });
 
     const linuxGz = `LanStock-${version}-linux-arm64.tar.gz`;
     const linuxXz = `LanStock-${version}-linux-arm64.tar.xz`;
@@ -1002,12 +1002,12 @@ describe('更新包格式与 OTA 优先级', () => {
 
     // 发布中只有旧格式时继续兼容回退。
     const legacyWindows = selectUpdateRelease(
-      [releaseFor(version, { assets: [assetFor(version, windowsZip)] })],
+      [releaseFor(version, { assets: [assetFor(version, windows7z)] })],
       '0.2.0-alpha.2',
       'windows',
       'x64'
     );
-    expect(legacyWindows?.asset).toMatchObject({ name: windowsZip, packageKind: 'full' });
+    expect(legacyWindows?.asset).toMatchObject({ name: windows7z, packageKind: 'full' });
     const legacyLinux = selectUpdateRelease(
       [releaseFor(version, { assets: [assetFor(version, linuxGz)] })],
       '0.2.0-alpha.2',

@@ -149,12 +149,12 @@ export function normalizeElectronVersion(raw: unknown): string {
 
 /**
  * 当前平台 / 架构可接受的完整包资产后缀，按优先级从高到低排列：
- * Windows 新 7z 完整包优先于旧 zip；Linux 新 tar.xz 完整包优先于旧 tar.gz；Android 仅 universal APK。
+ * Windows 新 zip 完整包优先于历史 7z 兼容包；Linux 新 tar.xz 完整包优先于旧 tar.gz；Android 仅 universal APK。
  */
 function archiveSuffix(platform: AppUpdatePlatform, arch: string): string[] {
   if (platform === 'windows') {
     if (arch !== 'x64' && arch !== 'arm64') return [];
-    return [`-windows-${arch}-portable.7z`, `-windows-${arch}-portable.zip`];
+    return [`-windows-${arch}-portable.zip`, `-windows-${arch}-portable.7z`];
   }
   if (platform === 'linux') {
     const label = linuxArchLabel(arch);
