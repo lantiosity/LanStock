@@ -41,6 +41,8 @@ export function QrScanner({ active, onActiveChange, onDetected, busy = false, cl
   const onDetectedRef = useRef(onDetected);
   const onActiveChangeRef = useRef(onActiveChange);
   const lastRef = useRef<{ text: string; at: number } | null>(null);
+  /** 串行化摄像头会话：上一轮的停止/清理完成前，不启动下一轮占用同一个 video 元素。 */
+  const cameraGateRef = useRef<Promise<void>>(Promise.resolve());
   const [error, setError] = useState<string>('');
   const [starting, setStarting] = useState(false);
   const [imageBusy, setImageBusy] = useState(false);
@@ -74,8 +76,61 @@ export function QrScanner({ active, onActiveChange, onDetected, busy = false, cl
       return;
     }
     let cancelled = false;
-    let controls: { stop: () => void } | null = null;
+    let settled = false;
+    let cleanupRequested = false;
+    let released = false;
+    let finishing: Promise<void> | null = null;
+    let controls: { stop: () => unknown } | null = null;
     let videoEl: HTMLVideoElement | null = null;
+    const previous = cameraGateRef.current.catch(() => undefined);
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    cameraGateRef.current = previous.then(() => gate);
+    const release = () => {
+      if (released) return;
+      released = true;
+      releaseGate();
+    };
+    const stopAndClear = async (): Promise<void> => {
+      const currentControls = controls;
+      controls = null;
+      if (currentControls) {
+        try {
+          // 部分 Android 设备的 stop() 会返回 Promise，必须异步等待并吞掉拒绝，避免 Unhandled Rejection。
+          await currentControls.stop();
+        } catch {
+          // 即使 stop 失败，下面仍会显式停止所有轨道并解绑视频元素。
+        }
+      }
+      const el = videoEl;
+      if (!el) return;
+      const stream = el.srcObject as MediaStream | null;
+      try {
+        el.pause();
+      } catch {
+        // ignore
+      }
+      try {
+        el.srcObject = null;
+      } catch {
+        // ignore
+      }
+      if (stream && typeof stream.getTracks === 'function') {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    const finishIfReady = () => {
+      if (finishing || !cleanupRequested || !settled) return;
+      finishing = stopAndClear().finally(release);
+    };
     setError('');
     setStarting(true);
     const hints = new Map<DecodeHintType, unknown>();
@@ -88,49 +143,43 @@ export function QrScanner({ active, onActiveChange, onDetected, busy = false, cl
     hints.set(DecodeHintType.TRY_HARDER, true);
     const reader = new BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 180, delayBetweenScanSuccess: 600 });
 
-    (async () => {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new DOMException('Insecure context', 'SecurityError');
-      }
-      videoEl = videoRef.current;
-      if (!videoEl) return;
-      controls = await reader.decodeFromConstraints(
-        { audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
-        videoEl,
-        (result) => {
-          if (cancelled || !result) return;
-          if (busyRef.current) return;
-          emit(result.getText(), 'camera');
+    void (async () => {
+      try {
+        // 等待上一轮摄像头会话完全停止并清理视频元素后再请求新流，避免旧流晚到覆盖新流。
+        await previous;
+        if (cancelled) return;
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new DOMException('Insecure context', 'SecurityError');
         }
-      );
-      if (cancelled) {
-        controls.stop();
-        return;
+        videoEl = videoRef.current;
+        if (!videoEl) return;
+        controls = await reader.decodeFromConstraints(
+          { audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+          videoEl,
+          (result) => {
+            if (cancelled || !result) return;
+            if (busyRef.current) return;
+            emit(result.getText(), 'camera');
+          }
+        );
+        if (cancelled) return;
+        setStarting(false);
+      } catch (err) {
+        if (cancelled) return;
+        setStarting(false);
+        setError(friendlyCameraError(err));
+        onActiveChangeRef.current(false);
+      } finally {
+        settled = true;
+        finishIfReady();
       }
-      setStarting(false);
-    })().catch((err) => {
-      if (cancelled) return;
-      setStarting(false);
-      setError(friendlyCameraError(err));
-      onActiveChangeRef.current(false);
-    });
+    })();
 
     return () => {
       cancelled = true;
+      cleanupRequested = true;
       setStarting(false);
-      try {
-        controls?.stop();
-      } catch {
-        // 忽略停止时的异常
-      }
-      if (videoEl) {
-        try {
-          videoEl.pause();
-        } catch {
-          // ignore
-        }
-        videoEl.srcObject = null;
-      }
+      finishIfReady();
     };
     // emit 通过 ref 读取最新回调；这里仅在 active 变化时重启摄像头
   }, [active]);
