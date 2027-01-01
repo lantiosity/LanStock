@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -126,6 +126,8 @@ export default function OrderImport() {
   const [batch, setBatch] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [enriching, setEnriching] = useState<{ done: number; total: number } | null>(null);
+  /** 同步锁：同一时刻只允许一个补全/入库/重置操作，避免同一事件循环内并发点击绕过状态判断。 */
+  const operationLockRef = useRef(false);
 
   const locations = useMemo(
     () => Array.from(new Set([settings.defaultLocation, ...items.filter((i) => !i.deletedAt).map((i) => i.location)].filter(Boolean))),
@@ -185,6 +187,7 @@ export default function OrderImport() {
   };
 
   const resetPreview = () => {
+    if (operationLockRef.current) return;
     setMeta(null);
     setDraft([]);
     setParseError('');
@@ -269,6 +272,8 @@ export default function OrderImport() {
       toast.info('当前订单信息完整', '所选含立创编号的行已有主图、参数与基础资料。');
       return;
     }
+    if (operationLockRef.current) return;
+    operationLockRef.current = true;
     const uniqueCount = new Set(targets.map((line) => normCode(line.lcscCode))).size;
     setEnriching({ done: 0, total: uniqueCount });
     try {
@@ -276,32 +281,45 @@ export default function OrderImport() {
         targets.map((line) => ({ lcscCode: line.lcscCode, productUrl: line.productUrl })),
         { onProgress: (done, total) => setEnriching({ done, total }) }
       );
-      const updates = new Map<string, DraftLine>();
+      const productsByKey = new Map<string, LcscProduct>();
       for (let i = 0; i < targets.length; i += 1) {
-        const line = targets[i];
         const product = batch.products[i];
         if (!product) continue;
-        const next = enrichDraftLine(line, product);
-        if ((parseMoney(line.priceInput) ?? 0) === 0 && product.price > 0) next.priceInput = String(product.price);
-        updates.set(line.key, next);
+        productsByKey.set(targets[i].key, product);
       }
-      if (updates.size > 0) {
-        setDraft((rows) => rows.map((r) => updates.get(r.key) ?? r));
-        const missing = targets.length - updates.size;
+      if (productsByKey.size > 0) {
+        // 在更新函数中基于“当前最新行”合并资料，保留补全期间用户已修改的数量、单价与勾选状态。
+        setDraft((rows) =>
+          rows.map((row) => {
+            const product = productsByKey.get(row.key);
+            if (!product) return row;
+            const next = enrichDraftLine(row, product);
+            if ((parseMoney(row.priceInput) ?? 0) === 0 && product.price > 0) {
+              next.priceInput = String(product.price);
+            }
+            return next;
+          })
+        );
+        const missing = targets.length - productsByKey.size;
         toast.success(
           '已从立创商城补全资料',
-          `成功补全 ${updates.size} 行的主图、参数与基础资料${missing > 0 ? `；${missing} 行未查到或查询失败，不影响继续入库` : ''}。`
+          `成功补全 ${productsByKey.size} 行的主图、参数与基础资料${missing > 0 ? `；${missing} 行未查到或查询失败，不影响继续入库` : ''}。`
         );
       } else {
         toast.warning('没有补全任何行', '可能是网络不可用、编号不存在或服务暂时不可达，不影响直接导入。');
       }
     } finally {
+      operationLockRef.current = false;
       setEnriching(null);
     }
   };
 
   const handleConfirm = async () => {
     if (!meta) return;
+    if (operationLockRef.current) {
+      toast.info('正在处理中', '请等待当前补全或入库操作完成。');
+      return;
+    }
     if (selectedRows.length === 0) {
       toast.warning('没有可入库的行', '请至少勾选一行未重复的订单明细。');
       return;
@@ -315,13 +333,14 @@ export default function OrderImport() {
       toast.warning('请填写默认库位');
       return;
     }
+    operationLockRef.current = true;
     setSubmitting(true);
     try {
       // 正常订单入库同样自动补全：对缺主图或参数的立创编号行查询商品详情。
       const pendingLines = selectedRows.filter(
         (line) => Boolean(normCode(line.lcscCode)) && (!line.imageUrl || Object.keys(line.params).length === 0)
       );
-      let enrichedByKey = new Map<string, DraftLine>();
+      const productsByKey = new Map<string, LcscProduct>();
       if (pendingLines.length > 0) {
         const uniqueCount = new Set(pendingLines.map((line) => normCode(line.lcscCode))).size;
         setEnriching({ done: 0, total: uniqueCount });
@@ -329,17 +348,23 @@ export default function OrderImport() {
           pendingLines.map((line) => ({ lcscCode: line.lcscCode, productUrl: line.productUrl })),
           { onProgress: (done, total) => setEnriching({ done, total }) }
         );
-        enrichedByKey = new Map(
-          pendingLines.flatMap((line, index) => {
-            const product = fetched.products[index];
-            return product ? [[line.key, enrichDraftLine(line, product)] as const] : [];
-          })
-        );
-        if (enrichedByKey.size > 0) {
-          setDraft((rows) => rows.map((row) => enrichedByKey.get(row.key) ?? row));
+        pendingLines.forEach((line, index) => {
+          const product = fetched.products[index];
+          if (product) productsByKey.set(line.key, product);
+        });
+        if (productsByKey.size > 0) {
+          setDraft((rows) =>
+            rows.map((row) => {
+              const product = productsByKey.get(row.key);
+              return product ? enrichDraftLine(row, product) : row;
+            })
+          );
         }
       }
-      const finalLines = selectedRows.map((line) => enrichedByKey.get(line.key) ?? line);
+      const finalLines = selectedRows.map((line) => {
+        const product = productsByKey.get(line.key);
+        return product ? enrichDraftLine(line, product) : line;
+      });
       const inputs = finalLines.map((line) => ({
         lcscCode: normCode(line.lcscCode),
         mpn: line.mpn.trim() || normCode(line.lcscCode),
@@ -380,6 +405,7 @@ export default function OrderImport() {
     } catch (err) {
       toast.error('入库失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
+      operationLockRef.current = false;
       setSubmitting(false);
       setEnriching(null);
     }
@@ -395,7 +421,7 @@ export default function OrderImport() {
         description="上传立创商城 / 嘉立创订单明细，或粘贴订单文本。系统会自动识别表头与订单号、对已入库的订单行去重，并在确认入库时自动补全立创主图、规格参数与缺失资料。"
         actions={
           meta ? (
-            <Button variant="secondary" icon={<RotateCcw size={15} />} onClick={resetPreview} disabled={submitting}>
+            <Button variant="secondary" icon={<RotateCcw size={15} />} onClick={resetPreview} disabled={submitting || enriching !== null}>
               重新导入
             </Button>
           ) : (
@@ -518,11 +544,11 @@ export default function OrderImport() {
             </div>
             <div className="preview-toolbar-actions">
               {missingInfoRows.length > 0 && (
-                <Button variant="secondary" size="sm" icon={<Sparkles size={15} />} onClick={() => void handleEnrich()} disabled={enriching !== null || submitting}>
+              <Button variant="secondary" size="sm" icon={<Sparkles size={15} />} onClick={() => void handleEnrich()} disabled={enriching !== null || submitting}>
                   {enriching ? `补全中 ${enriching.done}/${enriching.total}` : `从立创补全资料 (${missingInfoRows.length})`}
                 </Button>
               )}
-              <Button variant="ghost" size="sm" icon={<RotateCcw size={15} />} onClick={resetPreview} disabled={submitting}>
+              <Button variant="ghost" size="sm" icon={<RotateCcw size={15} />} onClick={resetPreview} disabled={submitting || enriching !== null}>
                 重新选择
               </Button>
             </div>
@@ -554,6 +580,7 @@ export default function OrderImport() {
                   list="order-location-list"
                   value={defaultLocation}
                   onChange={(e) => setDefaultLocation(e.target.value)}
+                  disabled={submitting || enriching !== null}
                   placeholder="例如 A-01"
                 />
                 <datalist id="order-location-list">
@@ -561,7 +588,7 @@ export default function OrderImport() {
                 </datalist>
               </Field>
               <Field label="批次 / 订单号" hint="默认使用解析到的订单号，可修改或留空" htmlFor="order-batch">
-                <Input id="order-batch" value={batch} onChange={(e) => setBatch(e.target.value)} placeholder="例如 SO20261228001" />
+                <Input id="order-batch" value={batch} onChange={(e) => setBatch(e.target.value)} placeholder="例如 SO20261228001" disabled={submitting || enriching !== null} />
               </Field>
             </div>
           </div>
@@ -606,7 +633,7 @@ export default function OrderImport() {
                             type="checkbox"
                             aria-label={`入库第 ${line.lineNo} 行`}
                             checked={line.include}
-                            disabled={line.duplicate}
+                            disabled={line.duplicate || submitting || enriching !== null}
                             onChange={(e) => updateDraft(line.key, { include: e.target.checked })}
                           />
                         </td>
@@ -641,7 +668,7 @@ export default function OrderImport() {
                             inputMode="numeric"
                             aria-label={`第 ${line.lineNo} 行数量`}
                             value={line.qtyInput}
-                            disabled={line.duplicate || !line.include}
+                            disabled={line.duplicate || !line.include || submitting || enriching !== null}
                             onChange={(e) => updateDraft(line.key, { qtyInput: e.target.value })}
                           />
                         </td>
@@ -656,7 +683,7 @@ export default function OrderImport() {
                               inputMode="decimal"
                               aria-label={`第 ${line.lineNo} 行单价`}
                               value={line.priceInput}
-                              disabled={line.duplicate || !line.include}
+                              disabled={line.duplicate || !line.include || submitting || enriching !== null}
                               onChange={(e) => updateDraft(line.key, { priceInput: e.target.value })}
                             />
                           </div>
@@ -692,14 +719,14 @@ export default function OrderImport() {
                 {invalidCount > 0 && (
                   <span className="confirm-warning"><AlertTriangle size={14} /> 有 {invalidCount} 行信息无效，请先修正或取消勾选</span>
                 )}
-                <Button variant="secondary" onClick={resetPreview} disabled={submitting}>
+                <Button variant="secondary" onClick={resetPreview} disabled={submitting || enriching !== null}>
                   取消
                 </Button>
                 <Button
                   icon={<CheckCircle2 size={17} />}
                   loading={submitting}
                   onClick={() => void handleConfirm()}
-                  disabled={selectedRows.length === 0 || invalidCount > 0}
+                  disabled={selectedRows.length === 0 || invalidCount > 0 || submitting || enriching !== null}
                 >
                   {submitting
                     ? enriching

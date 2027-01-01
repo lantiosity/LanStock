@@ -397,6 +397,11 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await expect(row).toContainText('NE555DR');
     await page.getByRole('button', { name: /确认入库 1 项/ }).click();
     await expect(page.locator('.order-confirm-actions .btn-primary')).toContainText('正在补全资料');
+    await expect(page.locator('.order-confirm-actions .btn-primary')).toBeDisabled();
+    await expect(page.locator('#order-location')).toBeDisabled();
+    await expect(page.locator('#order-batch')).toBeDisabled();
+    await expect(row.locator('input[type=number]').first()).toBeDisabled();
+    await expect(page.getByRole('button', { name: '重新选择' })).toBeDisabled();
     await expect(page).toHaveURL(/\/history\?focus=/, { timeout: 20_000 });
 
     await page.goto('/inventory');
@@ -412,6 +417,45 @@ test.describe('立创主图、参数补全与图标偏好', () => {
     await expect(drawer).toContainText('关键参数 2 项');
     await expect(drawer.locator('.param-grid')).toContainText('工作电压');
     await expect(drawer.locator('.param-grid')).toContainText('4.5V~16V');
+  });
+
+  test('订单预览手动补全期间锁定编辑，完成后保留用户修改的数量与单价', async ({ page }) => {
+    await mockLcscProduct(page, makeProduct(), 1200);
+    const csvPath = test.info().outputPath('order-enrich-edit.csv');
+    await fs.writeFile(
+      csvPath,
+      [
+        '订单编号,SO20261230002',
+        '下单时间,2026-12-29 10:00:00',
+        '商品编号,厂家型号,商品名称,品牌,封装,订购数量(修改后),发货数量,商品单价',
+        'C7593,NE555DR,旧描述,TI(德州仪器),SOIC-8,20,20,0.45'
+      ].join('\n'),
+      'utf8'
+    );
+
+    await page.goto('/inbound/order');
+    await page.locator('.file-drop input[type=file]').setInputFiles(csvPath);
+    const row = page.locator('.order-table tbody tr');
+    await expect(row).toHaveCount(1);
+    const qtyInput = row.locator('input[type=number]').nth(0);
+    const priceInput = row.locator('input[type=number]').nth(1);
+    await qtyInput.fill('7');
+    await priceInput.fill('2.5');
+
+    await page.getByRole('button', { name: /从立创补全资料/ }).click();
+    await expect(page.getByRole('button', { name: /补全中/ })).toBeDisabled();
+    await expect(row.locator('input[type=checkbox]')).toBeDisabled();
+    await expect(qtyInput).toBeDisabled();
+    await expect(priceInput).toBeDisabled();
+    await expect(page.locator('#order-location')).toBeDisabled();
+    await expect(page.getByRole('button', { name: '重新选择' })).toBeDisabled();
+    await expect(page.locator('.order-confirm-actions .btn-primary')).toBeDisabled();
+
+    await expect(row).toContainText('已补全', { timeout: 20_000 });
+    await expect(qtyInput).toBeEnabled();
+    await expect(priceInput).toBeEnabled();
+    await expect(qtyInput).toHaveValue('7');
+    await expect(priceInput).toHaveValue('2.5');
   });
 
   test('立创主图加载失败时回退为内置类目图标', async ({ page }) => {
