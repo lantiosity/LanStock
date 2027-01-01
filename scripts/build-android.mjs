@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import yauzl from 'yauzl';
 import { PACKAGE_VERSION, RELEASE_DIR, registerReleaseArtifact } from './lib/release.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -109,6 +110,64 @@ export async function findE2eWebResiduals(root = ROOT) {
   return found;
 }
 
+/** 直接检查 APK 内的 Web 资源是否含联调地址，避免 aapt2 缺失时误登记陈旧联调 APK。 */
+export async function apkContainsE2eMarker(apkPath) {
+  const marker = Buffer.from(E2E_GIT_BASE_URL, 'utf8');
+  return await new Promise((resolve, reject) => {
+    yauzl.open(apkPath, { lazyEntries: true, autoClose: true }, (openError, zip) => {
+      if (openError || !zip) {
+        reject(openError ?? new Error('无法打开 APK'));
+        return;
+      }
+      let settled = false;
+      const finish = (value, error) => {
+        if (settled) return;
+        settled = true;
+        try {
+          zip.close();
+        } catch {
+          // ignore
+        }
+        if (error) reject(error);
+        else resolve(value);
+      };
+      zip.on('error', (error) => finish(false, error));
+      zip.on('end', () => finish(false));
+      zip.on('entry', (entry) => {
+        const isWebAsset =
+          entry.fileName.startsWith('assets/public/') && /\.(?:js|html|json)$/i.test(entry.fileName);
+        if (settled || !isWebAsset) {
+          if (!settled) zip.readEntry();
+          return;
+        }
+        zip.openReadStream(entry, (streamError, stream) => {
+          if (streamError || !stream) {
+            finish(false, streamError ?? new Error('无法读取 APK 内 Web 资源'));
+            return;
+          }
+          let tail = Buffer.alloc(0);
+          stream.on('data', (chunk) => {
+            if (settled) return;
+            const combined = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+            if (combined.includes(marker)) {
+              stream.destroy();
+              finish(true);
+              return;
+            }
+            const keep = Math.max(0, marker.length - 1);
+            tail = keep > 0 ? combined.subarray(Math.max(0, combined.length - keep)) : Buffer.alloc(0);
+          });
+          stream.on('end', () => {
+            if (!settled) zip.readEntry();
+          });
+          stream.on('error', (error) => finish(false, error));
+        });
+      });
+      zip.readEntry();
+    });
+  });
+}
+
 const args = new Set(isMainModule() ? process.argv.slice(2) : []);
 const isE2e = args.has('--e2e');
 const skipWeb = args.has('--skip-web');
@@ -119,20 +178,32 @@ if (isMainModule() && (args.has('--help') || args.has('-h'))) {
 }
 
 let activeE2eSnapshot = null;
-async function handleInterruptedE2eBuild(signal) {
+let e2eCleanupPromise = null;
+function restoreE2eConfigurationAndCleanup() {
+  if (e2eCleanupPromise) return e2eCleanupPromise;
   const snapshot = activeE2eSnapshot;
   activeE2eSnapshot = null;
-  try {
+  e2eCleanupPromise = (async () => {
+    const restores = [];
     if (snapshot) {
-      await Promise.allSettled([
+      restores.push(
         fsp.writeFile(CAP_CONFIG, snapshot.config, 'utf8'),
         fsp.writeFile(MANIFEST, snapshot.manifest, 'utf8'),
         snapshot.envLocal !== null
           ? fsp.writeFile(ENV_LOCAL, snapshot.envLocal, 'utf8')
           : fsp.rm(ENV_LOCAL, { force: true })
-      ]);
+      );
     }
-    await cleanupE2eGeneratedArtifacts();
+    restores.push(cleanupE2eGeneratedArtifacts());
+    const results = await Promise.allSettled(restores);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  })();
+  return e2eCleanupPromise;
+}
+async function handleInterruptedE2eBuild(signal) {
+  try {
+    await restoreE2eConfigurationAndCleanup();
   } catch (error) {
     console.error(`清理联调构建产物失败：${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
@@ -395,8 +466,8 @@ async function main() {
   const onSigterm = () => { void handleInterruptedE2eBuild('SIGTERM'); };
   if (isE2e) {
     activeE2eSnapshot = { config: originalConfig, manifest: originalManifest, envLocal: originalEnvLocal };
-    process.once('SIGINT', onSigint);
-    process.once('SIGTERM', onSigterm);
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
   }
   let restoreFailure;
   try {
@@ -427,6 +498,17 @@ async function main() {
       const viteBuild = webBuildInvocation({ e2e: isE2e });
       run(viteBuild.command, viteBuild.args, viteBuild.options);
     }
+    if (!isE2e && skipWeb) {
+      if (!fs.existsSync(path.join(ROOT, 'dist-android'))) {
+        throw new Error('使用 --skip-web 正式构建前缺少 dist-android，请先执行正式 Web 资源构建。');
+      }
+      const residuals = await findE2eWebResiduals();
+      if (residuals.length > 0) {
+        throw new Error(
+          `检测到联调测试 Web 残留（${residuals.join('、')}），已拒绝在 --skip-web 下同步资源；请重新执行正式构建生成资源。`
+        );
+      }
+    }
     run(process.execPath, [CAP_CLI, 'sync', 'android']);
     if (!isE2e) {
       const residuals = await findE2eWebResiduals();
@@ -440,6 +522,9 @@ async function main() {
 
     const builtApk = path.join(ANDROID_DIR, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
     if (!fs.existsSync(builtApk)) throw new Error(`Gradle 未生成 APK：${builtApk}`);
+    if (!isE2e && (await apkContainsE2eMarker(builtApk))) {
+      throw new Error('检测到 APK 内含联调测试 Web 残留，已拒绝登记为正式发布包；请重新执行正式 Gradle 构建。');
+    }
 
     const expectedApplicationId = isE2e ? E2E_APPLICATION_ID : RELEASE_APPLICATION_ID;
     const actualApplicationId = readApkApplicationId(builtApk);
@@ -487,29 +572,25 @@ async function main() {
     }
   } finally {
     if (isE2e) {
-      activeE2eSnapshot = null;
-    }
-    const restores = [
-      fsp.writeFile(CAP_CONFIG, originalConfig, 'utf8'),
-      fsp.writeFile(MANIFEST, originalManifest, 'utf8')
-    ];
-    if (isE2e) {
-      restores.push(
-        originalEnvLocal !== null
-          ? fsp.writeFile(ENV_LOCAL, originalEnvLocal, 'utf8')
-          : fsp.rm(ENV_LOCAL, { force: true }),
-        cleanupE2eGeneratedArtifacts()
-      );
-    }
-    const results = await Promise.allSettled(restores);
-    if (isE2e) {
+      try {
+        await restoreE2eConfigurationAndCleanup();
+      } catch (error) {
+        restoreFailure = error;
+      }
       process.removeListener('SIGINT', onSigint);
       process.removeListener('SIGTERM', onSigterm);
+    } else {
+      const results = await Promise.allSettled([
+        fsp.writeFile(CAP_CONFIG, originalConfig, 'utf8'),
+        fsp.writeFile(MANIFEST, originalManifest, 'utf8')
+      ]);
+      // 原文件恢复失败先记录，在 finally 之外抛出，避免覆盖 try 中的原始构建错误。
+      restoreFailure = results.find((result) => result.status === 'rejected') ?? null;
     }
-    // 原文件恢复失败先记录，在 finally 之外抛出，避免覆盖 try 中的原始构建错误。
-    restoreFailure = results.find((result) => result.status === 'rejected') ?? null;
   }
-  if (restoreFailure) throw restoreFailure.reason;
+  if (restoreFailure) {
+    throw restoreFailure instanceof Error ? restoreFailure : restoreFailure.reason ?? restoreFailure;
+  }
   console.log(isE2e ? 'Android 联调测试包构建完成。' : 'Android 正式发布包构建完成。');
 }
 
