@@ -14,6 +14,8 @@ export interface NativeHttpClient {
 }
 
 const NATIVE_TIMEOUT_MS = 25_000;
+/** 立创主图代理允许的最大原始字节数；原生层会缓冲，但 JS 侧在 Base64 解码/复制前尽早拒绝。 */
+const NATIVE_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
 function abortError(): DOMException {
   return new DOMException('The operation was aborted.', 'AbortError');
@@ -144,12 +146,25 @@ export function createCapacitorFetch(
       headers,
       responseType: binary ? 'arraybuffer' : 'text',
       connectTimeout: NATIVE_TIMEOUT_MS,
-      readTimeout: NATIVE_TIMEOUT_MS
+      readTimeout: NATIVE_TIMEOUT_MS,
+      // 调用方要求手动处理重定向（如立创图片逐跳主机校验）时，必须关闭原生自动跟随。
+      ...(init.redirect === 'manual' ? { disableRedirects: true } : {})
     };
     if (data !== undefined) options.data = data;
 
     const pending = client.request(options);
     const response = await raceAbort(pending, init.signal ?? null);
+    if (binary && method !== 'HEAD' && accept.includes('image/')) {
+      const header = Object.entries(response.headers ?? {}).find(
+        ([key]) => key.toLowerCase() === 'content-length'
+      )?.[1];
+      const declared = Number(Array.isArray(header) ? header[0] : header);
+      const base64Bytes = typeof response.data === 'string' ? response.data.length : 0;
+      const estimatedBytes = base64Bytes > 0 ? Math.floor((base64Bytes * 3) / 4) : 0;
+      if ((Number.isFinite(declared) && declared > NATIVE_IMAGE_MAX_BYTES) || estimatedBytes > NATIVE_IMAGE_MAX_BYTES) {
+        throw new Error('主图响应超过大小限制');
+      }
+    }
     return buildResponse(response, binary);
   };
 }

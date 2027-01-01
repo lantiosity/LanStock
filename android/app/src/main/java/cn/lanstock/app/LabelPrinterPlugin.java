@@ -29,6 +29,8 @@ public class LabelPrinterPlugin extends Plugin {
     private static final int PRINT_WIDTH_CSS_PX = 733; // A4 210mm - 两侧各 8mm = 194mm @ 96dpi
     private static final int PRINT_HEIGHT_CSS_PX = 1060; // A4 297mm - 上下各 8mm = 281mm @ 96dpi
     private WebView printWebView;
+    private Runnable pendingPrint;
+    private boolean printBusy;
 
     @PluginMethod
     public void printHtml(PluginCall call) {
@@ -46,6 +48,11 @@ public class LabelPrinterPlugin extends Plugin {
             call.reject("当前页面不可用，无法启动打印");
             return;
         }
+        if (printBusy) {
+            call.reject("正在准备上一份标签打印，请稍候重试");
+            return;
+        }
+        printBusy = true;
         getActivity().runOnUiThread(() -> startPrint(call, html, finalJobName));
     }
 
@@ -58,6 +65,7 @@ public class LabelPrinterPlugin extends Plugin {
             settings.setJavaScriptEnabled(false);
             settings.setAllowFileAccess(false);
             settings.setAllowContentAccess(false);
+            settings.setBlockNetworkLoads(true);
             settings.setLoadsImagesAutomatically(true);
             webView.setAlpha(0.01f);
             webView.setClickable(false);
@@ -75,8 +83,12 @@ public class LabelPrinterPlugin extends Plugin {
                 public void onPageFinished(WebView view, String url) {
                     if (settled[0]) return;
                     settled[0] = true;
-                    view.postDelayed(() -> {
+                    Runnable task = () -> {
+                        pendingPrint = null;
                         try {
+                            if (getActivity() == null || getActivity().isFinishing() || getActivity().isDestroyed()) {
+                                throw new IllegalStateException("当前页面不可用");
+                            }
                             PrintManager printManager =
                                 (PrintManager) getActivity().getSystemService(Context.PRINT_SERVICE);
                             if (printManager == null) {
@@ -91,11 +103,16 @@ public class LabelPrinterPlugin extends Plugin {
                             printManager.print(jobName, adapter, attributes);
                             JSObject result = new JSObject();
                             result.put("started", true);
+                            printBusy = false;
                             call.resolve(result);
                         } catch (Exception error) {
+                            printBusy = false;
+                            cleanupWebView();
                             call.reject("无法启动系统打印", error.getMessage(), error);
                         }
-                    }, 250);
+                    };
+                    pendingPrint = task;
+                    view.postDelayed(task, 250);
                 }
 
                 @Override
@@ -106,6 +123,8 @@ public class LabelPrinterPlugin extends Plugin {
                 ) {
                     if (settled[0]) return;
                     settled[0] = true;
+                    printBusy = false;
+                    cleanupWebView();
                     call.reject("标签页面加载失败，无法打印");
                 }
             });
@@ -116,28 +135,42 @@ public class LabelPrinterPlugin extends Plugin {
             }
             getActivity().addContentView(webView, layoutParams);
             printWebView = webView;
+            webView.resumeTimers();
             webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
         } catch (Exception error) {
+            printBusy = false;
             cleanupWebView();
             call.reject("无法启动系统打印", error.getMessage(), error);
         }
     }
 
     private void cleanupWebView() {
-        if (printWebView == null) return;
+        WebView webView = printWebView;
+        printWebView = null;
+        if (webView == null) {
+            pendingPrint = null;
+            return;
+        }
+        if (pendingPrint != null) {
+            webView.removeCallbacks(pendingPrint);
+            pendingPrint = null;
+        }
         try {
-            ViewGroup parent = (ViewGroup) printWebView.getParent();
-            if (parent != null) parent.removeView(printWebView);
-            printWebView.stopLoading();
-            printWebView.destroy();
+            ViewGroup parent = (ViewGroup) webView.getParent();
+            if (parent != null) parent.removeView(webView);
+            webView.stopLoading();
+            webView.pauseTimers();
+            webView.clearHistory();
+            webView.clearCache(true);
+            webView.destroy();
         } catch (Exception ignored) {
             // 忽略清理失败，不影响下一次打印
         }
-        printWebView = null;
     }
 
     @Override
     protected void handleOnDestroy() {
+        printBusy = false;
         if (getActivity() != null) {
             getActivity().runOnUiThread(this::cleanupWebView);
         }

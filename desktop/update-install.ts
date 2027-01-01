@@ -112,6 +112,7 @@ async function fetchUpdateResponse(
     }
     if (target.protocol !== 'https:') throw new Error('更新源重定向地址必须使用 HTTPS');
     if (target.username || target.password) throw new Error('更新源重定向地址不合法');
+    if (target.port && target.port !== '443') throw new Error('更新源重定向地址只能使用 443 端口');
     if (!isAllowedUpdateRedirectHost(target.hostname)) throw new Error('更新源重定向到不受信任的主机');
     redirects += 1;
     currentUrl = target.toString();
@@ -331,27 +332,53 @@ export async function extractZipArchive(zipPath: string, destDir: string): Promi
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     let totalBytes = 0;
+    let entryCount = 0;
+    let zip: any = null;
+    const closeZip = () => {
+      try {
+        zip?.close();
+      } catch {
+        // 关闭句柄失败不覆盖原始错误。
+      }
+      zip = null;
+    };
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      closeZip();
       reject(error);
     };
-    yauzl.open(zipPath, { lazyEntries: true }, (openError: Error | null, zip: any) => {
-      if (openError || !zip) {
+    yauzl.open(zipPath, { lazyEntries: true }, (openError: Error | null, openedZip: any) => {
+      if (openError || !openedZip) {
         fail(new Error('无法读取更新包（ZIP 格式错误）'));
         return;
       }
+      zip = openedZip;
       zip.on('error', () => fail(new Error('更新包解压失败（ZIP 已损坏）')));
       zip.on('end', () => {
         if (!settled) {
           settled = true;
+          closeZip();
           resolve();
         }
       });
       zip.on('entry', (entry: any) => {
         if (settled) return;
         const rawName = String(entry.fileName ?? '').replace(/\\/g, '/');
-        if (!rawName || rawName.startsWith('/') || /^[A-Za-z]:/.test(rawName) || rawName.split('/').includes('..')) {
+        entryCount += 1;
+        if (entryCount > MAX_ARCHIVE_ENTRIES) {
+          fail(new Error('更新包条目数量超出限制'));
+          return;
+        }
+        if (
+          !rawName ||
+          rawName.startsWith('/') ||
+          /^[A-Za-z]:/.test(rawName) ||
+          rawName.includes(':') ||
+          hasControlChars(rawName) ||
+          rawName.split('/').includes('..') ||
+          rawName.split('/').some((segment) => segment !== '' && segment !== '.' && /[. ]$/.test(segment))
+        ) {
           fail(new Error('更新包包含不安全的文件路径'));
           return;
         }
@@ -710,7 +737,6 @@ function parseSevenZipListing(stdout: string): SevenZipListEntry[] {
   if (start < 0) throw new Error('无法读取更新包（7z 列表格式异常）');
   const entries: SevenZipListEntry[] = [];
   let fields: Record<string, string> | null = null;
-  let skippingMultiLine = false;
   const flush = () => {
     if (!fields) return;
     const current = fields;
@@ -720,6 +746,7 @@ function parseSevenZipListing(stdout: string): SevenZipListEntry[] {
     if (typeof rawPath !== 'string' || rawPath.length === 0) {
       throw new Error(ARCHIVE_UNSAFE_PATH_MESSAGE);
     }
+    if (hasControlChars(rawPath)) throw new Error(ARCHIVE_UNSAFE_PATH_MESSAGE);
     const rawSize = current.Size;
     const size = rawSize === undefined || rawSize === '' ? Number.NaN : Number(rawSize);
     if (!Number.isInteger(size) || size < 0) throw new Error('无法读取更新包（7z 列表格式异常）');
@@ -731,23 +758,21 @@ function parseSevenZipListing(stdout: string): SevenZipListEntry[] {
       anti: current.Anti === '+',
       link: Boolean(current['Symbolic Link'] || current['Hard Link'] || current.Link)
     });
+    if (entries.length > MAX_ARCHIVE_ENTRIES) throw new Error('更新包条目数量超出限制');
   };
   for (let i = start; i < lines.length; i += 1) {
     const line = lines[i];
-    if (skippingMultiLine) {
-      if (line === '}') skippingMultiLine = false;
-      continue;
-    }
     if (line.trim() === '') {
       flush();
       continue;
     }
-    if (line === '{') {
-      skippingMultiLine = true;
-      continue;
+    // 不解析 7z 的多行 `{ ... }` 块：文件名中的换行可借此夹带符号链接/加密条目绕过校验；
+    // 所有合法条目属性均为单行 `Key = Value`，其他形式一律拒绝。
+    if (line === '{' || line === '}' || line.trim() === '{' || line.trim() === '}') {
+      throw new Error('无法读取更新包（7z 列表格式异常）');
     }
     const eq = line.indexOf(' = ');
-    if (eq <= 0) continue;
+    if (eq <= 0) throw new Error('无法读取更新包（7z 列表格式异常）');
     const key = line.slice(0, eq);
     const value = line.slice(eq + 3);
     if (!fields) fields = {};
@@ -1024,6 +1049,9 @@ export async function consumeInstallErrorLog(
 }
 
 function psSingleQuote(value: string): string {
+  if (/[\u2018\u2019\u201A\u201B]/.test(value)) {
+    throw new Error('安装路径包含不支持的 Unicode 引号字符，无法安全生成更新脚本');
+  }
   return `'${value.replace(/'/g, "''")}'`;
 }
 
@@ -1139,6 +1167,7 @@ export function buildLinuxApplyScript(params: {
     '  exit 1',
     'fi',
     'if ! mv "$STAGED" "$TARGET"; then',
+    '  rm -rf "$TARGET"',
     '  if ! cp -a "$STAGED" "$TARGET"; then',
     '    rollback',
     "    write_error '复制新版本失败，已回滚到旧版本'",
@@ -1149,7 +1178,7 @@ export function buildLinuxApplyScript(params: {
     'chmod +x "$TARGET/$EXE" "$TARGET/chrome-sandbox" "$TARGET/chrome_crashpad_handler" "$TARGET/install-desktop.sh" 2>/dev/null || true',
     'cd "$TARGET" && nohup "./$EXE" >/dev/null 2>&1 &',
     'sleep 0.5',
-    'rm -rf "$BACKUP"',
+    'if [ -e "$TARGET/$EXE" ]; then rm -rf "$BACKUP"; fi',
     ''
   ].join('\n');
 }
@@ -1276,6 +1305,7 @@ export function buildLinuxOtaApplyScript(params: {
     '  exit 1',
     'fi',
     'if ! mv "$STAGED" "$APP"; then',
+    '  rm -rf "$APP"',
     '  if ! cp -a "$STAGED" "$APP"; then',
     '    rollback',
     "    write_error '复制新版本失败，已回滚到旧版本'",
@@ -1286,7 +1316,7 @@ export function buildLinuxOtaApplyScript(params: {
     'chmod +x "$TARGET/$EXE" "$TARGET/chrome-sandbox" "$TARGET/chrome_crashpad_handler" "$TARGET/install-desktop.sh" 2>/dev/null || true',
     'cd "$TARGET" && nohup "./$EXE" >/dev/null 2>&1 &',
     'sleep 0.5',
-    'rm -rf "$BACKUP"',
+    'if [ -e "$TARGET/$EXE" ]; then rm -rf "$BACKUP"; fi',
     ''
   ].join('\n');
 }

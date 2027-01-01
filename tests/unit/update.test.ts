@@ -1119,10 +1119,10 @@ describe('下载源测速', () => {
 
   it('并发 Range 测速，按耗时排序；宽限期未返回来源排在确认失败之前并保留为回退', async () => {
     const sources = [
-      source('slow', 'https://slow.example/file'),
-      source('fast', 'https://fast.example/file', 'github'),
-      source('bad', 'https://bad.example/file'),
-      source('hung', 'https://hung.example/file')
+      source('slow', 'https://gh-proxy.com/slow/file'),
+      source('fast', `https://github.com/lantiosity/LanStock/releases/download/v1/fast`),
+      source('bad', 'https://gh-proxy.com/bad/file'),
+      source('hung', 'https://gh-proxy.com/hung/file')
     ];
     const calls: Array<{ url: string; range?: string }> = [];
     const fetchImpl: UpdateFetchLike = vi.fn(async (url, init) => {
@@ -1164,8 +1164,8 @@ describe('下载源测速', () => {
 
   it('HEAD 模式仅测首字节延迟，不发送 Range 或读取正文', async () => {
     const sources = [
-      source('slow', 'https://slow.example/file'),
-      source('fast', 'https://fast.example/file', 'github')
+      source('slow', 'https://gh-proxy.com/slow/file'),
+      source('fast', `https://github.com/lantiosity/LanStock/releases/download/v1/fast`)
     ];
     const calls: Array<{ method?: string; range?: string }> = [];
     const fetchImpl: UpdateFetchLike = vi.fn(async (url, init) => {

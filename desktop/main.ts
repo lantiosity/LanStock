@@ -83,7 +83,8 @@ function isInternalUrl(url: string): boolean {
 }
 
 function resolveStaticDir(): string {
-  const override = process.env.LANSTOCK_STATIC_DIR?.trim();
+  // 打包后的正式桌面版不得被本地环境变量重定向到任意静态资源目录。
+  const override = app.isPackaged ? '' : process.env.LANSTOCK_STATIC_DIR?.trim();
   if (override) return path.resolve(override);
   const appPath = app.getAppPath();
   if (app.isPackaged) return path.join(appPath, 'dist');
@@ -110,9 +111,12 @@ async function startEmbeddedServer(staticDir: string): Promise<EmbeddedServer> {
     ['gitee', 'LANSTOCK_GIT_API_BASE_GITEE'],
     ['gitlab', 'LANSTOCK_GIT_API_BASE_GITLAB']
   ];
-  for (const [provider, envName] of envBaseNames) {
-    const override = process.env[envName]?.trim();
-    if (override) baseUrls[provider] = override;
+  // 仅开发/未打包运行允许覆盖 Git API 基址；正式版始终访问官方 API。
+  if (!app.isPackaged) {
+    for (const [provider, envName] of envBaseNames) {
+      const override = process.env[envName]?.trim();
+      if (override) baseUrls[provider] = override;
+    }
   }
   const git = Object.keys(baseUrls).length > 0 ? createGitService(undefined, { baseUrls }) : undefined;
   // 仅 Windows / Linux 支持自动更新；其它平台（如 macOS）明确降级为不支持，不映射为 Linux。

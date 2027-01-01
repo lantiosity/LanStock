@@ -50,6 +50,7 @@ public class AppUpdaterPlugin extends Plugin {
     private final AtomicBoolean downloadCancelled = new AtomicBoolean(false);
     private final AtomicBoolean downloadActive = new AtomicBoolean(false);
     private volatile HttpURLConnection activeConnection;
+    private final Object connectionLock = new Object();
 
     /** 下载被取消，或被新的下载请求取代。 */
     private static final class DownloadCancelledException extends Exception {
@@ -218,10 +219,13 @@ public class AppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void cancelDownload(PluginCall call) {
         boolean hadActive = downloadActive.get();
-        downloadCancelled.set(true);
-        downloadGeneration.incrementAndGet();
-        HttpURLConnection connection = activeConnection;
-        activeConnection = null;
+        HttpURLConnection connection;
+        synchronized (connectionLock) {
+            downloadCancelled.set(true);
+            downloadGeneration.incrementAndGet();
+            connection = activeConnection;
+            activeConnection = null;
+        }
         if (connection != null) {
             try {
                 connection.disconnect();
@@ -328,8 +332,9 @@ public class AppUpdaterPlugin extends Plugin {
             }
             if (isMirrorHost(host)) {
                 // 镜像地址形如 https://<mirror>/https://github.com/lantiosity/LanStock/releases/download/...
-                // 镜像路径内不允许任何百分号编码，并单独校验内嵌的官方 GitHub 下载地址。
-                if (!rawPath.equals(decodedPath)) return false;
+                // 与 shared/update.ts 保持同一口径：允许安全的百分号编码（如文件名中的 %20），
+                // 但解码后不得出现路径穿越/控制字符，并单独校验内嵌的官方 GitHub 下载地址。
+                if (!rawPath.startsWith("/https://")) return false;
                 URI embeddedUri = parseStrictHttpsUri(rawPath.substring(1));
                 if (!"github.com".equals(embeddedUri.getHost().toLowerCase(Locale.ROOT))) return false;
                 String embeddedRawPath = embeddedUri.getRawPath();
@@ -462,28 +467,34 @@ public class AppUpdaterPlugin extends Plugin {
             connection.setReadTimeout(60_000);
             connection.setRequestProperty("Accept", "application/octet-stream");
             connection.setRequestProperty("User-Agent", "LanStock-Updater");
-            if (generation == downloadGeneration.get()) activeConnection = connection;
+            synchronized (connectionLock) {
+                if (!isDownloadCurrent(generation)) {
+                    connection.disconnect();
+                    throw new DownloadCancelledException();
+                }
+                activeConnection = connection;
+            }
             int status;
             try {
                 ensureDownloadCurrent(generation);
                 status = connection.getResponseCode();
             } catch (Exception error) {
                 connection.disconnect();
-                if (generation == downloadGeneration.get() && activeConnection == connection) activeConnection = null;
+                clearActiveConnection(connection);
                 if (!isDownloadCurrent(generation)) throw new DownloadCancelledException();
                 throw error;
             }
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                 String location = connection.getHeaderField("Location");
                 connection.disconnect();
-                if (generation == downloadGeneration.get() && activeConnection == connection) activeConnection = null;
+                clearActiveConnection(connection);
                 if (location == null || location.trim().isEmpty()) throw new Exception("更新包下载重定向无效");
                 current = UrlPolicy.resolveRedirect(current, location);
                 continue;
             }
             if (status != 200) {
                 connection.disconnect();
-                if (generation == downloadGeneration.get() && activeConnection == connection) activeConnection = null;
+                clearActiveConnection(connection);
                 throw new Exception("下载更新包失败（HTTP " + status + "）");
             }
             return connection;
@@ -530,6 +541,12 @@ public class AppUpdaterPlugin extends Plugin {
             throw error;
         } finally {
             connection.disconnect();
+            clearActiveConnection(connection);
+        }
+    }
+
+    private void clearActiveConnection(HttpURLConnection connection) {
+        synchronized (connectionLock) {
             if (activeConnection == connection) activeConnection = null;
         }
     }

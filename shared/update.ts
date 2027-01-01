@@ -711,6 +711,7 @@ export function findUpdateChecksumSources(channels: UpdateChannelPayloads, versi
 /** 解析 SHA256SUMS.txt（支持 `sha256sum` 与二进制模式的 * 前缀，取路径 basename）。 */
 export function parseSha256Sums(text: string): Map<string, string> {
   const result = new Map<string, string>();
+  const conflicted = new Set<string>();
   for (const rawLine of String(text ?? '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
@@ -719,9 +720,11 @@ export function parseSha256Sums(text: string): Map<string, string> {
     const file = match[2].trim().replace(/\\/g, '/').split('/').pop();
     if (!file) continue;
     const digest = match[1].toLowerCase();
+    if (conflicted.has(file)) continue;
     const previous = result.get(file);
     if (previous && previous !== digest) {
       result.delete(file);
+      conflicted.add(file);
       continue;
     }
     if (!previous) result.set(file, digest);
@@ -756,26 +759,40 @@ async function probeOneSource(
   expectedSize: number,
   method: 'GET' | 'HEAD'
 ): Promise<boolean> {
-  if (method === 'HEAD') {
-    const response = await fetchImpl(url, {
-      method: 'HEAD',
-      headers: { Accept: 'application/octet-stream', 'User-Agent': 'LanStock-Updater' },
-      redirect: 'follow',
+  if (!isTrustedUpdateProbeUrl(url)) return false;
+  let current = url;
+  let redirects = 0;
+  let response: Response;
+  const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+  for (;;) {
+    response = await fetchImpl(current, {
+      method,
+      headers: {
+        Accept: 'application/octet-stream',
+        'User-Agent': 'LanStock-Updater',
+        ...(method === 'GET' ? { Range: `bytes=0-${sampleBytes - 1}` } : {})
+      },
+      redirect: 'manual',
       signal
     });
+    if (!redirectStatuses.has(response.status)) break;
+    const location = response.headers.get('location');
+    await response.body?.cancel().catch(() => undefined);
+    if (!location || redirects >= 5) return false;
+    let next: URL;
+    try {
+      next = new URL(location, current);
+    } catch {
+      return false;
+    }
+    if (!isTrustedUpdateProbeUrl(next.toString())) return false;
+    redirects += 1;
+    current = next.toString();
+  }
+  if (method === 'HEAD') {
     await response.body?.cancel().catch(() => undefined);
     return response.ok;
   }
-  const response = await fetchImpl(url, {
-    method: 'GET',
-    headers: {
-      Accept: 'application/octet-stream',
-      Range: `bytes=0-${sampleBytes - 1}`,
-      'User-Agent': 'LanStock-Updater'
-    },
-    redirect: 'follow',
-    signal
-  });
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
     return false;
@@ -797,6 +814,23 @@ async function probeOneSource(
   if (received <= 0) return false;
   if (expectedSize > 0) return received >= Math.min(sampleBytes, expectedSize);
   return true;
+}
+
+/**
+ * 更新探测只允许访问官方 GitHub 资产 / CDN 或内置镜像源；
+ * 重定向逐跳校验 HTTPS、443 端口、无凭据且命中相同白名单，避免被受控镜像引向内网或回环地址。
+ */
+function isTrustedUpdateProbeUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return false;
+    if (url.port && url.port !== '443') return false;
+    const host = url.hostname.toLowerCase();
+    if (host === 'github.com' || host.endsWith('.githubusercontent.com')) return true;
+    return UPDATE_GITHUB_MIRROR_PREFIXES.some((prefix) => new URL(prefix).hostname.toLowerCase() === host);
+  } catch {
+    return false;
+  }
 }
 
 /**
