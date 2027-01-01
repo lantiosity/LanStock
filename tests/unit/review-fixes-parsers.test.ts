@@ -25,6 +25,16 @@ describe('审阅问题回归：型号/金额/订单/二维码/BOM 解析边界',
     expect(parsed?.warnings.join(' ')).toContain('发货数量为 0');
   });
 
+  it('自由订单文本支持 $ 价格，且数量与货币价格同值时不会把价格归零或产生 NaN', () => {
+    const parsed = parseOrderFreeform(
+      ['C8734 STM32F103C8T6 5 ¥5', 'C25804 CL10B104KB8NNNC 5 $5'].join('\n')
+    );
+    expect(parsed?.lines).toHaveLength(2);
+    expect(parsed?.lines[0]).toMatchObject({ lcscCode: 'C8734', qty: 5, unitPrice: 5 });
+    expect(parsed?.lines[1]).toMatchObject({ lcscCode: 'C25804', qty: 5, unitPrice: 5 });
+    expect(parsed?.lines.every((line) => Number.isFinite(line.unitPrice))).toBe(true);
+  });
+
   it('空格分隔的键值二维码保留全部字段', () => {
     const parsed = parseQrPayload('pc:C8734 qty:10 pm:STM32F103C8T6 pdi:P-01 on:SO123');
     expect(parsed.kind).toBe('package');

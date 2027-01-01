@@ -355,15 +355,18 @@ export function parseOrderFreeform(text: string): ParsedOrder | null {
     if (!unitPrice) {
       // 取最后一个带小数点的金额 token（排除被识别为数量的 token）
       const rawTokens = rest.split(/\s+/);
-      const tokens = rawTokens.map((t) => t.replace(/[¥￥,，;；]/g, ''));
-      for (let i = tokens.length - 1; i >= 0; i--) {
-        const tok = tokens[i];
+      for (let i = rawTokens.length - 1; i >= 0; i--) {
         const rawTok = rawTokens[i] ?? '';
-        if (tok === qtyRaw.replace(/[¥￥,，]/g, '')) continue;
-        const isCurrencyAmount = /^[¥￥$]\s*\d+(?:\.\d{1,4})?$/.test(rawTok);
-        if ((isCurrencyAmount || /^\d+\.\d{1,4}$/.test(tok)) && !/^C\d+$/i.test(tok)) {
-          unitPrice = Number(tok);
-          break;
+        const currencyMatch = /^[¥￥$]\s*(\d+(?:\.\d{1,4})?)$/.exec(rawTok);
+        const tok = rawTok.replace(/[¥￥$,，;；]/g, '');
+        // 带货币符号的 token 明确是价格；即使数值与数量相同（如 `5 ¥5`）也不能当成数量跳过。
+        if (!currencyMatch && tok === qtyRaw.replace(/[¥￥$,，]/g, '')) continue;
+        if ((currencyMatch || /^\d+\.\d{1,4}$/.test(tok)) && !/^C\d+$/i.test(tok)) {
+          const price = Number(currencyMatch ? currencyMatch[1] : tok);
+          if (Number.isFinite(price) && price >= 0) {
+            unitPrice = price;
+            break;
+          }
         }
       }
     }
