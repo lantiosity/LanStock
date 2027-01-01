@@ -5,6 +5,7 @@ import { useServerStorage } from '@/context/ServerStorageContext';
 import { repo } from '@/db/repository';
 import { gitClient } from '@/lib/sync/client';
 import { gitSyncSessionKey, withSyncTargetBindingLock } from '@/lib/sync/engine';
+import { isSameSyncBinding } from '@/lib/sync/binding';
 import {
   cacheImageRecord,
   collectLcscImageUrls,
@@ -213,7 +214,7 @@ export function ImageSyncHost() {
         if (authBackoffUntilRef.current > Date.now()) {
           localOnly = true;
         } else {
-          const oauthSessionKey = gitSyncSessionKey(await repo.getSyncConfig());
+          const oauthBindingConfig = await repo.getSyncConfig();
           const auth = await prepareImageSyncGitConfig({
             loadConfig: () => repo.getSyncConfig(),
             refresh: (provider, refreshToken, clientId) =>
@@ -225,9 +226,10 @@ export function ImageSyncHost() {
                   repo.getServerStorageConfig(),
                   repo.getSyncConfig()
                 ]);
-                if (!oauthSessionKey || team?.enabled || !current) return false;
-                // 只有当前持久化配置仍是发起续期时的同一会话（仓库/令牌/口令等均未变化）才写入。
-                if (gitSyncSessionKey(current) !== oauthSessionKey) return false;
+                if (!oauthBindingConfig || team?.enabled || !current) return false;
+                // 仅校验仍绑定同一仓库；口令/加密设置在续期期间被修改时仍要保存新令牌，
+                // 否则上游已轮换生效的新 refreshToken 会丢失并导致必须重新授权。
+                if (!isSameSyncBinding(current, oauthBindingConfig)) return false;
                 await repo.saveSyncConfig({
                   ...current,
                   token: config.token,
@@ -235,6 +237,8 @@ export function ImageSyncHost() {
                   tokenExpiresAt: config.tokenExpiresAt,
                   refreshTokenExpiresAt: config.refreshTokenExpiresAt
                 });
+                config.encryption = current.encryption;
+                config.passphrase = current.passphrase;
                 return true;
               });
             }

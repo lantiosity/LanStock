@@ -1,26 +1,14 @@
 import type { ServerStorageConfig, SyncConfig } from '@/types';
 import { withSyncTargetBindingLock } from './engine';
+import { isSameSyncBinding } from './binding';
+
+export { isSameSyncBinding } from './binding';
 
 export type AutoSyncConfigTarget = {
   getServerStorageConfig(): Promise<ServerStorageConfig | null>;
   getSyncConfig(): Promise<SyncConfig | null>;
   saveSyncConfig(config: SyncConfig | null): Promise<void>;
 };
-
-/**
- * 自动同步开关只允许修改同一个 Git 同步绑定的 autoSync 字段。
- * 令牌续期、刷新令牌或安全设置可能已在后台更新，因此只写最新配置上的开关，不覆盖其它字段。
- */
-export function isSameSyncBinding(current: SyncConfig, expected: SyncConfig): boolean {
-  return (
-    current.provider === expected.provider &&
-    (current.repoId ?? '') === (expected.repoId ?? '') &&
-    (current.owner ?? '') === (expected.owner ?? '') &&
-    current.repo === expected.repo &&
-    (current.branch ?? '') === (expected.branch ?? '') &&
-    (current.createdAt ?? '') === (expected.createdAt ?? '')
-  );
-}
 
 export async function persistAutoSyncToggle(
   target: AutoSyncConfigTarget,

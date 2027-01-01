@@ -18,6 +18,7 @@ import { decodeSyncEnvelope, encodeSyncData, parseSyncEnvelope, SyncCryptoError,
 import { emptyMergeStats, mergeSyncData, stableStringify, type MergeStats } from './merge';
 import { refreshOAuthTokenIfNeeded } from './oauth-token';
 import { computeDataSignature, computeDeviceSignature } from './signature';
+import { isSameSyncBinding } from './binding';
 
 export const SYNC_FILE_PATH = 'lanstock-sync.json';
 export const SYNC_RETRY_LIMIT = 3;
@@ -577,6 +578,7 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
       return { ok: false, aborted: true, error: '尚未连接同步仓库，请先完成授权与仓库绑定' };
     }
     expectedKey = gitSyncSessionKey(base);
+    const expectedOAuthBinding = base;
     deps.onSessionKey?.(expectedKey);
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -592,6 +594,7 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
 
     const refreshed = await refreshOAuthTokenIfNeeded(base, {
       loadConfig: () => repo.getSyncConfig(),
+      now: () => nowFn().getTime(),
       refresh:
         deps.oauthRefresh ??
         (async () => {
@@ -603,16 +606,22 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
         return withSyncTargetBindingLock(async () => {
           const [team, current] = await Promise.all([repo.getServerStorageConfig(), repo.getSyncConfig()]);
           if (team?.enabled) throw new SyncSessionAbortedError('已启用团队服务器存储，已取消令牌续期');
-          if (!current || gitSyncSessionKey(current) !== expectedKey) {
+          // 续期 RTT 期间另一标签修改口令/加密设置时，令牌已在服务端轮换生效；
+          // 仅校验仓库绑定身份未变，并把新令牌写入最新配置，避免静默丢失新 refreshToken。
+          if (!current || !isSameSyncBinding(current, expectedOAuthBinding)) {
             throw new SyncSessionAbortedError('同步连接已变更，已取消令牌续期');
           }
-          await repo.saveSyncConfig({
+          const savedConfig: SyncConfig = {
             ...current,
             token: config.token,
             refreshToken: config.refreshToken,
             tokenExpiresAt: config.tokenExpiresAt,
             refreshTokenExpiresAt: config.refreshTokenExpiresAt
-          });
+          };
+          await repo.saveSyncConfig(savedConfig);
+          // 同步返回的续期结果继续沿用并发修改后的最新安全设置，后续步骤不会因旧口令被误判为断开。
+          config.encryption = current.encryption;
+          config.passphrase = current.passphrase;
           return true;
         });
       }

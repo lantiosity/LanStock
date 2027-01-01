@@ -727,4 +727,54 @@ describe('N11 写入成功后读取失败不回滚同步设置', () => {
     const afterRetry = await decodeSyncEnvelope(parseSyncEnvelope(git.content), 'new-pass-123');
     expect(afterRetry.items.some((item) => item.mpn === 'NEW-DATA')).toBe(true);
   });
+
+  it('OAuth 刷新 RTT 期间口令被另一标签修改：仍保存已轮换的新 refreshToken 并保留新口令', async () => {
+    const repo = await makeRepo();
+    await addItem(repo, 'BASE', 1);
+    await repo.saveSyncConfig(
+      syncConfig({
+        encryption: true,
+        passphrase: 'old-pass-123',
+        token: 'ghu-access-old',
+        refreshToken: 'ghr-refresh-old',
+        tokenExpiresAt: fixedNow().getTime() - 1000,
+        refreshTokenExpiresAt: fixedNow().getTime() + 86_400_000
+      })
+    );
+    const git = new FakeGit();
+    const started = deferred();
+    const gate = deferred();
+    const oauthRefresh = vi.fn(async () => {
+      started.resolve();
+      await gate.promise;
+      return {
+        token: 'ghu-access-new',
+        refreshToken: 'ghr-refresh-new',
+        expiresIn: 3600,
+        refreshTokenExpiresIn: 86_400
+      };
+    });
+    const task = runGitSyncTask({ repo, git, oauthRefresh, now: fixedNow });
+    await started.promise;
+    // 模拟另一标签在刷新请求 RTT 期间修改同步口令（不改变仓库绑定身份）。
+    await withSyncTargetBindingLock(async () => {
+      const current = await repo.getSyncConfig();
+      await repo.saveSyncConfig({ ...current!, passphrase: 'new-pass-456' });
+    });
+    gate.resolve();
+    const outcome = await task;
+    expect(oauthRefresh).toHaveBeenCalledTimes(1);
+    expect(oauthRefresh).toHaveBeenCalledWith('github', 'ghr-refresh-old', undefined);
+    const saved = await repo.getSyncConfig();
+    expect(saved).toMatchObject({
+      token: 'ghu-access-new',
+      refreshToken: 'ghr-refresh-new',
+      encryption: true,
+      passphrase: 'new-pass-456'
+    });
+    expect(outcome.ok).toBe(true);
+    expect(git.putCalls).toBe(1);
+    const uploaded = await decodeSyncEnvelope(parseSyncEnvelope(git.content), 'new-pass-456');
+    expect(uploaded.items.some((item) => item.mpn === 'BASE')).toBe(true);
+  });
 });
