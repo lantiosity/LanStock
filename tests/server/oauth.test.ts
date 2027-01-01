@@ -112,7 +112,7 @@ describe('OAuth 设备授权服务：开始授权', () => {
     expect(calls[0].init?.method).toBe('POST');
     expect(headersOf(calls[0])['Accept']).toBe('application/json');
     expect(headersOf(calls[0])['Content-Type']).toBe('application/x-www-form-urlencoded');
-    expect(headersOf(calls[0])['User-Agent']).toBe('LanStock/0.2.0');
+    expect(headersOf(calls[0])['User-Agent']).toBe('LanStock/0.2.1');
     expect(startBody(calls[0]).get('client_id')).toBe(GITHUB_CLIENT_ID);
     expect(startBody(calls[0]).has('scope')).toBe(false);
     expect(startBody(calls[0]).toString()).not.toContain('repo');
