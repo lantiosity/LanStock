@@ -397,7 +397,7 @@ interface GitContext {
 }
 
 interface GitCallSpec {
-  method: 'GET' | 'POST' | 'PUT' | 'PATCH';
+  method: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH';
   url: string;
   headers: Record<string, string>;
   body?: string;
@@ -1272,7 +1272,6 @@ const GIT_BATCH_RETRY_LIMIT = 3;
 type ValidatedBatchFile = {
   path: string;
   contentBase64: string;
-  contentText: string;
 };
 
 /** 批量文件只接受 UTF-8 文本（立创主图资产 JSON）；二进制内容不适用于该接口。 */
@@ -1295,7 +1294,7 @@ function validateBatchFiles(value: unknown): ValidatedBatchFile[] {
     if (byteLength > GIT_BATCH_MAX_FILE_BYTES) {
       throw badRequest(`文件内容过大：${filePath}（单个文件最多 8MB）`);
     }
-    files.push({ path: filePath, contentBase64, contentText: decodeBase64Utf8(contentBase64) });
+    files.push({ path: filePath, contentBase64 });
   }
   return files;
 }
@@ -1364,7 +1363,7 @@ async function putGitHubFiles(
           path: file.path,
           mode: '100644',
           type: 'blob',
-          content: file.contentText
+          content: decodeBase64Utf8(file.contentBase64)
         }))
       })
     });
@@ -1406,11 +1405,18 @@ async function putGitHubFiles(
   throw new GitServiceError(409, 'CONFLICT', FILE_CONFLICT_MESSAGE);
 }
 
-async function listGitLabPaths(ctx: GitContext, token: string, repo: RepoRef, directory: string): Promise<Set<string>> {
+async function listGitLabPaths(
+  ctx: GitContext,
+  token: string,
+  repo: RepoRef,
+  directory: string,
+  maxPages: number
+): Promise<{ paths: Set<string>; complete: boolean; pages: number }> {
   const base = ctx.apiBases.gitlab;
   const project = encodeURIComponent(gitlabProjectRef(repo));
   const paths = new Set<string>();
-  for (let page = 1; page <= 100; page += 1) {
+  if (maxPages <= 0) return { paths, complete: false, pages: 0 };
+  for (let page = 1; page <= maxPages; page += 1) {
     const params = new URLSearchParams({
       ref: repo.branch,
       recursive: directory ? 'true' : 'false',
@@ -1420,16 +1426,36 @@ async function listGitLabPaths(ctx: GitContext, token: string, repo: RepoRef, di
     if (directory) params.set('path', directory);
     const url = `${base}/projects/${project}/repository/tree?${params.toString()}`;
     const res = await callGitApi(ctx, 'gitlab', token, { method: 'GET', url, headers: gitlabHeaders(token) });
-    if (res.status === 404) break;
+    if (res.status === 404) return { paths, complete: true, pages: page };
     if (!res.ok) throw mapGitHttpStatus('gitlab', res.status, res.message);
     if (!Array.isArray(res.data)) throw upstreamFormatError('gitlab');
     for (const entry of res.data) {
       const row = asRecord(entry);
       if (row?.type === 'blob' && typeof row.path === 'string') paths.add(row.path);
     }
-    if (res.data.length < 100) break;
+    if (res.data.length < 100) return { paths, complete: true, pages: page };
   }
-  return paths;
+  return { paths, complete: false, pages: maxPages };
+}
+
+/** 文件树被截断/分页预算用尽时的精确兜底：HEAD 单个文件元数据判断是否存在。 */
+async function gitLabFileExists(
+  ctx: GitContext,
+  token: string,
+  repo: RepoRef,
+  filePath: string
+): Promise<boolean> {
+  const base = ctx.apiBases.gitlab;
+  const project = encodeURIComponent(gitlabProjectRef(repo));
+  const url = `${base}/projects/${project}/repository/files/${encodeURIComponent(filePath)}?ref=${encodeURIComponent(repo.branch)}`;
+  const res = await callGitApi(ctx, 'gitlab', token, {
+    method: 'HEAD',
+    url,
+    headers: gitlabHeaders(token)
+  });
+  if (res.status === 404) return false;
+  if (!res.ok) throw mapGitHttpStatus('gitlab', res.status, res.message);
+  return true;
 }
 
 async function putGitLabFiles(
@@ -1449,8 +1475,21 @@ async function putGitLabFiles(
 
   for (let attempt = 0; attempt < GIT_BATCH_RETRY_LIMIT; attempt += 1) {
     const existingPaths = new Set<string>();
+    const completeDirectories = new Set<string>();
+    // 所有目录共享一个分页预算（100 页/次提交），彻底避免“目录数 × 100 页 × 重试”的请求放大；
+    // 预算耗尽或文件树未完整枚举时，对剩余请求路径逐一做精确存在性检查，不会因超过 10,000 条而静默截断。
+    let pageBudget = 100;
     for (const directory of directories) {
-      for (const found of await listGitLabPaths(ctx, token, repo, directory)) existingPaths.add(found);
+      const listing = await listGitLabPaths(ctx, token, repo, directory, pageBudget);
+      for (const found of listing.paths) existingPaths.add(found);
+      pageBudget -= listing.pages;
+      if (listing.complete) completeDirectories.add(directory);
+    }
+    for (const file of files) {
+      if (existingPaths.has(file.path)) continue;
+      const directory = file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : '';
+      if (completeDirectories.has(directory)) continue;
+      if (await gitLabFileExists(ctx, token, repo, file.path)) existingPaths.add(file.path);
     }
     const missing = files.filter((file) => !existingPaths.has(file.path));
     const existing = allPaths.filter((filePath) => !missing.some((file) => file.path === filePath));

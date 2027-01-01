@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
 import {
   GitServiceError,
   createGitService,
@@ -265,5 +266,68 @@ describe('Git 多文件单提交 API', () => {
       })
     ).rejects.toThrow(/重复路径/);
     expect(calls).toHaveLength(0);
+  });
+
+  it('GitLab：分页预算 100 页用尽后对未完整枚举的目录逐个 HEAD 精确判定，不因超过 1 万条截断漏判', async () => {
+    const batchFiles = [
+      { path: 'dir-a/existing.json', contentBase64: Buffer.from('{"a":1}').toString('base64') },
+      { path: 'dir-b/new.json', contentBase64: Buffer.from('{"b":2}').toString('base64') }
+    ];
+    let treeCalls = 0;
+    const headCalls: string[] = [];
+    const { git, calls } = makeFetch((call) => {
+      if (call.method === 'GET' && call.url.includes('/repository/tree')) {
+        treeCalls += 1;
+        const page = Number(new URL(call.url).searchParams.get('page') ?? '1');
+        // 每个目录都返回整页 100 条，迫使分页预算在 100 页（10,000 条）处耗尽。
+        return json(
+          Array.from({ length: 100 }, (_, index) => ({
+            path: `dir-a/page-${page}-${index}.json`,
+            type: 'blob'
+          }))
+        );
+      }
+      if (call.method === 'HEAD' && call.url.includes('/repository/files/')) {
+        headCalls.push(call.url);
+        const decoded = decodeURIComponent(call.url);
+        return new Response(null, { status: decoded.includes('/repository/files/dir-a/existing.json?') ? 200 : 404 });
+      }
+      if (call.method === 'POST' && call.url.endsWith('/repository/commits')) return json({ id: 'commit-after-head' });
+      throw new Error(`unexpected ${call.method} ${call.url}`);
+    });
+    const result = await git.putFiles!({
+      provider: 'gitlab',
+      token: GL_TOKEN,
+      repo: glRepo,
+      message: 'sync: 大批量主图',
+      files: batchFiles
+    });
+    expect(result).toEqual({
+      commit: 'commit-after-head',
+      created: ['dir-b/new.json'],
+      existing: ['dir-a/existing.json']
+    });
+    expect(treeCalls).toBe(100);
+    expect(headCalls).toHaveLength(2);
+    expect(headCalls.every((url) => url.includes('?ref=main'))).toBe(true);
+    const post = calls.filter((call) => call.method === 'POST' && call.url.endsWith('/repository/commits'));
+    expect(post).toHaveLength(1);
+    const body = JSON.parse(post[0].body!);
+    expect(body.actions).toEqual([
+      {
+        action: 'create',
+        file_path: 'dir-b/new.json',
+        content: batchFiles[1].contentBase64,
+        encoding: 'base64'
+      }
+    ]);
+  });
+
+  it('批量校验不预解码 Base64 文本，仅 GitHub 构建 Tree 时按需解码', () => {
+    const source = fs.readFileSync(new URL('../../server/git.ts', import.meta.url), 'utf8');
+    expect(source).not.toContain('contentText');
+    expect(source).toContain('decodeBase64Utf8(file.contentBase64)');
+    expect(source).toContain("method: 'HEAD'");
+    expect(source).toContain('completeDirectories');
   });
 });

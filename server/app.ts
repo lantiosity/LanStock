@@ -418,6 +418,33 @@ export function createApp(options: CreateAppOptions = {}): Express {
       next(error);
     }
   };
+  // Git 大请求体需要 Base64 解码与合并，限制同时处理数量，避免大量未认证请求并发解析造成堆内存峰值。
+  const MAX_CONCURRENT_GIT_WRITES = 2;
+  let activeGitWrites = 0;
+  const waitingGitWrites: Array<() => void> = [];
+  const acquireGitWriteSlot = (req: Request, res: Response, next: NextFunction): void => {
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (activeGitWrites > 0) activeGitWrites -= 1;
+      const waiter = waitingGitWrites.shift();
+      if (waiter) waiter();
+    };
+    const start = () => {
+      if (res.writableEnded || res.destroyed || req.destroyed) {
+        const waiter = waitingGitWrites.shift();
+        if (waiter) waiter();
+        return;
+      }
+      activeGitWrites += 1;
+      res.once('finish', release);
+      res.once('close', release);
+      next();
+    };
+    if (activeGitWrites < MAX_CONCURRENT_GIT_WRITES) start();
+    else waitingGitWrites.push(start);
+  };
 
   /* ------------------------------ 健康检查 ------------------------------ */
 
@@ -699,6 +726,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.post(
     '/api/git/file/put',
+    acquireGitWriteSlot,
     gitPutJsonParser,
     wrap(async (req, res) => {
       const body = readJsonObject(req);
@@ -729,6 +757,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.post(
     '/api/git/files/put',
+    acquireGitWriteSlot,
     gitPutJsonParser,
     wrap(async (req, res) => {
       const body = readJsonObject(req);
