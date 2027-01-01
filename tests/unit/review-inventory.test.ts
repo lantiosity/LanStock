@@ -591,6 +591,71 @@ describe('M-5.2 零库存元数据改价：写入 delta:0 成本调整流水，�
     const moves = await repo.db.movements.where('itemId').equals(itemId).toArray();
     expect(replayStockCost(moves).stock).toBe(5);
   });
+
+  it('无先序入库流水的零库存条目盘点后撤销恢复初始单价，连续调价乱序撤销恢复最早原价', async () => {
+    const repo = setup('initial-cost-replay');
+    await repo.init();
+    const imported = await repo.importRows(
+      [
+        importRow({ lcscCode: 'C50006', mpn: 'INITIAL-COUNT', location: 'Z-06', batch: '', qty: 0, unitCost: 5 }),
+        importRow({ lcscCode: 'C50007', mpn: 'TWO-PRICES', location: 'Z-07', batch: '', qty: 0, unitCost: 5 })
+      ],
+      'merge',
+      { actor: '测试', createdAt: '2026-12-01T00:00:00.000Z' }
+    );
+    expect(imported.created).toBe(2);
+    const items = await repo.db.items.toArray();
+    const countItem = items.find((row) => row.lcscCode === 'C50006')!;
+    const priceItem = items.find((row) => row.lcscCode === 'C50007')!;
+    {
+      const count = await repo.adjustStock(countItem.id, 10, {
+        actor: '测试',
+        title: '盘点',
+        createdAt: '2026-12-02T00:00:00.000Z'
+      });
+      expect(count.item).toMatchObject({ stock: 10, unitCost: 5 });
+      await repo.undoOperation(count.operation.id, { actor: '测试', createdAt: '2026-12-03T00:00:00.000Z' });
+      expect(await repo.db.items.get(countItem.id)).toMatchObject({ stock: 0, unitCost: 5 });
+      const countMoves = await repo.db.movements.where('itemId').equals(countItem.id).toArray();
+      expect(replayStockCost(countMoves)).toEqual({ stock: 0, unitCost: 5, hasMovements: true });
+    }
+    {
+      const first = await repo.importRows(
+        [importRow({ lcscCode: 'C50007', mpn: 'TWO-PRICES', location: 'Z-07', batch: '', qty: 0, unitCost: 8 })],
+        'metadata',
+        { actor: '测试', createdAt: '2026-12-02T00:00:00.000Z' }
+      );
+      const second = await repo.importRows(
+        [importRow({ lcscCode: 'C50007', mpn: 'TWO-PRICES', location: 'Z-07', batch: '', qty: 0, unitCost: 12 })],
+        'metadata',
+        { actor: '测试', createdAt: '2026-12-03T00:00:00.000Z' }
+      );
+      await repo.undoOperation(first.metadataOperation!.id, { actor: '测试', createdAt: '2026-12-04T00:00:00.000Z' });
+      await repo.undoOperation(second.metadataOperation!.id, { actor: '测试', createdAt: '2026-12-05T00:00:00.000Z' });
+      expect(await repo.db.items.get(priceItem.id)).toMatchObject({ stock: 0, unitCost: 5 });
+      const priceMoves = await repo.db.movements.where('itemId').equals(priceItem.id).toArray();
+      expect(replayStockCost(priceMoves)).toEqual({ stock: 0, unitCost: 5, hasMovements: true });
+    }
+  });
+
+  it('syncfix 系统校正单禁止撤销，避免生成悬空冲正单', async () => {
+    const repo = setup('undo-syncfix');
+    await repo.init();
+    const syncfixId = 'syncfix-op-test';
+    await repo.db.operations.put({
+      id: syncfixId,
+      kind: 'adjust',
+      method: 'system',
+      title: '同步冲突校正',
+      ref: '',
+      project: '',
+      actor: '系统',
+      note: '',
+      createdAt: '2026-12-01T00:00:00.000Z'
+    });
+    await expect(repo.undoOperation(syncfixId, { actor: '测试' })).rejects.toThrow(/同步冲突校正|不能撤销/);
+    expect(await repo.db.operations.count()).toBe(1);
+  });
 });
 
 /* ------------------------------ M-5.3：合并导入单一事务 ------------------------------ */

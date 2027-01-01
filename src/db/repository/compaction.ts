@@ -1,6 +1,7 @@
 import type { HistoryCompaction, Item, Movement, Operation, SyncData } from '@/types';
 import { normalizeAliasMap } from '@/lib/sync/aliases';
 import { planHistoryCompaction } from '@/lib/sync/compaction';
+import { syncDataContentSignature } from '@/lib/sync/engine';
 import { STORAGE_KEYS } from '@/lib/constants';
 import type { RepositoryCore } from './core';
 import type { HistoryCompactionResult } from './types';
@@ -60,7 +61,7 @@ export function parseHistoryCompaction(value: unknown): HistoryCompaction | unde
  */
 export async function compactHistory(
   core: RepositoryCore,
-  options: { cutoffAt: string; actor?: string; now?: Date }
+  options: { cutoffAt: string; actor?: string; now?: Date; expectedSnapshotSignature?: string }
 ): Promise<HistoryCompactionResult> {
   const result = await core.runExclusive(async () => {
     // 团队服务器模式以服务器快照为准，禁止在本机缓存上执行不可逆的流水压缩。
@@ -113,6 +114,12 @@ export async function compactHistory(
             : [],
           historyCompaction: parseHistoryCompaction(compactionRow?.value)
         };
+        if (
+          options.expectedSnapshotSignature !== undefined &&
+          syncDataContentSignature(snapshot) !== options.expectedSnapshotSignature
+        ) {
+          throw new Error('备份生成后本机数据已发生变化，已取消历史流水压缩；请重新导出备份后再试');
+        }
         const plan = planHistoryCompaction(snapshot, {
           cutoffAt: options.cutoffAt,
           actor: options.actor,

@@ -7,6 +7,8 @@ import { validateSyncData } from '@/lib/sync/crypto';
 import { planHistoryCompaction, HistoryCompactionError } from '@/lib/sync/compaction';
 import { mergeSyncData, replayStockCost } from '@/lib/sync/merge';
 import { normalizeBackupData } from '@/db/repository/backup';
+import { shortHash } from '@/lib/utils';
+import { syncDataContentSignature } from '@/lib/sync/engine';
 
 const T = (day: number, hour = 0): string => new Date(Date.UTC(2026, 0, day, hour)).toISOString();
 const CUTOFF = T(15);
@@ -495,6 +497,79 @@ describe('历史流水压缩（期初结转）规划', () => {
     expect(again.items.find((row) => row.id === 'item-s')?.stock).toBe(10);
     expect(again.movements.some((movement) => movement.isReversal || movement.id === 'mv-undo-a')).toBe(false);
   });
+
+  it('多包装入库单仅部分包装被 sourceKey 去重并结转后撤销：只中和被去重包装冲正，保留有效包装扣减', () => {
+    const itemS = item('item-pack', 'PACK-PART', { stock: 20, unitCost: 10 });
+    const opA = op('op-pack-a', 'inbound', T(1), 'scan');
+    const opB = op('op-pack-b', 'inbound', T(1), 'scan');
+    const mvB1 = mv('mv-pack-b1', 'op-pack-b', 'item-pack', 'in', 10, 10, T(1), {
+      source: 'scan',
+      sourceKey: 'pdi:PACK-SAME'
+    });
+    const mvA = mv('mv-pack-a', 'op-pack-a', 'item-pack', 'in', 10, 10, T(1, 5), {
+      source: 'scan',
+      sourceKey: 'pdi:PACK-SAME'
+    });
+    const mvB2 = mv('mv-pack-b2', 'op-pack-b', 'item-pack', 'in', 10, 10, T(1, 10), {
+      source: 'scan',
+      sourceKey: 'pdi:PACK-OTHER'
+    });
+    const packageData: SyncData = {
+      schemaVersion: 1,
+      generatedAt: T(2),
+      items: [itemS],
+      movements: [mvB1, mvA, mvB2],
+      operations: [opB, opA],
+      devices: [],
+      itemAliases: {},
+      suppressedMovementIds: []
+    };
+    const deduped = mergeSyncData(packageData, packageData).merged;
+    expect(deduped.movements.map((movement) => movement.id).sort()).toEqual(['mv-pack-a', 'mv-pack-b2']);
+    expect(deduped.sourceKeySuppressedMovementIds).toEqual(['mv-pack-b1']);
+    expect(replayStockCost(deduped.movements).stock).toBe(20);
+
+    const compacted = planHistoryCompaction(deduped, {
+      cutoffAt: T(5),
+      now: NOW,
+      compactionId: 'compact-partial-pack'
+    }).data;
+    expect(replayStockCost(compacted.movements).stock).toBe(20);
+
+    const reversalId = (opId: string, mvId: string) =>
+      `undo-mv-${shortHash(`undo-mv|${opId}|${mvId}`)}${shortHash(`undo-mv-v2|${opId}|${mvId}`)}`;
+    const undoOp = op('undo-pack-b', 'reversal', T(6), 'undo', { reversesOperationId: 'op-pack-b' });
+    const undoB1 = mv(reversalId('op-pack-b', 'mv-pack-b1'), 'undo-pack-b', 'item-pack', 'out', -10, 10, T(6), {
+      source: 'system',
+      isReversal: true,
+      reversesOperationId: 'op-pack-b'
+    });
+    const undoB2 = mv(reversalId('op-pack-b', 'mv-pack-b2'), 'undo-pack-b', 'item-pack', 'out', -10, 10, T(6), {
+      source: 'system',
+      isReversal: true,
+      reversesOperationId: 'op-pack-b'
+    });
+    const offlineUndo: SyncData = {
+      schemaVersion: 1,
+      generatedAt: T(7),
+      items: [itemS],
+      movements: [mvB1, mvB2, undoB1, undoB2],
+      operations: [opB, undoOp],
+      devices: []
+    };
+    const merged = mergeSyncData(compacted, offlineUndo).merged;
+    const movementIds = merged.movements.map((movement) => movement.id);
+    expect(movementIds).toContain(undoB2.id);
+    expect(movementIds).not.toContain(undoB1.id);
+    expect(merged.items.find((row) => row.id === 'item-pack')?.stock).toBe(10);
+    expect(replayStockCost(merged.movements).stock).toBe(10);
+    expect(merged.suppressedMovementIds).toEqual(expect.arrayContaining(['mv-pack-b1', undoB1.id]));
+    expect(() => validateSyncData(merged)).not.toThrow();
+
+    const again = mergeSyncData(merged, offlineUndo).merged;
+    expect(again.items.find((row) => row.id === 'item-pack')?.stock).toBe(10);
+    expect(again.movements.map((movement) => movement.id)).not.toContain(undoB1.id);
+  });
 });
 
 /* ------------------------------ 仓储持久化 ------------------------------ */
@@ -602,5 +677,61 @@ describe('仓储层历史流水压缩与备份', () => {
     expect(cleared.historyCompaction).toBeUndefined();
     expect(cleared.suppressedMovementIds).toEqual([]);
     expect(cleared.movements).toEqual([]);
+  });
+
+  it('备份快照签名不匹配时取消压缩，期间新增的旧时间流水不会被压平丢失', async () => {
+    const repo = await setupRepo();
+    const base = {
+      lcscCode: 'C1002',
+      mpn: 'COMPACT-CONCURRENT',
+      brand: '',
+      pkg: '',
+      category: '',
+      description: '',
+      params: {},
+      datasheetUrl: '',
+      productUrl: '',
+      imageUrl: '',
+      supplier: '',
+      location: 'A-01',
+      batch: '',
+      qty: 10,
+      unitCost: 2,
+      minStock: 0,
+      moq: 0,
+      notes: ''
+    };
+    await repo.inbound([base], { method: 'manual', actor: '甲', createdAt: T(1) });
+    await repo.inbound([{ ...base, qty: 5, unitCost: 4 }], { method: 'manual', actor: '甲', createdAt: T(20) });
+    const exported = await repo.runExclusive(() => repo.loadSyncData());
+    const exportedSignature = syncDataContentSignature(exported);
+    const beforeCount = exported.movements.length;
+
+    // 备份导出后、压缩开始前，另一路径又写入一条结转时间之前的流水。
+    await repo.inbound([{ ...base, qty: 2, unitCost: 3 }], { method: 'manual', actor: '乙', createdAt: T(3) });
+    const beforeReject = await repo.loadSyncData();
+    await expect(
+      repo.compactHistory({
+        cutoffAt: CUTOFF,
+        actor: '测试员',
+        now: NOW,
+        expectedSnapshotSignature: exportedSignature
+      })
+    ).rejects.toThrow(/备份生成后本机数据已发生变化/);
+    const afterReject = await repo.loadSyncData();
+    expect(afterReject.movements).toHaveLength(beforeReject.movements.length);
+    expect(afterReject.movements).toHaveLength(beforeCount + 1);
+    expect(afterReject.historyCompaction).toBeUndefined();
+    expect(afterReject.items.find((row) => row.mpn === 'COMPACT-CONCURRENT')?.stock).toBe(17);
+
+    const refreshed = await repo.loadSyncData();
+    await expect(
+      repo.compactHistory({
+        cutoffAt: CUTOFF,
+        actor: '测试员',
+        now: NOW,
+        expectedSnapshotSignature: syncDataContentSignature(refreshed)
+      })
+    ).resolves.toMatchObject({ compactedMovements: 2, openingMovements: 1 });
   });
 });

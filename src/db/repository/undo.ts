@@ -28,6 +28,9 @@ export async function undoOperation(core: RepositoryCore, operationId: string, o
     if (original.id.startsWith('opening-op-')) {
       throw new Error('期初结转单据不能撤销；如需恢复压缩前的完整历史，请使用压缩前导出的完整备份');
     }
+    if (original.id.startsWith('syncfix-op-')) {
+      throw new Error('同步冲突校正单由系统自动生成，不能撤销；如需调整库存，请使用盘点功能');
+    }
       const operations = await core.db.operations.toArray();
       if (operations.some((o) => o.reversesOperationId === operationId)) {
         throw new Error('该单据已撤销，请勿重复操作');

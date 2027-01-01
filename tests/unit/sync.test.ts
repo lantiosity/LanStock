@@ -568,6 +568,74 @@ describe('合并算法', () => {
       expect(merged.items.find((item) => item.id === 'i1')?.stock).toBe(5);
     }
   });
+
+  it('同步剥离 syncfix 时一并移除指向它的历史冲正单与冲正流水，避免悬空引用与库存流失', () => {
+    const item = itemBase({ id: 'i1', stock: 0, unitCost: 10 });
+    const syncfixOp = {
+      id: 'syncfix-op-test',
+      kind: 'adjust' as const,
+      method: 'system' as const,
+      title: '同步冲突校正',
+      ref: '',
+      project: '',
+      actor: '系统',
+      note: '',
+      createdAt: '2026-01-01T02:00:00.000Z'
+    };
+    const syncfixMv = movementBase({
+      id: 'syncfix-mv-test',
+      itemId: 'i1',
+      delta: 5,
+      operationId: syncfixOp.id,
+      type: 'adjust',
+      source: 'system',
+      unitCost: 10,
+      createdAt: '2026-01-01T02:00:00.000Z'
+    });
+    const undoOp = {
+      id: 'undo-op-syncfix',
+      kind: 'reversal' as const,
+      method: 'undo' as const,
+      title: '撤销同步冲突校正',
+      ref: '',
+      project: '',
+      actor: '我',
+      note: '',
+      createdAt: '2026-01-01T03:00:00.000Z',
+      reversesOperationId: syncfixOp.id
+    };
+    const undoMv = movementBase({
+      id: 'undo-mv-syncfix',
+      itemId: 'i1',
+      delta: -5,
+      operationId: undoOp.id,
+      type: 'out',
+      source: 'system',
+      unitCost: 10,
+      isReversal: true,
+      reversesOperationId: syncfixOp.id,
+      createdAt: '2026-01-01T03:00:00.000Z'
+    });
+    const full = {
+      ...emptySyncData('2026-01-01T04:00:00.000Z'),
+      items: [item],
+      movements: [syncfixMv, undoMv],
+      operations: [syncfixOp, undoOp]
+    };
+    const undoOnly = {
+      ...emptySyncData('2026-01-01T04:00:00.000Z'),
+      items: [item],
+      movements: [undoMv],
+      operations: [undoOp]
+    };
+    for (const snapshot of [full, undoOnly]) {
+      const merged = mergeSyncData(snapshot, emptySyncData('2026-01-01T05:00:00.000Z')).merged;
+      expect(merged.movements).toEqual([]);
+      expect(merged.operations).toEqual([]);
+      expect(merged.items.find((row) => row.id === 'i1')?.stock).toBe(0);
+      expect(() => validateSyncData(merged)).not.toThrow();
+    }
+  });
 });
 
 describe('同步引擎（模拟 Git 远端）', () => {

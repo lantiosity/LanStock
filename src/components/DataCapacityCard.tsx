@@ -4,6 +4,7 @@ import { ArrowRight, CheckCircle2, Gauge, History, Info, TriangleAlert } from 'l
 import { useApp } from '@/context/AppContext';
 import { useToast } from '@/context/ToastContext';
 import { repo } from '@/db/repository';
+import { syncDataContentSignature } from '@/lib/sync/engine';
 import { Badge, type BadgeTone } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Field, Select } from '@/components/ui/Field';
@@ -134,11 +135,17 @@ export function DataCapacityCard() {
     setCompacting(true);
     setCompactionError('');
     try {
-      // 先导出当前完整备份（含活动流水与历史压缩元数据），成功触发下载后再执行不可逆压缩。
-      const snapshot = await repo.loadSyncData();
-      await downloadJsonFile(buildLocalBackupPayload(snapshot, settings.workspaceName), backupFileName());
+      // 固定备份对应的结转时间与数据基线：先短暂加锁取得一致快照，导出成功后仅在
+      // 本机业务内容仍与该快照完全一致时执行压缩；期间有同步/写入则取消并提示重试，绝不压平未入备份的流水。
       const cutoffAt = new Date(Date.now() - retentionMs).toISOString();
-      const result = await repo.compactHistory({ cutoffAt, actor: settings.actorName });
+      const snapshot = await repo.runExclusive(() => repo.loadSyncData());
+      const expectedSnapshotSignature = syncDataContentSignature(snapshot);
+      await downloadJsonFile(buildLocalBackupPayload(snapshot, settings.workspaceName), backupFileName());
+      const result = await repo.compactHistory({
+        cutoffAt,
+        actor: settings.actorName,
+        expectedSnapshotSignature
+      });
       await refresh();
       setCompactionOpen(false);
       toast.success(

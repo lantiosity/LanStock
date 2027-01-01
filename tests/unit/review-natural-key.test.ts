@@ -672,4 +672,53 @@ describe('真实仓储：两台设备离线各自入库同自然键物料后合�
     expect(reversed.items).toEqual(merged.items);
     expect(mergeSyncData(merged, merged).merged.items).toEqual(merged.items);
   });
+
+  it('别名折叠采纳更晚 lww 修改时仍保留 canonical.naturalKeyHistory，避免旧归档与重建条目再次误合并', () => {
+    const canonical = makeItem({
+      id: 'item-c',
+      createdAt: T(1),
+      updatedAt: T(5),
+      deletedAt: T(5),
+      lww: '0000000000005:000000:dev-c',
+      naturalKeyHistory: [
+        { id: 'item-a', createdAt: T(1), deletedAt: T(2) },
+        { id: 'item-c', createdAt: T(1), deletedAt: T(5) }
+      ]
+    });
+    const aliasExtra = makeItem({
+      id: 'item-extra',
+      createdAt: T(1),
+      updatedAt: T(8),
+      deletedAt: null,
+      lww: '0000000000008:000000:dev-extra',
+      notes: '离线旧别名上的较新修改'
+    });
+    const local = syncData({ items: [canonical] });
+    const remote: SyncData = {
+      ...syncData({ items: [aliasExtra] }),
+      itemAliases: { 'item-extra': 'item-c' }
+    };
+    const folded = mergeSyncData(local, remote).merged;
+    expect(folded.items).toHaveLength(1);
+    const survivor = folded.items[0];
+    expect(survivor).toMatchObject({
+      id: 'item-c',
+      deletedAt: T(5),
+      lww: '0000000000008:000000:dev-extra~merged',
+      notes: '离线旧别名上的较新修改'
+    });
+    expect(survivor.naturalKeyHistory).toEqual(canonical.naturalKeyHistory);
+
+    // B 在 [T3,∞) 活跃：与 C 重叠但与历史成员 A 不重叠，必须继续独立保留为第二条。
+    const rebuilt = makeItem({
+      id: 'item-b',
+      createdAt: T(3),
+      updatedAt: T(3),
+      deletedAt: null,
+      lww: '0000000000003:000000:dev-b'
+    });
+    const merged = mergeSyncData(folded, syncData({ items: [rebuilt] })).merged;
+    expect(merged.items).toHaveLength(2);
+    expect(merged.items.map((item) => item.id).sort()).toEqual(['item-b', 'item-c']);
+  });
 });

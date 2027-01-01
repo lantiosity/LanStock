@@ -256,6 +256,10 @@ export default function History() {
 
   const handleUndo = async (view: OperationView) => {
     const op = view.operation;
+    if (op.id.startsWith('opening-op-') || op.id.startsWith('syncfix-op-')) {
+      toast.error('无法撤销', '系统结转或同步冲突校正单据不能撤销；如需调整库存，请使用盘点功能。');
+      return;
+    }
     const kindLabel = KIND_META[op.kind].label;
     const isCostOnly = view.movements.length > 0 && view.movements.every((m) => m.delta === 0);
     const description =
@@ -414,7 +418,8 @@ export default function History() {
                   const Icon = meta.icon;
                   const isOpen = expanded.has(op.id);
                   const isFocus = focusId === op.id;
-                  const canUndo = op.kind !== 'reversal' && !view.reversed;
+                  const systemProtected = op.id.startsWith('opening-op-') || op.id.startsWith('syncfix-op-');
+                  const canUndo = op.kind !== 'reversal' && !view.reversed && !systemProtected;
                   const previewLabels = view.movements.slice(0, 3);
                   return (
                     <article key={op.id} id={`op-${op.id}`} className={cn('history-card card', isOpen && 'is-open', isFocus && 'is-focused', view.reversed && 'is-reversed')}>
@@ -564,6 +569,9 @@ export default function History() {
                               )}
                               {op.kind === 'reversal' && (
                                 <span className="history-action-note"><ShieldAlert size={15} /> 冲正单不可再次撤销</span>
+                              )}
+                              {systemProtected && !view.reversed && (
+                                <span className="history-action-note"><ShieldAlert size={15} /> 系统结转或同步校正单不可撤销</span>
                               )}
                             </div>
                           </div>

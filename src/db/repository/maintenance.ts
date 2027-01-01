@@ -1,6 +1,6 @@
 import type { Item, Movement, Operation } from '@/types';
 import type { ItemAliasMap } from '@/lib/sync/aliases';
-import { normalizeAliasMap } from '@/lib/sync/aliases';
+import { compactAliasMap, normalizeAliasMap } from '@/lib/sync/aliases';
 import { replayStockCost } from '@/lib/sync/merge';
 import { STORAGE_KEYS } from '@/lib/constants';
 import type { RepositoryCore } from './core';
@@ -25,13 +25,14 @@ export async function clearDemoData(core: RepositoryCore): Promise<{ items: numb
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     return core.db.transaction('rw', core.db.items, core.db.movements, core.db.operations, core.db.meta, async () => {
-      const [allItems, allMovements, allOperations, suppressedMovementRow, suppressedItemRow, suppressedOperationRow] = await Promise.all([
+      const [allItems, allMovements, allOperations, suppressedMovementRow, suppressedItemRow, suppressedOperationRow, aliasRow] = await Promise.all([
         core.db.items.toArray(),
         core.db.movements.toArray(),
         core.db.operations.toArray(),
         core.db.meta.get(STORAGE_KEYS.suppressedMovementIds),
         core.db.meta.get(STORAGE_KEYS.suppressedItemIds),
-        core.db.meta.get(STORAGE_KEYS.suppressedOperationIds)
+        core.db.meta.get(STORAGE_KEYS.suppressedOperationIds),
+        core.db.meta.get(STORAGE_KEYS.itemAliases)
       ]);
       const demoMovements = allMovements.filter((m) => m.isDemo);
       const remainingMovements = allMovements.filter((m) => !m.isDemo);
@@ -104,6 +105,23 @@ export async function clearDemoData(core: RepositoryCore): Promise<{ items: numb
       for (const movement of demoMovements) suppressedMovements.add(movement.id);
       const suppressedItems = new Set(normalizeIdList(suppressedItemRow?.value));
       for (const itemId of itemsToDelete) suppressedItems.add(itemId);
+      // 已归并的演示别名条目也必须进入墓碑：旧设备快照仍携带 itemAliases 中指向已删除主条目的别名 ID 时，
+      // 若只墓碑主条目，别名 ID 会因没有归并目标而以旧库存复活。
+      const deletedItemIds = new Set(itemsToDelete);
+      const remainingAliases: ItemAliasMap = {};
+      for (const [oldId, targetId] of Object.entries(compactAliasMap(Object.entries(normalizeAliasMap(aliasRow?.value))))) {
+        if (deletedItemIds.has(oldId) || deletedItemIds.has(targetId)) {
+          suppressedItems.add(oldId);
+          if (deletedItemIds.has(targetId)) suppressedItems.add(targetId);
+        } else {
+          Object.defineProperty(remainingAliases, oldId, {
+            value: targetId,
+            enumerable: true,
+            writable: true,
+            configurable: true
+          });
+        }
+      }
       const suppressedOperations = new Set(normalizeIdList(suppressedOperationRow?.value));
       for (const operation of demoOperations) suppressedOperations.add(operation.id);
       if (suppressedMovements.size > 0) {
@@ -114,6 +132,11 @@ export async function clearDemoData(core: RepositoryCore): Promise<{ items: numb
       }
       if (suppressedOperations.size > 0) {
         await core.db.meta.put({ key: STORAGE_KEYS.suppressedOperationIds, value: Array.from(suppressedOperations).sort() });
+      }
+      if (Object.keys(remainingAliases).length > 0) {
+        await core.db.meta.put({ key: STORAGE_KEYS.itemAliases, value: remainingAliases });
+      } else {
+        await core.db.meta.delete(STORAGE_KEYS.itemAliases);
       }
       if (itemsToUpdate.length) {
         await core.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });

@@ -295,14 +295,32 @@ function replayStockState(movements: Movement[]): { stock: number; unitCost: num
   }
   const hasEffectiveMovement = sorted.some((m) => !undoneMovementIds.has(m.id));
   if (!hasEffectiveMovement) {
-    // 只有被成对移除的成本调价/冲正时，重放空列表不能把原始初始成本清零：
-    // 取最后一条成本冲正所恢复的 unitCost（即原调价前的 costBefore）。
-    const restoredCost = sorted
-      .filter((m) => undoneMovementIds.has(m.id) && m.delta === 0 && isRawReversal(m))
-      .map((m) => m.unitCost)
-      .filter((value) => Number.isFinite(value) && value >= 0)
-      .pop();
-    if (restoredCost !== undefined) cost = restoredCost;
+    // 所有有效流水都被成对撤销时，重放空列表必须恢复初始成本，不能清零，
+    // 也不能按冲正时间倒序取到后一次调价恢复的中间值：
+    // - 早期盘点/调价的原始流水按时间最早的一条携带“操作前成本”；
+    // - 缺少原始流水时退回最早一条冲正所恢复的成本。
+    const undoneOriginals = sorted.filter(
+      (m) =>
+        undoneMovementIds.has(m.id) &&
+        !isRawReversal(m) &&
+        (rawCountTarget(m) !== undefined || m.delta === 0)
+    );
+    const earliestOriginal = undoneOriginals[0];
+    if (earliestOriginal) {
+      const restored =
+        earliestOriginal.delta === 0 &&
+        typeof earliestOriginal.costBefore === 'number' &&
+        Number.isFinite(earliestOriginal.costBefore) &&
+        earliestOriginal.costBefore >= 0
+          ? earliestOriginal.costBefore
+          : earliestOriginal.unitCost;
+      if (Number.isFinite(restored) && restored >= 0) cost = restored;
+    } else {
+      const earliestReversal = sorted.find((m) => undoneMovementIds.has(m.id) && isRawReversal(m));
+      if (earliestReversal && Number.isFinite(earliestReversal.unitCost) && earliestReversal.unitCost >= 0) {
+        cost = earliestReversal.unitCost;
+      }
+    }
   }
   return {
     stock,
@@ -481,7 +499,8 @@ function dedupeSourceKeyInbounds(
   suppressed: Set<string>,
   protectedCompactionUndoTargets: Set<string> = new Set(),
   compactionCutoffMs?: number,
-  sourceKeySuppressed: Set<string> = new Set()
+  sourceKeySuppressed: Set<string> = new Set(),
+  partialSourceKeyCompactionUndoTargets: Set<string> = new Set()
 ): {
   touchedItemIds: Set<string>;
   suppressedMovementIds: Set<string>;
@@ -491,6 +510,12 @@ function dedupeSourceKeyInbounds(
   const dropped: Movement[] = [];
   const duplicateGroups: SourceKeyDuplicateGroup[] = [];
   const sourceDedupedByOp = new Map<string, Movement[]>();
+  const originalMovementsByOp = new Map<string, Movement[]>();
+  for (const movement of movementMap.values()) {
+    const list = originalMovementsByOp.get(movement.operationId);
+    if (list) list.push(movement);
+    else originalMovementsByOp.set(movement.operationId, [movement]);
+  }
   const dropMovement = (id: string): void => {
     const m = movementMap.get(id);
     if (!m) return;
@@ -503,15 +528,17 @@ function dedupeSourceKeyInbounds(
   for (const id of Array.from(suppressed)) {
     const m = movementMap.get(id);
     if (!m) continue;
+    const isPreCutoff =
+      compactionCutoffMs !== undefined &&
+      Number.isFinite(Date.parse(m.createdAt)) &&
+      Date.parse(m.createdAt) < compactionCutoffMs;
     if (
       m.type === 'in' &&
       m.delta > 0 &&
       normalizedRef(m.sourceKey) &&
-      !(
-        compactionCutoffMs !== undefined &&
-        Number.isFinite(Date.parse(m.createdAt)) &&
-        Date.parse(m.createdAt) < compactionCutoffMs
-      )
+      // 结转前已被 sourceKey 去重、随后又被结转元数据抑制的原流水仍带有源包装标记；
+      // 必须继续纳入去重明细，才能在部分去重跨结转撤销时精确中和对应冲正。
+      (sourceKeySuppressed.has(m.id) || !isPreCutoff)
     ) {
       sourceKeySuppressed.add(m.id);
       const dedupedList = sourceDedupedByOp.get(m.operationId);
@@ -638,7 +665,7 @@ function dedupeSourceKeyInbounds(
     }
     if (target.kind !== 'inbound') continue;
     const remaining = remainingCountByOp.get(targetId) ?? 0;
-    if (remaining === 0) {
+    if (remaining === 0 && !partialSourceKeyCompactionUndoTargets.has(targetId)) {
       // 整个入库单因 sourceKey 去重被覆盖：旧设备离线撤销该单时只保留原单用于追溯，冲正流水无效。
       for (const m of reverseMovements) {
         suppressed.add(m.id);
@@ -651,6 +678,15 @@ function dedupeSourceKeyInbounds(
     if (dedupedLines.length === 0) continue;
     const dropIds = new Set<string>();
     const unmatchedDeduped: Movement[] = [];
+    // 已确认属于其它保留原流水的确定性冲正 ID：属性兜底只服务旧版非确定性 ID 的冲正，
+    // 绝不能在去重包装的冲正已被前序清理时误吞有效包装的确定性冲正。
+    const protectedReversalIds = new Set<string>();
+    const dedupedIds = new Set(dedupedLines.map((movement) => movement.id));
+    for (const original of originalMovementsByOp.get(targetId) ?? []) {
+      if (!dedupedIds.has(original.id)) {
+        protectedReversalIds.add(deterministicReversalMovementId(targetId, original.id));
+      }
+    }
     // 第一步按确定性冲正 ID 一一配对，确保同规格多包装不会互相误伤。
     for (const dm of dedupedLines) {
       const expectedId = deterministicReversalMovementId(targetId, dm.id);
@@ -660,7 +696,7 @@ function dedupeSourceKeyInbounds(
     }
     // 兼容旧快照中非确定性 ID 的冲正：按属性逐条消费，仍保持严格 1 对 1。
     for (const m of reverseMovements) {
-      if (dropIds.has(m.id)) continue;
+      if (dropIds.has(m.id) || protectedReversalIds.has(m.id)) continue;
       const index = unmatchedDeduped.findIndex(
         (dm) => dm.itemId === m.itemId && dm.delta === -m.delta && Math.abs(dm.unitCost - m.unitCost) < 1e-9
       );
@@ -1051,6 +1087,11 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     folded.id = rootId;
     folded.createdAt = canonical.createdAt;
     folded.deletedAt = canonical.deletedAt;
+    const preservedHistory = uniqueLifetimes(
+      [canonical, ...newerExtras].flatMap((item) => item.naturalKeyHistory ?? [])
+    );
+    if (preservedHistory.length > 0) folded.naturalKeyHistory = preservedHistory;
+    else delete folded.naturalKeyHistory;
     itemMap.set(rootId, folded);
   }
   const operationMap = unionAppendOnly(local.operations, remote.operations);
@@ -1075,12 +1116,29 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
       .filter((m) => m.id.startsWith('syncfix-mv-'))
       .map((m) => m.id)
   );
-  for (const id of Array.from(movementMap.keys())) {
-    if (id.startsWith('syncfix-mv-')) movementMap.delete(id);
+  const syncFixOperationIds = new Set(
+    Array.from(operationMap.keys()).filter((id) => id.startsWith('syncfix-op-'))
+  );
+  const stripOperationIds = new Set(syncFixOperationIds);
+  const stripMovementIds = new Set(
+    Array.from(movementMap.keys()).filter((id) => id.startsWith('syncfix-mv-'))
+  );
+  for (const [id, operation] of operationMap) {
+    if (operation.reversesOperationId?.startsWith('syncfix-op-')) stripOperationIds.add(id);
   }
-  for (const id of Array.from(operationMap.keys())) {
-    if (id.startsWith('syncfix-op-')) operationMap.delete(id);
+  for (const [id, movement] of movementMap) {
+    if (stripMovementIds.has(id)) continue;
+    const ownOperation = operationMap.get(movement.operationId);
+    if (
+      stripOperationIds.has(movement.operationId) ||
+      movement.reversesOperationId?.startsWith('syncfix-op-') ||
+      ownOperation?.reversesOperationId?.startsWith('syncfix-op-')
+    ) {
+      stripMovementIds.add(id);
+    }
   }
+  for (const id of stripMovementIds) movementMap.delete(id);
+  for (const id of stripOperationIds) operationMap.delete(id);
   for (const [id, movement] of movementMap) {
     const targetId = resolveAliasId(movement.itemId, initialAliases);
     if (targetId === movement.itemId) continue;
@@ -1103,13 +1161,38 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
   // 明确清除的演示/墓碑数据在合并时永久过滤，旧设备或旧快照无法将其复活。
   for (const itemId of suppressedItemIds) itemMap.delete(itemId);
   for (const operationId of suppressedOperationIds) operationMap.delete(operationId);
+  const operationsLosingAllMovements = new Set<string>();
   for (const [movementId, movement] of Array.from(movementMap)) {
     if (suppressedItemIds.has(movement.itemId) || suppressedOperationIds.has(movement.operationId)) {
       movementMap.delete(movementId);
+      operationsLosingAllMovements.add(movement.operationId);
+    }
+  }
+  // 被墓碑过滤掉全部流水的单据（如离线设备在清除演示数据期间产生的演示出库/撤销）
+  // 若仍无任何留存流水，单据头必须一并移除，避免残留演示标记或悬空 reversesOperationId。
+  const liveOperationIds = new Set(Array.from(movementMap.values()).map((movement) => movement.operationId));
+  const removedOperationIds = new Set<string>(suppressedOperationIds);
+  for (const id of stripOperationIds) removedOperationIds.add(id);
+  for (const operationId of operationsLosingAllMovements) {
+    if (liveOperationIds.has(operationId)) continue;
+    operationMap.delete(operationId);
+    removedOperationIds.add(operationId);
+  }
+  let removedDanglingReversal = true;
+  while (removedDanglingReversal) {
+    removedDanglingReversal = false;
+    for (const [id, operation] of Array.from(operationMap)) {
+      if (liveOperationIds.has(id)) continue;
+      const targetId = normalizedRef(operation.reversesOperationId);
+      if (!targetId || !removedOperationIds.has(targetId)) continue;
+      operationMap.delete(id);
+      removedOperationIds.add(id);
+      removedDanglingReversal = true;
     }
   }
   const historyCompaction = resolveHistoryCompaction(local.historyCompaction, remote.historyCompaction);
   const protectedCompactionUndoTargets = new Set<string>();
+  const partialSourceKeyCompactionUndoTargets = new Set<string>();
   if (historyCompaction) {
     const cutoffMs = Date.parse(historyCompaction.cutoffAt);
     if (!Number.isFinite(cutoffMs)) throw new Error('历史流水压缩元数据无效，无法安全合并');
@@ -1134,14 +1217,20 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
           return Number.isFinite(ms) && ms < cutoffMs;
         });
       if (!targetIsPreCutoff) return;
-      // 结转前已被 sourceKey 去重、从未计入库存的原入库单（其原流水均不带库存效果）：
-      // 这不是“已并入期初余额”的跨结转撤销，后续按 sourceKey 去重逻辑中和冲正即可。
-      if (
-        target.kind === 'inbound' &&
-        targetMovements.length > 0 &&
-        targetMovements.every((movement) => sourceKeySuppressedMovementIds.has(movement.id))
-      ) {
-        return;
+      if (target.kind === 'inbound' && targetMovements.length > 0) {
+        const sourceKeyDedupedCount = targetMovements.filter((movement) =>
+          sourceKeySuppressedMovementIds.has(movement.id)
+        ).length;
+        if (sourceKeyDedupedCount === targetMovements.length) {
+          // 结转前整单已被 sourceKey 去重、从未计入库存：后续按去重逻辑中和冲正，不受跨结转保护。
+          return;
+        }
+        if (sourceKeyDedupedCount > 0) {
+          // 多包装单只有部分包装被去重：后续仍需按 1:1 中和被去重包装的冲正，
+          // 同时保留其余有效包装撤销对期初余额的扣减，不能把整张单据加入保护集合跳过中和。
+          partialSourceKeyCompactionUndoTargets.add(targetId);
+          return;
+        }
       }
       const isCountOrCostAdjustment =
         (target.kind !== 'inbound' && target.kind !== 'outbound') ||
@@ -1200,7 +1289,8 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     suppressedMovementIds,
     protectedCompactionUndoTargets,
     historyCompaction ? Date.parse(historyCompaction.cutoffAt) : undefined,
-    sourceKeySuppressedMovementIds
+    sourceKeySuppressedMovementIds,
+    partialSourceKeyCompactionUndoTargets
   );
   for (const itemId of sourceDedupe.touchedItemIds) dedupeTouchedItemIds.add(itemId);
   // 0.1) 同自然键、同 isDemo 的重复物料归并（两端离线各自新建相同自然键的不同 UUID 条目）。

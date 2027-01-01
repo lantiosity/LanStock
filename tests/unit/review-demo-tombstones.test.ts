@@ -11,6 +11,7 @@ import { validateSyncData } from '@/lib/sync/crypto';
 import { planHistoryCompaction } from '@/lib/sync/compaction';
 import { buildLocalBackupPayload } from '@/lib/exporters';
 import { normalizeBackupData } from '@/db/repository/backup';
+import { STORAGE_KEYS } from '@/lib/constants';
 
 const repoInfo: GitRepoInfo = {
   provider: 'github',
@@ -328,6 +329,118 @@ describe('清除演示数据后的同步墓碑', () => {
     expect(merged.items.some((item) => item.isDemo)).toBe(false);
     expect(merged.movements.some((movement) => movement.isDemo || movement.id === demoMove.id)).toBe(false);
     expect(mergeSyncData(merged, merged).merged.operations.find((operation) => operation.id === demoOp.id)?.isDemo).toBeUndefined();
+    expect(() =>
+      planHistoryCompaction(merged, {
+        cutoffAt: new Date(Date.now() + 60_000).toISOString(),
+        now: new Date(Date.now() + 120_000)
+      })
+    ).not.toThrow(/演示数据/);
+  });
+
+  it('清除演示数据同时墓碑别名条目与离线演示单据/撤销，旧快照无法复活且不锁死压缩', async () => {
+    const repo = await makeRepo();
+    await seedDemoData(repo);
+    const old = await repo.loadSyncData();
+    const demoItem = old.items.find((item) => item.isDemo)!;
+    const demoMove = old.movements.find((movement) => movement.itemId === demoItem.id)!;
+    const ghostAliasId = 'demo-alias-ghost';
+    await repo.db.meta.put({
+      key: STORAGE_KEYS.itemAliases,
+      value: { [ghostAliasId]: demoItem.id }
+    });
+
+    const createdAt = new Date().toISOString();
+    const offlineOut: Operation = {
+      id: 'offline-demo-out',
+      kind: 'outbound',
+      method: 'quick',
+      title: '离线演示出库',
+      ref: '',
+      project: '',
+      actor: '我',
+      note: '',
+      createdAt,
+      isDemo: true
+    };
+    const offlineUndo: Operation = {
+      id: 'offline-demo-undo',
+      kind: 'reversal',
+      method: 'undo',
+      title: '离线演示撤销',
+      ref: '',
+      project: '',
+      actor: '我',
+      note: '',
+      createdAt,
+      reversesOperationId: offlineOut.id,
+      isDemo: true
+    };
+    const baseMovement = {
+      itemId: demoItem.id,
+      itemLabel: demoItem.mpn,
+      itemMeta: {
+        mpn: demoItem.mpn,
+        lcscCode: demoItem.lcscCode,
+        pkg: demoItem.pkg,
+        location: demoItem.location,
+        batch: demoItem.batch
+      },
+      project: '',
+      createdAt,
+      actor: '我',
+      note: '',
+      source: 'quick' as const,
+      unitCost: 1,
+      isDemo: true
+    };
+    const offlineMoves: Movement[] = [
+      {
+        ...baseMovement,
+        id: 'offline-demo-mv-out',
+        operationId: offlineOut.id,
+        type: 'out',
+        delta: -1
+      },
+      {
+        ...baseMovement,
+        id: 'offline-demo-mv-undo',
+        operationId: offlineUndo.id,
+        type: 'in',
+        delta: 1,
+        source: 'system',
+        isReversal: true,
+        reversesOperationId: offlineOut.id
+      }
+    ];
+    const ghostItem: Item = {
+      ...demoItem,
+      id: ghostAliasId,
+      createdAt,
+      updatedAt: createdAt,
+      stock: 6,
+      deletedAt: null
+    };
+    const oldWithOffline: SyncData = {
+      ...old,
+      items: [...old.items, ghostItem],
+      movements: [...old.movements, ...offlineMoves],
+      operations: [...old.operations, offlineOut, offlineUndo],
+      itemAliases: { [ghostAliasId]: demoItem.id }
+    };
+    expect(demoMove).toBeTruthy();
+
+    await repo.clearDemoData();
+    const cleared = await repo.loadSyncData();
+    expect(cleared.suppressedItemIds).toEqual(expect.arrayContaining([demoItem.id, ghostAliasId]));
+    expect(cleared.itemAliases).toEqual({});
+    expect(cleared.operations.some((operation) => operation.id === offlineOut.id || operation.id === offlineUndo.id)).toBe(false);
+
+    const merged = mergeSyncData(cleared, oldWithOffline).merged;
+    expect(merged.items).toEqual([]);
+    expect(merged.movements).toEqual([]);
+    expect(merged.operations).toEqual([]);
+    expect(merged.suppressedItemIds).toEqual(expect.arrayContaining([demoItem.id, ghostAliasId]));
+    expect(() => validateSyncData(merged)).not.toThrow();
     expect(() =>
       planHistoryCompaction(merged, {
         cutoffAt: new Date(Date.now() + 60_000).toISOString(),

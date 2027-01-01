@@ -254,7 +254,13 @@ export class InventoryRepository {
    * 手动将 cutoffAt 之前的流水压缩为期初结转。调用方应先导出完整备份；
    * 压缩与后续同步合并由历史压缩元数据与 suppressedMovementIds 共同保护。
    */
-  compactHistory(options: { cutoffAt: string; actor?: string; now?: Date }): Promise<HistoryCompactionResult> {
+  compactHistory(options: {
+    cutoffAt: string;
+    actor?: string;
+    now?: Date;
+    /** 若提供，则压缩事务内重新读取的数据签名必须与导出备份时一致，否则取消压缩。 */
+    expectedSnapshotSignature?: string;
+  }): Promise<HistoryCompactionResult> {
     return compactHistoryImpl(this.core, options);
   }
 
