@@ -79,13 +79,18 @@ export interface GitServiceOptions {
   baseUrls?: Partial<Record<GitProviderId, string>>;
 }
 
+/** 单次写入请求的可选控制参数；客户端断开时由路由层中止上游请求。 */
+export type GitRequestOptions = {
+  signal?: AbortSignal;
+};
+
 export interface GitService {
   verify(request: GitVerifyRequest): Promise<GitVerifyResponse>;
   createRepo(request: GitCreateRepoRequest): Promise<GitCreateRepoResponse>;
   getRepo(request: GitGetRepoRequest): Promise<GitGetRepoResponse>;
   getFile(request: GitGetFileRequest): Promise<GitGetFileResponse>;
-  putFile(request: GitPutFileRequest): Promise<GitPutFileResponse>;
-  putFiles?(request: GitPutFilesRequest): Promise<GitPutFilesResponse>;
+  putFile(request: GitPutFileRequest, options?: GitRequestOptions): Promise<GitPutFileResponse>;
+  putFiles?(request: GitPutFilesRequest, options?: GitRequestOptions): Promise<GitPutFilesResponse>;
 }
 
 /* ------------------------------ 基础工具 ------------------------------ */
@@ -394,6 +399,7 @@ interface GitContext {
   fetchImpl: GitFetchLike;
   timeoutMs: number;
   apiBases: Record<GitProviderId, string>;
+  signal?: AbortSignal;
 }
 
 interface GitCallSpec {
@@ -467,6 +473,10 @@ function timeoutError(provider: GitProviderId): GitServiceError {
   return new GitServiceError(502, 'NETWORK', `请求 ${GIT_PROVIDER_NAMES[provider]} 超时，请检查网络后重试`);
 }
 
+function cancelledError(provider: GitProviderId): GitServiceError {
+  return new GitServiceError(499, 'NETWORK', `请求 ${GIT_PROVIDER_NAMES[provider]} 已取消`);
+}
+
 function withDetail(hint: string, detail: string): string {
   return detail ? `${hint}（${detail}）` : hint;
 }
@@ -502,15 +512,34 @@ async function callGitApi(
   spec: GitCallSpec
 ): Promise<GitHttpResult> {
   const name = GIT_PROVIDER_NAMES[provider];
+  if (ctx.signal?.aborted) throw cancelledError(provider);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let abortReason: 'timeout' | 'cancelled' | null = null;
+  let removeAbortListener: () => void = () => {};
 
   // AbortController 让真实 fetch 及时取消；Promise.race 保证注入的 fetch 超时也生效。
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
+      abortReason = 'timeout';
       controller.abort();
       reject(timeoutError(provider));
     }, ctx.timeoutMs);
+  });
+  // 客户端断开时不仅要提前释放并发槽位，还必须中止仍在排队/执行的上游请求，
+  // 避免被抛弃的 Git 写入继续持有大载荷并占用多轮上游调用。
+  const cancelled = new Promise<never>((_, reject) => {
+    const onAbort = () => {
+      abortReason = 'cancelled';
+      controller.abort();
+      reject(cancelledError(provider));
+    };
+    if (ctx.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    ctx.signal?.addEventListener('abort', onAbort, { once: true });
+    removeAbortListener = () => ctx.signal?.removeEventListener('abort', onAbort);
   });
 
   const work = (async (): Promise<GitHttpResult> => {
@@ -524,6 +553,7 @@ async function callGitApi(
         signal: controller.signal
       });
     } catch {
+      if (abortReason === 'cancelled') throw cancelledError(provider);
       if (controller.signal.aborted) throw timeoutError(provider);
       throw new GitServiceError(502, 'NETWORK', `无法连接 ${name}，请检查网络后重试`);
     }
@@ -533,6 +563,7 @@ async function callGitApi(
       raw = await readLimitedResponseText(response, provider);
     } catch (error) {
       if (error instanceof GitServiceError) throw error;
+      if (abortReason === 'cancelled') throw cancelledError(provider);
       if (controller.signal.aborted) throw timeoutError(provider);
       throw new GitServiceError(502, 'NETWORK', `读取 ${name} 的响应失败，请检查网络后重试`);
     }
@@ -552,9 +583,10 @@ async function callGitApi(
   })();
 
   try {
-    return await Promise.race([work, timeout]);
+    return await Promise.race([work, timeout, cancelled]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    removeAbortListener();
   }
 }
 
@@ -1123,7 +1155,12 @@ async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitG
 
 const SHA_CONFLICT_RE = /\bsha\b|already exists|does not match/i;
 
-async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitPutFileResponse> {
+async function putRepositoryFile(
+  baseCtx: GitContext,
+  rawReq: unknown,
+  options?: GitRequestOptions
+): Promise<GitPutFileResponse> {
+  const ctx = options?.signal ? { ...baseCtx, signal: options.signal } : baseCtx;
   const req = requireObject(rawReq);
   const provider = normalizeProvider(req.provider);
   const token = requireToken(req.token);
@@ -1538,7 +1575,12 @@ async function putGitLabFiles(
   throw new GitServiceError(409, 'CONFLICT', FILE_CONFLICT_MESSAGE);
 }
 
-async function putRepositoryFiles(ctx: GitContext, rawReq: unknown): Promise<GitPutFilesResponse> {
+async function putRepositoryFiles(
+  baseCtx: GitContext,
+  rawReq: unknown,
+  options?: GitRequestOptions
+): Promise<GitPutFilesResponse> {
+  const ctx = options?.signal ? { ...baseCtx, signal: options.signal } : baseCtx;
   const req = requireObject(rawReq);
   const provider = normalizeProvider(req.provider);
   const token = requireToken(req.token);
@@ -1574,7 +1616,7 @@ export function createGitService(fetchImpl: GitFetchLike = defaultGitFetch, opti
     createRepo: (request) => createRepository(ctx, request),
     getRepo: (request) => getRepository(ctx, request),
     getFile: (request) => getRepositoryFile(ctx, request),
-    putFile: (request) => putRepositoryFile(ctx, request),
-    putFiles: (request) => putRepositoryFiles(ctx, request)
+    putFile: (request, options) => putRepositoryFile(ctx, request, options),
+    putFiles: (request, options) => putRepositoryFiles(ctx, request, options)
   };
 }

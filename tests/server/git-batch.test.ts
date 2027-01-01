@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import {
   GitServiceError,
@@ -329,5 +329,38 @@ describe('Git 多文件单提交 API', () => {
     expect(source).toContain('decodeBase64Utf8(file.contentBase64)');
     expect(source).toContain("method: 'HEAD'");
     expect(source).toContain('completeDirectories');
+  });
+
+  it('写入请求接入 AbortSignal：客户端断开后立即停止后续分页/HEAD/提交上游请求', async () => {
+    let calls = 0;
+    const git = createGitService(async (_url, init) => {
+      calls += 1;
+      if (calls === 1) {
+        return json(Array.from({ length: 100 }, (_, index) => ({ path: `dir/page-${index}.json`, type: 'blob' })));
+      }
+      return await new Promise<Response>((_, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new Error('aborted'));
+          return;
+        }
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    });
+    const controller = new AbortController();
+    const pending = git.putFiles!(
+      {
+        provider: 'gitlab',
+        token: GL_TOKEN,
+        repo: glRepo,
+        message: 'sync: abort test',
+        files: [{ path: 'dir/target.json', contentBase64: 'e30=' }]
+      },
+      { signal: controller.signal }
+    );
+    await vi.waitFor(() => expect(calls).toBe(2));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ status: 499, code: 'NETWORK' });
+    await new Promise((resolve) => { setTimeout(resolve, 30); });
+    expect(calls).toBe(2);
   });
 });

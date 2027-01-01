@@ -746,16 +746,19 @@ describe('POST /api/git/* 路由转发', () => {
     });
 
     expect(res.status).toBe(200);
-    expect(fakeGit.putFile).toHaveBeenCalledWith({
-      provider: 'github',
-      token: 'ghp_route_test_token',
-      repo: REPO,
-      path: 'lanstock/sync.json',
-      message: 'sync: update',
-      contentBase64: 'e30=',
-      version: 'sha-1',
-      revision: 'sha-1'
-    });
+    expect(fakeGit.putFile).toHaveBeenCalledWith(
+      {
+        provider: 'github',
+        token: 'ghp_route_test_token',
+        repo: REPO,
+        path: 'lanstock/sync.json',
+        message: 'sync: update',
+        contentBase64: 'e30=',
+        version: 'sha-1',
+        revision: 'sha-1'
+      },
+      { signal: expect.any(AbortSignal) }
+    );
     expect(await res.json()).toEqual({ version: 'sha-2', revision: 'sha-2', commit: 'commit-2' });
   });
 
@@ -796,7 +799,9 @@ describe('POST /api/git/* 路由转发', () => {
       identity
     });
     expect(res.status).toBe(200);
-    expect(fakeGit.putFile).toHaveBeenCalledWith(expect.objectContaining({ identity }));
+    expect(fakeGit.putFile).toHaveBeenCalledWith(expect.objectContaining({ identity }), {
+      signal: expect.any(AbortSignal)
+    });
   });
 
   it('POST /api/git/files/put 透传多文件批量请求并返回创建/已存在列表', async () => {
@@ -816,14 +821,17 @@ describe('POST /api/git/* 路由转发', () => {
       identity
     });
     expect(res.status).toBe(200);
-    expect(fakeGit.putFiles).toHaveBeenCalledWith({
-      provider: 'github',
-      token: 'ghp_route_test_token',
-      repo: REPO,
-      message: 'sync: 立创主图 2 张',
-      files,
-      identity
-    });
+    expect(fakeGit.putFiles).toHaveBeenCalledWith(
+      {
+        provider: 'github',
+        token: 'ghp_route_test_token',
+        repo: REPO,
+        message: 'sync: 立创主图 2 张',
+        files,
+        identity
+      },
+      { signal: expect.any(AbortSignal) }
+    );
     expect(await res.json()).toEqual({
       commit: 'commit-batch',
       created: ['lanstock-images/a.json', 'lanstock-images/b.json'],

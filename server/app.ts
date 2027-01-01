@@ -64,6 +64,10 @@ export const JSON_BODY_LIMIT = '1mb';
 export const STORAGE_JSON_BODY_LIMIT = '25mb';
 /** Git file/put 可能提交完整库存快照或 base64 主图资产，保留与存储一致的较大上限。 */
 export const GIT_PUT_JSON_BODY_LIMIT = '25mb';
+/** Git 写入请求同时解析/执行的数量上限，限制大载荷与上游多轮请求的堆内存峰值。 */
+export const MAX_CONCURRENT_GIT_WRITES = 2;
+/** 等待 Git 写槽位的队列上限；超出后明确拒绝，避免无限积压与内存占用。 */
+export const MAX_QUEUED_GIT_WRITES = 8;
 export const DEFAULT_STATIC_DIR = 'dist';
 /** 同源立创主图代理的独立 CSP：禁止脚本、插件与网络请求，并启用 sandbox。 */
 export const LCSC_IMAGE_CONTENT_SECURITY_POLICY = "default-src 'none'; sandbox";
@@ -419,32 +423,109 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }
   };
   // Git 大请求体需要 Base64 解码与合并，限制同时处理数量，避免大量未认证请求并发解析造成堆内存峰值。
-  const MAX_CONCURRENT_GIT_WRITES = 2;
+  type GitWriteState = {
+    controller: AbortController;
+    started: boolean;
+    finished: boolean;
+    responseDone: boolean;
+    released: boolean;
+    cancelled: boolean;
+  };
+  type GitWriteWaiter = {
+    req: Request;
+    res: Response;
+    next: NextFunction;
+    state: GitWriteState;
+  };
   let activeGitWrites = 0;
-  const waitingGitWrites: Array<() => void> = [];
-  const acquireGitWriteSlot = (req: Request, res: Response, next: NextFunction): void => {
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      if (activeGitWrites > 0) activeGitWrites -= 1;
-      const waiter = waitingGitWrites.shift();
-      if (waiter) waiter();
-    };
-    const start = () => {
-      if (res.writableEnded || res.destroyed || req.destroyed) {
-        const waiter = waitingGitWrites.shift();
-        if (waiter) waiter();
-        return;
+  const waitingGitWrites: GitWriteWaiter[] = [];
+  const gitWriteStateOf = (res: Response): GitWriteState | undefined =>
+    (res.locals as { gitWriteState?: GitWriteState }).gitWriteState;
+  const tryReleaseGitWriteSlot = (state: GitWriteState): void => {
+    if (state.released || !state.responseDone || !state.finished) return;
+    state.released = true;
+    if (activeGitWrites > 0) activeGitWrites -= 1;
+    drainGitWriteQueue();
+  };
+  function drainGitWriteQueue(): void {
+    while (activeGitWrites < MAX_CONCURRENT_GIT_WRITES && waitingGitWrites.length > 0) {
+      const waiter = waitingGitWrites.shift()!;
+      const { req, res, next, state } = waiter;
+      if (state.cancelled || res.writableEnded || res.destroyed || req.destroyed) {
+        state.cancelled = true;
+        state.finished = true;
+        state.responseDone = true;
+        continue;
       }
       activeGitWrites += 1;
-      res.once('finish', release);
-      res.once('close', release);
+      state.started = true;
       next();
-    };
-    if (activeGitWrites < MAX_CONCURRENT_GIT_WRITES) start();
-    else waitingGitWrites.push(start);
+    }
+  }
+  const markGitWriteFinished = (res: Response): void => {
+    const state = gitWriteStateOf(res);
+    if (!state) return;
+    state.finished = true;
+    tryReleaseGitWriteSlot(state);
   };
+  const acquireGitWriteSlot = (req: Request, res: Response, next: NextFunction): void => {
+    if (activeGitWrites >= MAX_CONCURRENT_GIT_WRITES && waitingGitWrites.length >= MAX_QUEUED_GIT_WRITES) {
+      res.setHeader('Retry-After', '1');
+      res.status(429).json({
+        error: { code: 'RATE_LIMITED', message: 'Git 写入请求过多，请稍后重试' }
+      });
+      return;
+    }
+    const state: GitWriteState = {
+      controller: new AbortController(),
+      started: false,
+      finished: false,
+      responseDone: false,
+      released: false,
+      cancelled: false
+    };
+    (res.locals as { gitWriteState?: GitWriteState }).gitWriteState = state;
+    const waiter: GitWriteWaiter = { req, res, next, state };
+    res.once('finish', () => {
+      state.responseDone = true;
+      tryReleaseGitWriteSlot(state);
+    });
+    res.once('close', () => {
+      if (!state.started) {
+        state.cancelled = true;
+        const index = waitingGitWrites.indexOf(waiter);
+        if (index >= 0) waitingGitWrites.splice(index, 1);
+        return;
+      }
+      // 客户端断开时立即中止上游请求；槽位必须等路由处理真正结束（finished）后才释放，
+      // 不能在此提前减计数，否则被抛弃的后台任务会绕过并发上限。
+      if (!res.writableEnded) state.controller.abort();
+      state.responseDone = true;
+      tryReleaseGitWriteSlot(state);
+    });
+    if (activeGitWrites < MAX_CONCURRENT_GIT_WRITES) {
+      activeGitWrites += 1;
+      state.started = true;
+      next();
+      return;
+    }
+    waitingGitWrites.push(waiter);
+  };
+  // 解析失败（坏 JSON / 超大请求体）不会进入业务处理器，也必须在错误响应前结束槽位占用。
+  const parseGitPutBody = (req: Request, res: Response, next: NextFunction): void => {
+    gitPutJsonParser(req, res, (err?: unknown) => {
+      if (err) markGitWriteFinished(res);
+      next(err);
+    });
+  };
+  const wrapGitWrite = (handler: RouteHandler) =>
+    wrap(async (req, res) => {
+      try {
+        await handler(req, res);
+      } finally {
+        markGitWriteFinished(res);
+      }
+    });
 
   /* ------------------------------ 健康检查 ------------------------------ */
 
@@ -727,8 +808,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.post(
     '/api/git/file/put',
     acquireGitWriteSlot,
-    gitPutJsonParser,
-    wrap(async (req, res) => {
+    parseGitPutBody,
+    wrapGitWrite(async (req, res) => {
       const body = readJsonObject(req);
       const provider = requireProviderField(body);
       const token = requireStringField(body, 'token', '访问令牌');
@@ -738,19 +819,22 @@ export function createApp(options: CreateAppOptions = {}): Express {
       if (typeof body.contentBase64 !== 'string') {
         throw new GitServiceError(400, 'BAD_REQUEST', '缺少文件内容（contentBase64）');
       }
-      const response: GitPutFileResponse = await git.putFile({
-        provider,
-        token,
-        repo,
-        path: filePath,
-        message,
-        contentBase64: body.contentBase64,
-        version: body.version as string | null | undefined,
-        revision: body.revision as string | null | undefined,
-        ...(body.identity !== undefined
-          ? { identity: body.identity as GitPutFileRequest['identity'] }
-          : {})
-      });
+      const response: GitPutFileResponse = await git.putFile(
+        {
+          provider,
+          token,
+          repo,
+          path: filePath,
+          message,
+          contentBase64: body.contentBase64,
+          version: body.version as string | null | undefined,
+          revision: body.revision as string | null | undefined,
+          ...(body.identity !== undefined
+            ? { identity: body.identity as GitPutFileRequest['identity'] }
+            : {})
+        },
+        { signal: gitWriteStateOf(res)?.controller.signal }
+      );
       res.json(response);
     })
   );
@@ -758,8 +842,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.post(
     '/api/git/files/put',
     acquireGitWriteSlot,
-    gitPutJsonParser,
-    wrap(async (req, res) => {
+    parseGitPutBody,
+    wrapGitWrite(async (req, res) => {
       const body = readJsonObject(req);
       const provider = requireProviderField(body);
       const token = requireStringField(body, 'token', '访问令牌');
@@ -771,16 +855,19 @@ export function createApp(options: CreateAppOptions = {}): Express {
       if (!git.putFiles) {
         throw new GitServiceError(400, 'BAD_REQUEST', '当前 Git 服务不支持多文件批量提交');
       }
-      const response: GitPutFilesResponse = await git.putFiles({
-        provider,
-        token,
-        repo,
-        message,
-        files: body.files as GitPutFilesRequest['files'],
-        ...(body.identity !== undefined
-          ? { identity: body.identity as GitPutFilesRequest['identity'] }
-          : {})
-      });
+      const response: GitPutFilesResponse = await git.putFiles(
+        {
+          provider,
+          token,
+          repo,
+          message,
+          files: body.files as GitPutFilesRequest['files'],
+          ...(body.identity !== undefined
+            ? { identity: body.identity as GitPutFilesRequest['identity'] }
+            : {})
+        },
+        { signal: gitWriteStateOf(res)?.controller.signal }
+      );
       res.json(response);
     })
   );
@@ -879,6 +966,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       next(err);
       return;
     }
+    if (res.destroyed) return;
     if (err instanceof BadRequestError) {
       sendError(res, err.status, err.code, err.message);
       return;
