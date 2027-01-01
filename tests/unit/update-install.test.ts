@@ -347,6 +347,7 @@ describe('桌面更新包下载与解压校验', () => {
     });
     expect(win).toContain("C:\\Users\\O''Brien\\LanStock-win32-x64");
     expect(win).toContain('Get-Process -Id 4321');
+    expect(win).toContain('Set-Location -LiteralPath ([System.IO.Path]::GetTempPath())');
     expect(win).toContain('Move-Item -LiteralPath $staged -Destination $target');
     expect(win).toContain('Start-Process -FilePath $exe');
     // 跨盘符时 Move-Item 失败会回退 Copy-Item；复制成功后才清理 staged。
@@ -356,15 +357,21 @@ describe('桌面更新包下载与解压校验', () => {
     expect(cleanupStagedIndex).toBeGreaterThan(copyIndex);
     // 回滚前先移除残缺目标目录，再恢复备份（避免旧目录嵌入残缺目录）。
     const restoreBlock = win.slice(win.indexOf('function Restore-Backup'), win.indexOf('$deadline'));
-    expect(restoreBlock).toContain('if (Test-Path -LiteralPath $backup)');
-    expect(restoreBlock).toContain('Remove-Item -LiteralPath $target -Recurse -Force');
-    expect(restoreBlock).toContain('Move-Item -LiteralPath $backup -Destination $target -Force');
-    expect(restoreBlock.indexOf('Remove-Item -LiteralPath $target')).toBeLessThan(
+    expect(restoreBlock).toContain('if (-not (Test-Path -LiteralPath $backup)) { return $true }');
+    expect(restoreBlock).toContain('Remove-DirectoryStrict $target');
+    expect(restoreBlock).toContain('Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction Stop');
+    expect(restoreBlock).toContain('return $false');
+    expect(restoreBlock.indexOf('Remove-DirectoryStrict $target')).toBeLessThan(
       restoreBlock.indexOf('Move-Item -LiteralPath $backup')
     );
+    expect(win).toContain('function Remove-DirectoryStrict');
+    expect(win).toContain('Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop');
+    expect(win).toContain('if (Test-Path -LiteralPath $path) { throw');
+    expect(win).toContain('if (-not (Test-Path -LiteralPath $exe)) { throw');
     // 安装失败写入 userData/updates/last-install-error.log。
     expect(win).toContain(`$log = '${winLog.replace(/'/g, "''")}'`);
-    expect(win).toContain('Write-InstallError ($_.Exception.Message)');
+    expect(win).toContain('$installError = $_.Exception.Message');
+    expect(win).toContain('Write-InstallError $installError');
 
     const linuxLog = "/home/o'brien/.config/LanStock/updates/last-install-error.log";
     const linux = buildLinuxApplyScript({
@@ -383,14 +390,17 @@ describe('桌面更新包下载与解压校验', () => {
     expect(linux).toContain('write_error');
     // R15：mv 失败且 cp -a 产生残缺目标时，回滚必须先删除残缺目录再恢复备份。
     const rollbackBlock = linux.slice(linux.indexOf('rollback() {'), linux.indexOf('i=0'));
-    expect(rollbackBlock).toContain('if [ -e "$BACKUP" ]; then');
-    expect(rollbackBlock).toContain('rm -rf "$TARGET"');
-    expect(rollbackBlock).toContain('mv "$BACKUP" "$TARGET" 2>/dev/null || true');
+    expect(rollbackBlock).toContain('[ -e "$BACKUP" ] || return 0');
+    expect(rollbackBlock).toContain('rm -rf "$TARGET" || return 1');
+    expect(rollbackBlock).toContain('[ -e "$TARGET" ] && return 1');
+    expect(rollbackBlock).toContain('mv "$BACKUP" "$TARGET" 2>/dev/null || return 1');
     expect(rollbackBlock.indexOf('rm -rf "$TARGET"')).toBeLessThan(
       rollbackBlock.indexOf('mv "$BACKUP" "$TARGET"')
     );
-    const linuxRollbackCall = linux.indexOf('    rollback');
+    expect(linux).toContain('if [ ! -e "$TARGET/$EXE" ]; then');
+    const linuxRollbackCall = linux.indexOf('    if ! rollback; then');
     expect(linuxRollbackCall).toBeGreaterThan(-1);
+    expect(linux.slice(linuxRollbackCall)).toContain("write_error '复制新版本失败，且自动回滚失败，备份已保留'");
     expect(linux.slice(linuxRollbackCall)).toContain("write_error '复制新版本失败，已回滚到旧版本'");
   });
 });
@@ -999,15 +1009,17 @@ describe('OTA 更新脚本生成', () => {
     expect(win).toContain('Move-Item -LiteralPath $app -Destination $backup -Force');
     expect(win).toContain('Move-Item -LiteralPath $staged -Destination $app -Force');
     expect(win).toContain('Copy-Item -LiteralPath $staged -Destination $app -Recurse -Force');
-    expect(win).toContain('Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue');
-    expect(win).toContain('Move-Item -LiteralPath $backup -Destination $app -Force -ErrorAction SilentlyContinue');
+    expect(win).toContain('Remove-DirectoryStrict $app');
+    expect(win).toContain('Move-Item -LiteralPath $backup -Destination $app -Force -ErrorAction Stop');
+    expect(win).toContain('if (-not (Test-Path -LiteralPath $newMain))');
     expect(win).toContain('Start-Process -FilePath $exe');
     expect(win).toContain('Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue');
     expect(win).toContain('function Restore-Backup');
-    expect(win).toContain('Write-InstallError ($_.Exception.Message)');
+    expect(win).toContain('$installError = $_.Exception.Message');
+    expect(win).toContain('Write-InstallError $installError');
     // 复制回退前若存在残缺 $app，先移除，避免 Copy-Item 把 staged 嵌到 $app 内部。
     const fallbackBlock = win.slice(win.indexOf('Move-Item -LiteralPath $staged -Destination $app -Force'));
-    expect(fallbackBlock.indexOf('Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue')).toBeLessThan(
+    expect(fallbackBlock.indexOf('Remove-DirectoryStrict $app')).toBeLessThan(
       fallbackBlock.indexOf('Copy-Item -LiteralPath $staged -Destination $app -Recurse -Force')
     );
     // OTA 脚本只替换 resources/app，不能走完整包整目录替换逻辑。
@@ -1035,12 +1047,16 @@ describe('OTA 更新脚本生成', () => {
     expect(linux).toContain('if ! cp -a "$STAGED" "$APP"; then');
     expect(linux).toContain('rollback');
     expect(linux).toContain('rm -rf "$APP"');
-    expect(linux).toContain('mv "$BACKUP" "$APP" 2>/dev/null || true');
+    expect(linux).toContain('mv "$BACKUP" "$APP" 2>/dev/null || return 1');
+    expect(linux).toContain('if [ ! -f "$APP/main.cjs" ]; then');
     expect(linux).toContain('nohup "./$EXE"');
     expect(linux).toContain('rm -rf "$BACKUP"');
+    expect(linux).toContain('if [ -f "$APP/main.cjs" ]; then rm -rf "$BACKUP"; fi');
     expect(linux).not.toContain('STAGED=\'/opt/');
     const rollbackBlock = linux.slice(linux.indexOf('rollback() {'), linux.indexOf('i=0'));
-    expect(rollbackBlock).toContain('if [ -e "$BACKUP" ]; then');
+    expect(rollbackBlock).toContain('[ -e "$BACKUP" ] || return 0');
+    expect(rollbackBlock).toContain('rm -rf "$APP" || return 1');
+    expect(rollbackBlock).toContain('mv "$BACKUP" "$APP" 2>/dev/null || return 1');
     expect(rollbackBlock.indexOf('rm -rf "$APP"')).toBeLessThan(
       rollbackBlock.indexOf('mv "$BACKUP" "$APP"')
     );
@@ -1099,11 +1115,12 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     const [command, args, spawnOptions] = spawnImpl.mock.calls[0] as unknown as [
       string,
       string[],
-      { detached?: boolean }
+      { detached?: boolean; cwd?: string }
     ];
     expect(command).toBe('/bin/sh');
     expect(args).toEqual([path.join(userDataDir, 'updates', '9.9.9', 'apply-update.sh')]);
     expect(spawnOptions.detached).toBe(true);
+    expect(spawnOptions.cwd).toBe(path.join(userDataDir, 'updates', '9.9.9'));
     const script = await fsp.readFile(args[0], 'utf8');
     // 完整包走 buildLinuxApplyScript：整目录替换，STAGED 指向解压出的应用根目录。
     expect(script).toContain(`TARGET=${shQuote(targetDir)}`);
@@ -1231,10 +1248,11 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     const [command, args, spawnOptions] = spawnImpl.mock.calls[0] as unknown as [
       string,
       string[],
-      { detached?: boolean }
+      { detached?: boolean; cwd?: string }
     ];
     expect(command).toBe('/bin/sh');
     expect(spawnOptions.detached).toBe(true);
+    expect(spawnOptions.cwd).toBe(path.join(userDataDir, 'updates', '9.9.9'));
     expect(args).toEqual([path.join(userDataDir, 'updates', '9.9.9', 'apply-update.sh')]);
     const script = await fsp.readFile(args[0], 'utf8');
     const backupDir = path.join(targetDir, 'resources', `app.old-${FIXED_NOW.getTime()}`);
@@ -1248,7 +1266,8 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
     expect(script).toContain('mv "$STAGED" "$APP"');
     expect(script).toContain('cp -a "$STAGED" "$APP"');
     expect(script).toContain('rm -rf "$APP"');
-    expect(script).toContain('mv "$BACKUP" "$APP" 2>/dev/null || true');
+    expect(script).toContain('mv "$BACKUP" "$APP" 2>/dev/null || return 1');
+    expect(script).toContain('if [ ! -f "$APP/main.cjs" ]; then');
     expect(script).toContain('nohup "./$EXE"');
     expect(script).toContain('rm -rf "$BACKUP"');
     // 不应把整目录（extractDir）当成 STAGED。
@@ -1388,11 +1407,12 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
       const [command, args, spawnOptions] = spawnImpl.mock.calls[0] as unknown as [
         string,
         string[],
-        { detached?: boolean; windowsHide?: boolean }
+        { detached?: boolean; windowsHide?: boolean; cwd?: string }
       ];
       expect(path.basename(command).toLowerCase()).toBe('powershell.exe');
       expect(args).toContain('-File');
       expect(spawnOptions.detached).toBe(true);
+      expect(spawnOptions.cwd).toBe(path.join(userDataDir, 'updates', '9.9.9'));
       expect(args.at(-1)).toBe(path.join(userDataDir, 'updates', '9.9.9', 'apply-update.ps1'));
       const script = await fsp.readFile(args.at(-1) as string, 'utf8');
       expect(script.charCodeAt(0)).toBe(0xfeff);
@@ -1485,6 +1505,40 @@ describe('Windows OTA 脚本真实执行', () => {
     expect(fs.existsSync(logFile)).toBe(false);
     await expect(consumeInstallErrorLog(userDataDir)).resolves.toBeNull();
   });
+
+  it.skipIf(process.platform !== 'win32')('新版本缺少 main.cjs 时校验失败、恢复原目录并写入失败日志', async () => {
+    const dir = await tempDir('ota-real-missing-main');
+    const targetDir = path.join(dir, 'LanStock-win32-x64');
+    const resourcesDir = path.join(targetDir, 'resources');
+    const appDir = path.join(resourcesDir, 'app');
+    await fsp.mkdir(appDir, { recursive: true });
+    await fsp.writeFile(path.join(appDir, 'marker.txt'), 'old-app');
+    await fsp.writeFile(path.join(appDir, 'main.cjs'), 'old-main');
+    const stagedAppDir = path.join(dir, 'updates', '9.9.9', 'extracted', 'resources', 'app');
+    await fsp.mkdir(path.join(stagedAppDir, 'dist'), { recursive: true });
+    await fsp.writeFile(path.join(stagedAppDir, 'marker.txt'), 'new-app');
+    await fsp.writeFile(path.join(stagedAppDir, 'package.json'), JSON.stringify({ version: '1.0.0' }));
+    const backupDir = path.join(resourcesDir, 'app.old-1700000000002');
+    const userDataDir = path.join(dir, 'user-data');
+    const logFile = installErrorLogPath(userDataDir);
+    const script = buildWindowsOtaApplyScript({
+      targetDir,
+      stagedAppDir,
+      backupDir,
+      exeName: 'LanStock.exe',
+      pid: 2147483646,
+      logFile
+    });
+    const result = runWindowsScript(dir, script);
+    expect(result.status, result.stderr).toBe(0);
+    expect(await fsp.readFile(path.join(appDir, 'marker.txt'), 'utf8')).toBe('old-app');
+    expect(await fsp.readFile(path.join(appDir, 'main.cjs'), 'utf8')).toBe('old-main');
+    expect(fs.existsSync(path.join(appDir, path.basename(appDir)))).toBe(false);
+    expect(fs.existsSync(backupDir)).toBe(false);
+    expect(fs.existsSync(logFile)).toBe(true);
+    const reason = await consumeInstallErrorLog(userDataDir);
+    expect(reason).toContain('新版本主程序文件缺失');
+  });
 });
 
 describe('Windows 完整包脚本真实执行', () => {
@@ -1498,6 +1552,7 @@ describe('Windows 完整包脚本真实执行', () => {
     const stagedDir = path.join(dir, 'updates', '9.9.9', 'staged');
     await fsp.mkdir(path.join(stagedDir, 'resources', 'app'), { recursive: true });
     await fsp.writeFile(path.join(stagedDir, 'marker.txt'), 'new-app');
+    await fsp.copyFile(whereExe, path.join(stagedDir, 'LanStock.exe'));
     const backupDir = `${targetDir}.old-1700000000000`;
     const userDataDir = path.join(dir, 'user-data');
     const logFile = installErrorLogPath(userDataDir);
@@ -1543,6 +1598,35 @@ describe('Windows 完整包脚本真实执行', () => {
     const reason = await consumeInstallErrorLog(userDataDir);
     expect(reason).toContain('更新安装失败');
     expect(fs.existsSync(logFile)).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')('新包缺少可执行文件时回滚旧目录且不会嵌套备份', async () => {
+    const dir = await tempDir('full-real-missing-exe');
+    const targetDir = path.join(dir, 'LanStock-win32-x64');
+    await fsp.mkdir(targetDir, { recursive: true });
+    await fsp.writeFile(path.join(targetDir, 'marker.txt'), 'old-app');
+    const backupDir = `${targetDir}.old-1700000000002`;
+    const stagedDir = path.join(dir, 'updates', '9.9.9', 'staged');
+    await fsp.mkdir(path.join(stagedDir, 'resources'), { recursive: true });
+    await fsp.writeFile(path.join(stagedDir, 'marker.txt'), 'new-app');
+    const userDataDir = path.join(dir, 'user-data');
+    const logFile = installErrorLogPath(userDataDir);
+    const script = buildWindowsApplyScript({
+      targetDir,
+      stagedDir,
+      backupDir,
+      exeName: 'LanStock.exe',
+      pid: 2147483646,
+      logFile
+    });
+    const result = runWindowsScript(dir, script);
+    expect(result.status, result.stderr).toBe(0);
+    expect(await fsp.readFile(path.join(targetDir, 'marker.txt'), 'utf8')).toBe('old-app');
+    expect(fs.existsSync(path.join(targetDir, path.basename(targetDir)))).toBe(false);
+    expect(fs.existsSync(backupDir)).toBe(false);
+    expect(fs.existsSync(logFile)).toBe(true);
+    const reason = await consumeInstallErrorLog(userDataDir);
+    expect(reason).toContain('新版本可执行文件缺失');
   });
 });
 
