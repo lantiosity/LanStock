@@ -293,6 +293,7 @@ describe('桌面更新包下载与解压校验', () => {
       [
         { name: 'LanStock-win-x64/LanStock.exe', data: Buffer.from('exe') },
         { name: 'LanStock-win-x64/resources/app/package.json', data: Buffer.from(JSON.stringify({ version: '9.9.9' })) },
+        { name: 'LanStock-win-x64/resources/app/main.cjs', data: Buffer.from('main') },
         { name: 'LanStock-win-x64/README-WINDOWS.txt', data: Buffer.from('readme') }
       ],
       zipPath
@@ -303,6 +304,18 @@ describe('桌面更新包下载与解压校验', () => {
     expect(root).toBe(path.join(extractDir, 'LanStock-win-x64'));
     await expect(verifyExtractedAppVersion(root, '9.9.9')).resolves.toBeUndefined();
     await expect(verifyExtractedAppVersion(root, '1.0.0')).rejects.toThrow('版本与发布信息不一致');
+
+    const missingMainZip = path.join(dir, 'missing-main.zip');
+    await makeZip(
+      [
+        { name: 'LanStock-win-x64/LanStock.exe', data: Buffer.from('exe') },
+        { name: 'LanStock-win-x64/resources/app/package.json', data: Buffer.from(JSON.stringify({ version: '9.9.9' })) }
+      ],
+      missingMainZip
+    );
+    const missingMainDir = path.join(dir, 'missing-main-extracted');
+    await extractZipArchive(missingMainZip, missingMainDir);
+    await expect(findExtractedAppRoot(missingMainDir, 'win32')).rejects.toThrow('未找到 LanStock 应用目录');
 
   });
 
@@ -316,7 +329,8 @@ describe('桌面更新包下载与解压校验', () => {
           name: 'LanStock-linux-x64/resources/app/package.json',
           data: Buffer.from(JSON.stringify({ version: '9.9.9' })),
           mode: 0o644
-        }
+        },
+        { name: 'LanStock-linux-x64/resources/app/main.cjs', data: Buffer.from('main'), mode: 0o644 }
       ],
       tarPath
     );
@@ -347,7 +361,7 @@ describe('桌面更新包下载与解压校验', () => {
     });
     expect(win).toContain("C:\\Users\\O''Brien\\LanStock-win32-x64");
     expect(win).toContain('Get-Process -Id 4321');
-    expect(win).toContain('Set-Location -LiteralPath ([System.IO.Path]::GetTempPath())');
+    expect(win).toContain('[System.IO.Directory]::SetCurrentDirectory([System.IO.Path]::GetTempPath())');
     expect(win).toContain('Move-Item -LiteralPath $staged -Destination $target');
     expect(win).toContain('Start-Process -FilePath $exe');
     // 跨盘符时 Move-Item 失败会回退 Copy-Item；复制成功后才清理 staged。
@@ -361,13 +375,20 @@ describe('桌面更新包下载与解压校验', () => {
     expect(restoreBlock).toContain('Remove-DirectoryStrict $target');
     expect(restoreBlock).toContain('Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction Stop');
     expect(restoreBlock).toContain('return $false');
+    expect(restoreBlock).toContain('for ($attempt = 0; $attempt -lt 4; $attempt++)');
+    expect(restoreBlock).toContain('Start-Sleep -Milliseconds 300');
     expect(restoreBlock.indexOf('Remove-DirectoryStrict $target')).toBeLessThan(
       restoreBlock.indexOf('Move-Item -LiteralPath $backup')
     );
     expect(win).toContain('function Remove-DirectoryStrict');
     expect(win).toContain('Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop');
+    expect(win).toContain('for ($attempt = 0; $attempt -lt 5; $attempt++)');
+    expect(win).toContain('Start-Sleep -Milliseconds 200');
     expect(win).toContain('if (Test-Path -LiteralPath $path) { throw');
+    expect(win).toContain('$newMain = Join-Path $target "resources\\app\\main.cjs"');
+    expect(win).toContain('if (-not (Test-Path -LiteralPath $newMain)) { throw');
     expect(win).toContain('if (-not (Test-Path -LiteralPath $exe)) { throw');
+    expect(win).toContain('try { Remove-DirectoryStrict $backup } catch { }');
     // 安装失败写入 userData/updates/last-install-error.log。
     expect(win).toContain(`$log = '${winLog.replace(/'/g, "''")}'`);
     expect(win).toContain('$installError = $_.Exception.Message');
@@ -398,6 +419,7 @@ describe('桌面更新包下载与解压校验', () => {
       rollbackBlock.indexOf('mv "$BACKUP" "$TARGET"')
     );
     expect(linux).toContain('if [ ! -e "$TARGET/$EXE" ]; then');
+    expect(linux).toContain('if [ ! -f "$TARGET/resources/app/main.cjs" ]; then');
     const linuxRollbackCall = linux.indexOf('    if ! rollback; then');
     expect(linuxRollbackCall).toBeGreaterThan(-1);
     expect(linux.slice(linuxRollbackCall)).toContain("write_error '复制新版本失败，且自动回滚失败，备份已保留'");
@@ -669,7 +691,8 @@ describe('桌面更新适配器', () => {
           name: 'LanStock-linux-x64/resources/app/package.json',
           data: Buffer.from(JSON.stringify({ version: '9.9.9' })),
           mode: 0o644
-        }
+        },
+        { name: 'LanStock-linux-x64/resources/app/main.cjs', data: Buffer.from('main'), mode: 0o644 }
       ],
       archivePath
     );
@@ -815,6 +838,7 @@ describe('tar.xz 与 7z 安全解压', () => {
           data: Buffer.from(JSON.stringify({ version: '9.9.9' })),
           mode: 0o644
         },
+        { name: 'LanStock-linux-x64/resources/app/main.cjs', data: Buffer.from('main'), mode: 0o644 },
         { name: 'LanStock-linux-x64/resources/updater/7za', data: Buffer.from('#!/bin/sh\necho 7za\n'), mode: 0o755 }
       ],
       archivePath
@@ -899,6 +923,7 @@ describe('tar.xz 与 7z 安全解压', () => {
           path: 'LanStock-win32-x64/resources/app/package.json',
           data: Buffer.from(JSON.stringify({ version: '9.9.9' }))
         },
+        { path: 'LanStock-win32-x64/resources/app/main.cjs', data: Buffer.from('main') },
         { path: 'LanStock-win32-x64/resources/updater/7za.exe', data: Buffer.from('7za-bytes') }
       ],
       archivePath
@@ -1005,6 +1030,7 @@ describe('OTA 更新脚本生成', () => {
     expect(win).toContain("$resources = Join-Path $target 'resources'");
     expect(win).toContain("$app = Join-Path $resources 'app'");
     expect(win).toContain("$exe = Join-Path $target 'LanStock.exe'");
+    expect(win).toContain('[System.IO.Directory]::SetCurrentDirectory([System.IO.Path]::GetTempPath())');
     expect(win).toContain('Get-Process -Id 4321');
     expect(win).toContain('Move-Item -LiteralPath $app -Destination $backup -Force');
     expect(win).toContain('Move-Item -LiteralPath $staged -Destination $app -Force');
@@ -1013,7 +1039,9 @@ describe('OTA 更新脚本生成', () => {
     expect(win).toContain('Move-Item -LiteralPath $backup -Destination $app -Force -ErrorAction Stop');
     expect(win).toContain('if (-not (Test-Path -LiteralPath $newMain))');
     expect(win).toContain('Start-Process -FilePath $exe');
-    expect(win).toContain('Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue');
+    expect(win).toContain('try { Remove-DirectoryStrict $backup } catch { }');
+    expect(win).toContain('for ($attempt = 0; $attempt -lt 5; $attempt++)');
+    expect(win).toContain('for ($attempt = 0; $attempt -lt 4; $attempt++)');
     expect(win).toContain('function Restore-Backup');
     expect(win).toContain('$installError = $_.Exception.Message');
     expect(win).toContain('Write-InstallError $installError');
@@ -1078,6 +1106,7 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
           data: Buffer.from(JSON.stringify({ version: '9.9.9' })),
           mode: 0o644
         },
+        { name: 'LanStock-linux-x64/resources/app/main.cjs', data: Buffer.from('main'), mode: 0o644 },
         { name: 'LanStock-linux-x64/resources/updater/7za', data: Buffer.from('7za-xz'), mode: 0o755 }
       ],
       archivePath
@@ -1368,6 +1397,7 @@ describe('桌面更新适配器（tar.xz / 7z / OTA）', () => {
           path: 'LanStock-win32-x64/resources/app/package.json',
           data: Buffer.from(JSON.stringify({ version: '9.9.9' }))
         },
+        { path: 'LanStock-win32-x64/resources/app/main.cjs', data: Buffer.from('main') },
         { path: 'LanStock-win32-x64/resources/updater/7za.exe', data: Buffer.from('7za-7z') }
       ],
       archivePath
@@ -1552,6 +1582,7 @@ describe('Windows 完整包脚本真实执行', () => {
     const stagedDir = path.join(dir, 'updates', '9.9.9', 'staged');
     await fsp.mkdir(path.join(stagedDir, 'resources', 'app'), { recursive: true });
     await fsp.writeFile(path.join(stagedDir, 'marker.txt'), 'new-app');
+    await fsp.writeFile(path.join(stagedDir, 'resources', 'app', 'main.cjs'), 'new-main');
     await fsp.copyFile(whereExe, path.join(stagedDir, 'LanStock.exe'));
     const backupDir = `${targetDir}.old-1700000000000`;
     const userDataDir = path.join(dir, 'user-data');
@@ -1607,8 +1638,9 @@ describe('Windows 完整包脚本真实执行', () => {
     await fsp.writeFile(path.join(targetDir, 'marker.txt'), 'old-app');
     const backupDir = `${targetDir}.old-1700000000002`;
     const stagedDir = path.join(dir, 'updates', '9.9.9', 'staged');
-    await fsp.mkdir(path.join(stagedDir, 'resources'), { recursive: true });
+    await fsp.mkdir(path.join(stagedDir, 'resources', 'app'), { recursive: true });
     await fsp.writeFile(path.join(stagedDir, 'marker.txt'), 'new-app');
+    await fsp.writeFile(path.join(stagedDir, 'resources', 'app', 'main.cjs'), 'new-main');
     const userDataDir = path.join(dir, 'user-data');
     const logFile = installErrorLogPath(userDataDir);
     const script = buildWindowsApplyScript({
@@ -1627,6 +1659,36 @@ describe('Windows 完整包脚本真实执行', () => {
     expect(fs.existsSync(logFile)).toBe(true);
     const reason = await consumeInstallErrorLog(userDataDir);
     expect(reason).toContain('新版本可执行文件缺失');
+  });
+
+  it.skipIf(process.platform !== 'win32')('完整包缺少 resources/app/main.cjs 时校验失败、回滚旧目录并记录日志', async () => {
+    const dir = await tempDir('full-real-missing-main');
+    const targetDir = path.join(dir, 'LanStock-win32-x64');
+    await fsp.mkdir(targetDir, { recursive: true });
+    await fsp.writeFile(path.join(targetDir, 'marker.txt'), 'old-app');
+    const stagedDir = path.join(dir, 'updates', '9.9.9', 'staged');
+    await fsp.mkdir(path.join(stagedDir, 'resources', 'app'), { recursive: true });
+    await fsp.writeFile(path.join(stagedDir, 'marker.txt'), 'new-app');
+    const whereExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'where.exe');
+    await fsp.copyFile(whereExe, path.join(stagedDir, 'LanStock.exe'));
+    const backupDir = `${targetDir}.old-1700000000003`;
+    const userDataDir = path.join(dir, 'user-data');
+    const logFile = installErrorLogPath(userDataDir);
+    const script = buildWindowsApplyScript({
+      targetDir,
+      stagedDir,
+      backupDir,
+      exeName: 'LanStock.exe',
+      pid: 2147483646,
+      logFile
+    });
+    const result = runWindowsScript(dir, script);
+    expect(result.status, result.stderr).toBe(0);
+    expect(await fsp.readFile(path.join(targetDir, 'marker.txt'), 'utf8')).toBe('old-app');
+    expect(fs.existsSync(path.join(targetDir, path.basename(targetDir)))).toBe(false);
+    expect(fs.existsSync(backupDir)).toBe(false);
+    const reason = await consumeInstallErrorLog(userDataDir);
+    expect(reason).toContain('新版本主程序文件缺失');
   });
 });
 
@@ -1833,7 +1895,8 @@ describe('安装权限探针与失败日志', () => {
         {
           name: 'LanStock-linux-x64/resources/app/package.json',
           data: Buffer.from(JSON.stringify({ version: '9.9.9' }))
-        }
+        },
+        { name: 'LanStock-linux-x64/resources/app/main.cjs', data: Buffer.from('main') }
       ],
       path.join(dir, 'full.tar.xz')
     );
