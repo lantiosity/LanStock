@@ -52,7 +52,7 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 | 领域核心 | `src/lib/inventory.ts`, `src/lib/cost.ts`, `src/lib/selectors.ts` | 纯函数：条目匹配、FIFO 规划、成本、撤销判断、统计口径 |
 | 解析 / 导出 | `src/lib/parsers/*`, `src/lib/exporters.ts` | 二维码、订单、BOM、批量出库、库存导入、CSV / XLSX / JSON 导出 |
 | 立创补全 | `src/lib/lcsc-enrichment.ts`, `src/lib/lcsc-inventory-enrichment.ts`, `src/lib/lcsc-enrichment-runtime.ts`, `src/components/LcscInfoSyncHost.tsx` | 主图 / 参数 / 价格补全、现有库存立创信息补全与成本补全、后台空闲任务与全局任务互斥 |
-| 自动更新 | `shared/update.ts`, `server/update.ts`, `desktop/update-install.ts`, `src/lib/update-client.ts`, `src/components/UpdateHost.tsx`, `src/components/settings/UpdateSettingsCard.tsx` | GitHub Releases 读取与 Alpha / RC / Release 渠道选择、按 Electron 版本优先选择 OTA 增量包并回退完整包、新归档格式（7z / tar.xz）与旧格式兼容解压、Gitee / GitHub 镜像下载源测速（可用 → 未返回 → 失败）与失败回退、官方校验清单补全 SHA-256、URL 安全校验与逐跳重定向白名单、下载体积上限、后台下载、下载失败重试、桌面自替换 / Android 安装、安装失败日志、设置页与全局更新提示 |
+| 自动更新 | `shared/update.ts`, `server/update.ts`, `desktop/update-install.ts`, `src/lib/update-client.ts`, `src/components/UpdateHost.tsx`, `src/components/settings/UpdateSettingsCard.tsx` | GitHub Releases 读取与 Alpha / RC / Release 渠道选择、按 Electron 版本优先选择 OTA 增量包并回退完整包、新归档格式（Windows ZIP / Linux tar.xz）与历史 7z 等旧格式兼容解压、Gitee / GitHub 镜像下载源测速（可用 → 未返回 → 失败）与失败回退、官方校验清单补全 SHA-256、URL 安全校验与逐跳重定向白名单、下载体积上限、后台下载、下载失败重试、桌面自替换 / Android 安装、安装失败日志、设置页与全局更新提示 |
 | 同步引擎 | `src/lib/sync/*` | HLC、AES-GCM + PBKDF2 与信封参数校验、同步数据严格校验、合并（重复冲正 / 重复扫码去重、归档自动恢复、真实成本优先的确定性重放）、负库存校正、冲突重试、上传期间 pending 检测、Git 代理客户端 |
 | PWA | `vite.config.ts`, `public/`, `src/lib/pwa-register-stub.ts` | 仅 Web 目标由 vite-plugin-pwa 生成 Service Worker / Manifest（`autoUpdate`）；Electron / Android 目标跳过 PWA 插件并把 `virtual:pwa-register` 替换为空实现，产物不包含 `sw.js`、`workbox-*.js`、`manifest.webmanifest` |
 
@@ -159,7 +159,6 @@ Android  ──► Capacitor WebView ──► fetch 拦截 /api/* ──► Cap
 ├─ android/                    Capacitor Android 工程（图标、Manifest、Gradle）
 ├─ shared/contracts.ts         前后端共享契约与类型
 ├─ tests/                      unit / server / e2e 测试与夹具
-├─ scripts/                    构建、模拟 Git 上游、跨端演练与 API 冒烟
 ├─ docs/                       文档中心、用户指南、架构与截图
 ├─ public/、build-resources/   PWA 静态资源与生成的桌面图标
 ├─ start-lanstock.*            一键启动脚本（Windows / PowerShell / Shell）
@@ -399,7 +398,7 @@ for attempt in 1..3:
   - RC 接受 RC 与正式版；
   - Release 只接受正式版。
   未保存渠道偏好时按当前版本类型选择默认值（正式版 → Release，RC → RC，Alpha / Beta 等 → Alpha）。`isAppUpdateChannel`、`defaultUpdateChannelForVersion`、`updateVersionChannel`、`isUpdateAllowedForChannel` 负责校验与判定。
-- **资产选择**：忽略草稿、非法标签与不含当前平台 / 架构资产的版本，按语义化版本选择最高版本。传入与当前运行时精确匹配的 `electronVersion` 时，桌面端优先匹配 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`（仅含 `resources/app`）；否则回退完整包：Windows 优先 `windows-x64|arm64-portable.7z`、旧 `.zip`，Linux 优先 `linux-x64|arm64|armv7l.tar.xz`（Node `arm` 映射为 `armv7l`）、旧 `.tar.gz`，Android 为 `android-universal.apk`。资产标记 `packageKind: 'ota' | 'full'`。
+- **资产选择**：忽略草稿、非法标签与不含当前平台 / 架构资产的版本，按语义化版本选择最高版本。传入与当前运行时精确匹配的 `electronVersion` 时，桌面端优先匹配 `LanStock-<version>-<platform>-<arch>-ota-electron<electronVersion>.tar.xz`（仅含 `resources/app`）；否则回退完整包：Windows 优先 `windows-x64|arm64-portable.zip`、历史 `.7z`，Linux 优先 `linux-x64|arm64|armv7l.tar.xz`（Node `arm` 映射为 `armv7l`）、旧 `.tar.gz`，Android 为 `android-universal.apk`。资产标记 `packageKind: 'ota' | 'full'`。
 - **可信来源与摘要**：下载源只允许 GitHub 官方 `releases/download/` 前缀与内置 GitHub 镜像前缀内嵌的同一官方地址；校验拒绝非 HTTPS、userinfo、非默认端口、反斜杠、路径穿越 / 编码绕过与不安全百分号序列。SHA-256 优先取资产 `digest`；缺失时请求 GitHub 官方 Release 的 `SHA256SUMS.txt` 补全，仍缺失则下载前拒绝。发布说明链接 `htmlUrl` 只接受本仓库 GitHub 地址，其余回退到本仓库 tag 页地址。对旧协议只有单 `url` 的资产，按同一白名单还原为单一来源。
 - **更新控制器**（`server/update.ts`）：`createUpdateController` 持有进程内状态 `{ platform, currentVersion, supported, installSupported, phase, update, progress, message, error, checkedAt }`，阶段为 `idle / checking / available / downloading / ready / installing / up-to-date / error`。`check(channel?)` 读取 GitHub 元数据，`channel` 缺省或非法时按当前版本选择默认渠道；`electronVersion` 参与 OTA 筛选。桌面主进程在启动内嵌服务时传入 `process.versions.electron`；Android 桥接与 Web 服务共用控制器，Web 默认 `platform: 'web'` 且 `supported=false`，不访问更新源。元数据 / 网络 / 403 / 429 / 404 / 超时等错误映射为中文提示，不向上游暴露原始响应或令牌。
 - **下载与安装**：`download()` 允许在 `available` 或可重试的 `error` 状态发起，失败时保留 `update` 与 `asset` 以支持原地「重试下载」；`install()` 失败时保留 `ready` 与错误原因，便于修正权限或文件占用后重试。桌面适配器先对 GitHub 官方与镜像源并发小样本 Range 测速并按“可用 → 未返回 → 失败”排序，完整流式下载时校验大小与 SHA-256，失败自动回退下一来源；仅允许 HTTPS 重定向到 GitHub 官方 / `*.githubusercontent.com` / 内置镜像主机，逐跳校验最多 5 跳。归档解压拒绝绝对路径、穿越、链接与异常类型并校验包内版本；完整包更新替换整个程序目录，OTA 只替换 `resources/app`；安装前做目录写探针，失败回滚并记录 `last-install-error.log`。Android 原生适配器仅信任 GitHub 官方与内置镜像地址，支持 HEAD 测速、下载进度事件与取消，安装通过系统安装程序完成（需 `REQUEST_INSTALL_PACKAGES` 权限）。

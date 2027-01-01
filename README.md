@@ -77,7 +77,7 @@ docker compose up -d --build
 
 | 平台 | 架构 | 运行方式 |
 | --- | --- | --- |
-| Windows 桌面 | x64 / arm64 | 解压便携 `.7z` 后运行 `LanStock.exe` |
+| Windows 桌面 | x64 / arm64 | 解压便携 `.zip` 后运行 `LanStock.exe` |
 | Linux 桌面 | x64 / arm64 / armv7l | 解压 `.tar.xz` 后运行 `./LanStock` |
 | Android | universal | 安装 APK（Android 8.0+） |
 
