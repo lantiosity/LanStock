@@ -15,6 +15,7 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 将标签 HTML 交给 Android 系统打印服务。
@@ -30,7 +31,7 @@ public class LabelPrinterPlugin extends Plugin {
     private static final int PRINT_HEIGHT_CSS_PX = 1060; // A4 297mm - 上下各 8mm = 281mm @ 96dpi
     private WebView printWebView;
     private Runnable pendingPrint;
-    private boolean printBusy;
+    private final AtomicBoolean printBusy = new AtomicBoolean(false);
 
     @PluginMethod
     public void printHtml(PluginCall call) {
@@ -48,18 +49,23 @@ public class LabelPrinterPlugin extends Plugin {
             call.reject("当前页面不可用，无法启动打印");
             return;
         }
-        if (printBusy) {
+        if (!printBusy.compareAndSet(false, true)) {
             call.reject("正在准备上一份标签打印，请稍候重试");
             return;
         }
-        printBusy = true;
-        getActivity().runOnUiThread(() -> startPrint(call, html, finalJobName));
+        try {
+            getActivity().runOnUiThread(() -> startPrint(call, html, finalJobName));
+        } catch (Exception error) {
+            printBusy.set(false);
+            call.reject("无法启动系统打印", error.getMessage(), error);
+        }
     }
 
     private void startPrint(PluginCall call, String html, String jobName) {
         try {
             cleanupWebView();
             final WebView webView = new WebView(getActivity());
+            printWebView = webView;
             webView.setBackgroundColor(Color.WHITE);
             WebSettings settings = webView.getSettings();
             settings.setJavaScriptEnabled(false);
@@ -92,6 +98,8 @@ public class LabelPrinterPlugin extends Plugin {
                             PrintManager printManager =
                                 (PrintManager) getActivity().getSystemService(Context.PRINT_SERVICE);
                             if (printManager == null) {
+                                printBusy.set(false);
+                                cleanupWebView();
                                 call.reject("系统打印服务不可用");
                                 return;
                             }
@@ -103,10 +111,10 @@ public class LabelPrinterPlugin extends Plugin {
                             printManager.print(jobName, adapter, attributes);
                             JSObject result = new JSObject();
                             result.put("started", true);
-                            printBusy = false;
+                            printBusy.set(false);
                             call.resolve(result);
                         } catch (Exception error) {
-                            printBusy = false;
+                            printBusy.set(false);
                             cleanupWebView();
                             call.reject("无法启动系统打印", error.getMessage(), error);
                         }
@@ -122,23 +130,24 @@ public class LabelPrinterPlugin extends Plugin {
                     android.webkit.WebResourceError error
                 ) {
                     if (settled[0]) return;
+                    if (request != null && !request.isForMainFrame()) return;
                     settled[0] = true;
-                    printBusy = false;
+                    printBusy.set(false);
                     cleanupWebView();
                     call.reject("标签页面加载失败，无法打印");
                 }
             });
 
             if (getActivity() == null) {
+                printBusy.set(false);
+                cleanupWebView();
                 call.reject("当前页面不可用，无法启动打印");
                 return;
             }
             getActivity().addContentView(webView, layoutParams);
-            printWebView = webView;
-            webView.resumeTimers();
             webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
         } catch (Exception error) {
-            printBusy = false;
+            printBusy.set(false);
             cleanupWebView();
             call.reject("无法启动系统打印", error.getMessage(), error);
         }
@@ -159,9 +168,9 @@ public class LabelPrinterPlugin extends Plugin {
             ViewGroup parent = (ViewGroup) webView.getParent();
             if (parent != null) parent.removeView(webView);
             webView.stopLoading();
-            webView.pauseTimers();
+            // 仅暂停当前离屏实例，避免影响主 WebView 的全局定时器与缓存。
+            webView.onPause();
             webView.clearHistory();
-            webView.clearCache(true);
             webView.destroy();
         } catch (Exception ignored) {
             // 忽略清理失败，不影响下一次打印
@@ -170,7 +179,7 @@ public class LabelPrinterPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        printBusy = false;
+        printBusy.set(false);
         if (getActivity() != null) {
             getActivity().runOnUiThread(this::cleanupWebView);
         }
