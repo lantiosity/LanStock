@@ -371,7 +371,7 @@ export default function DataCenter() {
     setBackingUp(true);
     try {
       const snapshot = await repo.loadSyncData();
-      downloadJsonFile(
+      await downloadJsonFile(
         buildLocalBackupPayload(snapshot, settings.workspaceName),
         backupFileName()
       );
@@ -814,22 +814,22 @@ export default function DataCenter() {
               </div>
             </div>
             <div className="template-list">
-              <button type="button" className="template-row" onClick={() => downloadTemplateCsv('inventory')}>
+              <button type="button" className="template-row" onClick={() => { void downloadTemplateCsv('inventory').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
                 <span className="template-icon"><FileDown size={17} /></span>
                 <span><strong>库存导入模板</strong><small>16 列 · CSV · 带示例行</small></span>
                 <Download size={15} />
               </button>
-              <button type="button" className="template-row" onClick={() => downloadTemplateCsv('order')}>
+              <button type="button" className="template-row" onClick={() => { void downloadTemplateCsv('order').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
                 <span className="template-icon"><FileDown size={17} /></span>
                 <span><strong>订单导入模板</strong><small>立创 / 嘉立创订单明细</small></span>
                 <Download size={15} />
               </button>
-              <button type="button" className="template-row" onClick={() => downloadTemplateCsv('bom')}>
+              <button type="button" className="template-row" onClick={() => { void downloadTemplateCsv('bom').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
                 <span className="template-icon"><FileDown size={17} /></span>
                 <span><strong>BOM 配料模板</strong><small>位号、封装、数量与料号</small></span>
                 <Download size={15} />
               </button>
-              <button type="button" className="template-row" onClick={() => downloadTemplateCsv('bulk-outbound')}>
+              <button type="button" className="template-row" onClick={() => { void downloadTemplateCsv('bulk-outbound').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
                 <span className="template-icon"><FileDown size={17} /></span>
                 <span><strong>批量出库模板</strong><small>编号 / 型号 / 数量 / 备注</small></span>
                 <Download size={15} />

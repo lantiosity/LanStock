@@ -425,7 +425,7 @@ export default function OrderImport() {
               重新导入
             </Button>
           ) : (
-            <Button variant="secondary" icon={<FileDown size={15} />} onClick={() => downloadTemplateCsv('order')}>
+            <Button variant="secondary" icon={<FileDown size={15} />} onClick={() => { void downloadTemplateCsv('order').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
               下载订单模板
             </Button>
           )
@@ -522,7 +522,7 @@ export default function OrderImport() {
               <div className="info-card-icon green"><FileDown size={20} /></div>
               <h3>没有现成文件？</h3>
               <p>下载标准订单模板，用 Excel 或 WPS 填入订单明细后再上传。模板包含订单号、商品编号、厂家型号、数量与单价列。</p>
-              <button type="button" className="text-link" onClick={() => downloadTemplateCsv('order')}>
+              <button type="button" className="text-link" onClick={() => { void downloadTemplateCsv('order').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
                 下载订单模板 <ArrowRight size={14} />
               </button>
             </div>

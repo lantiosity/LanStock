@@ -126,7 +126,46 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
-export function downloadBlob(blob: Blob, filename: string): void {
+/** 将 Blob 转为 Base64；分块拼接避免大备份触发参数栈溢出。 */
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const chunk = bytes.subarray(offset, offset + chunkSize);
+    let piece = '';
+    for (let index = 0; index < chunk.length; index += 1) piece += String.fromCharCode(chunk[index]);
+    binary += piece;
+  }
+  return btoa(binary);
+}
+
+/**
+ * 下载/导出文件：
+ * - Android WebView 不处理 `<a download>`，改为经 FileExport 原生插件写入系统下载目录（旧系统拉起系统分享）；
+ * - Web/桌面继续通过 Blob URL 触发浏览器下载。
+ * Android 插件失败时必须拒绝 Promise，让调用方（尤其压缩前备份）停止后续操作。
+ */
+export async function downloadBlob(blob: Blob, filename: string): Promise<void> {
+  if (import.meta.env.VITE_TARGET === 'android') {
+    try {
+      const base64 = await blobToBase64(blob);
+      const { registerPlugin } = await import('@capacitor/core');
+      const FileExport = registerPlugin<{
+        saveFile(options: { fileName: string; mimeType: string; base64: string }): Promise<{ saved: boolean }>;
+      }>('FileExport');
+      const result = await FileExport.saveFile({
+        fileName: filename,
+        mimeType: blob.type || 'application/octet-stream',
+        base64
+      });
+      if (!result?.saved) throw new Error('原生文件导出未返回成功状态');
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`保存文件失败：${detail}`, { cause: error });
+    }
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

@@ -213,7 +213,7 @@ export default function BulkOutbound() {
               重新上传清单
             </Button>
           ) : (
-            <Button variant="secondary" icon={<FileDown size={15} />} onClick={() => downloadTemplateCsv('bulk-outbound')}>
+            <Button variant="secondary" icon={<FileDown size={15} />} onClick={() => { void downloadTemplateCsv('bulk-outbound').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
               下载出库模板
             </Button>
           )
@@ -301,7 +301,7 @@ export default function BulkOutbound() {
               <div className="info-card-icon green"><FileDown size={20} /></div>
               <h3>需要 Excel 清单？</h3>
               <p>下载标准模板，填好后再上传。模板包含立创编号、型号、出库数量与备注四列，可直接用 Excel 或 WPS 编辑。</p>
-              <button type="button" className="text-link" onClick={() => downloadTemplateCsv('bulk-outbound')}>
+              <button type="button" className="text-link" onClick={() => { void downloadTemplateCsv('bulk-outbound').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
                 下载批量出库模板 <ArrowRight size={14} />
               </button>
             </div>

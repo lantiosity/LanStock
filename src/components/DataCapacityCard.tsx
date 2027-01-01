@@ -136,14 +136,14 @@ export function DataCapacityCard() {
     try {
       // 先导出当前完整备份（含活动流水与历史压缩元数据），成功触发下载后再执行不可逆压缩。
       const snapshot = await repo.loadSyncData();
-      downloadJsonFile(buildLocalBackupPayload(snapshot, settings.workspaceName), backupFileName());
+      await downloadJsonFile(buildLocalBackupPayload(snapshot, settings.workspaceName), backupFileName());
       const cutoffAt = new Date(Date.now() - retentionMs).toISOString();
       const result = await repo.compactHistory({ cutoffAt, actor: settings.actorName });
       await refresh();
       setCompactionOpen(false);
       toast.success(
         '历史流水已结转',
-        `已压缩 ${result.compactedMovements} 条流水为 ${result.openingMovements} 条期初余额，移除 ${result.removedOperations} 张旧单据；压缩前完整备份已开始下载。`
+        `已压缩 ${result.compactedMovements} 条流水为 ${result.openingMovements} 条期初余额，移除 ${result.removedOperations} 张旧单据；压缩前完整备份已导出。`
       );
     } catch (err) {
       setCompactionError(err instanceof Error ? err.message : '历史流水压缩失败，请稍后重试');

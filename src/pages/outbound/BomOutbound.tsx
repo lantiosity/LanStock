@@ -277,7 +277,7 @@ export default function BomOutbound() {
               重新上传 BOM
             </Button>
           ) : (
-            <Button variant="secondary" icon={<FileDown size={15} />} onClick={() => downloadTemplateCsv('bom')}>
+            <Button variant="secondary" icon={<FileDown size={15} />} onClick={() => { void downloadTemplateCsv('bom').catch((err) => toast.error('模板下载失败', err instanceof Error ? err.message : '请稍后重试')); }}>
               下载 BOM 模板
             </Button>
           )

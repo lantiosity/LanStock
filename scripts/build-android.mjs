@@ -50,6 +50,13 @@ export const GIT_BASE_OVERRIDE_ENV_KEYS = [
 /** 联调构建标志：桥接仅在严格等于 'true' 时读取 Git 基址覆盖；正式构建显式置空。 */
 export const E2E_BUILD_FLAG_KEY = 'VITE_LANSTOCK_E2E';
 export const E2E_GIT_BASE_URL = 'http://127.0.0.1:19555';
+/** 联调构建生成的 Web/Gradle 产物：构建结束或中断后必须清除，避免被正式构建或直接 Gradle 打包复用。 */
+const E2E_GENERATED_ARTIFACTS = [
+  'dist-android',
+  path.join('android', 'app', 'src', 'main', 'assets'),
+  path.join('android', 'app', 'build')
+];
+const E2E_SCAN_DIRECTORIES = ['dist-android', path.join('android', 'app', 'src', 'main', 'assets')];
 // keytool 支持 storepass/keypass 以及 importkeystore 的 src*/dest* 变体；
 // 这些参数的值可能是明文口令、口令文件路径或环境变量名，日志中都只显示 ***。
 const SECRET_FLAG_PATTERN = /^--?(?:(?:src|dest)?(?:store|key)pass)(?::(?:env|file|value))?$/i;
@@ -62,6 +69,46 @@ function isMainModule() {
   return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
 }
 
+/** 清除联调构建生成的 Web 资源、Capacitor 资源和 APK/Gradle 中间产物；不触碰工作区其它文件。 */
+export async function cleanupE2eGeneratedArtifacts(root = ROOT) {
+  await Promise.all(
+    E2E_GENERATED_ARTIFACTS.map((relative) => fsp.rm(path.join(root, relative), { recursive: true, force: true }))
+  );
+}
+
+async function directoryContainsMarker(directory, marker) {
+  let entries;
+  try {
+    entries = await fsp.readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return false;
+    throw error;
+  }
+  for (const entry of entries) {
+    const target = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (await directoryContainsMarker(target, marker)) return true;
+    } else if (entry.isFile()) {
+      const info = await fsp.stat(target);
+      if (info.size > 32 * 1024 * 1024) continue;
+      if ((await fsp.readFile(target, 'utf8')).includes(marker)) return true;
+    }
+  }
+  return false;
+}
+
+/** 正式构建前扫描联调 Web 残留；返回包含联调地址的目录列表。 */
+export async function findE2eWebResiduals(root = ROOT) {
+  const found = [];
+  for (const relative of E2E_SCAN_DIRECTORIES) {
+    const directory = path.join(root, relative);
+    if (await directoryContainsMarker(directory, E2E_GIT_BASE_URL)) {
+      found.push(relative.split(path.sep).join('/'));
+    }
+  }
+  return found;
+}
+
 const args = new Set(isMainModule() ? process.argv.slice(2) : []);
 const isE2e = args.has('--e2e');
 const skipWeb = args.has('--skip-web');
@@ -69,6 +116,28 @@ const skipGradle = args.has('--skip-gradle');
 if (isMainModule() && (args.has('--help') || args.has('-h'))) {
   console.log('用法: node scripts/build-android.mjs [--e2e] [--skip-web] [--skip-gradle]');
   process.exit(0);
+}
+
+let activeE2eSnapshot = null;
+async function handleInterruptedE2eBuild(signal) {
+  const snapshot = activeE2eSnapshot;
+  activeE2eSnapshot = null;
+  try {
+    if (snapshot) {
+      await Promise.allSettled([
+        fsp.writeFile(CAP_CONFIG, snapshot.config, 'utf8'),
+        fsp.writeFile(MANIFEST, snapshot.manifest, 'utf8'),
+        snapshot.envLocal !== null
+          ? fsp.writeFile(ENV_LOCAL, snapshot.envLocal, 'utf8')
+          : fsp.rm(ENV_LOCAL, { force: true })
+      ]);
+    }
+    await cleanupE2eGeneratedArtifacts();
+  } catch (error) {
+    console.error(`清理联调构建产物失败：${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+  process.exit(signal === 'SIGINT' ? 130 : 143);
 }
 
 /** 对命令行参数做兜底脱敏：任何口令型参数在打印与异常信息中都只显示 ***。 */
@@ -322,6 +391,13 @@ async function main() {
   const originalManifest = await fsp.readFile(MANIFEST, 'utf8');
   // 联调构建可能覆盖 .env.android.local；若原本存在（例如用户配置了 OAuth Client ID），结束后恢复原内容。
   const originalEnvLocal = isE2e && fs.existsSync(ENV_LOCAL) ? await fsp.readFile(ENV_LOCAL, 'utf8') : null;
+  const onSigint = () => { void handleInterruptedE2eBuild('SIGINT'); };
+  const onSigterm = () => { void handleInterruptedE2eBuild('SIGTERM'); };
+  if (isE2e) {
+    activeE2eSnapshot = { config: originalConfig, manifest: originalManifest, envLocal: originalEnvLocal };
+    process.once('SIGINT', onSigint);
+    process.once('SIGTERM', onSigterm);
+  }
   let restoreFailure;
   try {
     if (isE2e) {
@@ -352,6 +428,14 @@ async function main() {
       run(viteBuild.command, viteBuild.args, viteBuild.options);
     }
     run(process.execPath, [CAP_CLI, 'sync', 'android']);
+    if (!isE2e) {
+      const residuals = await findE2eWebResiduals();
+      if (residuals.length > 0) {
+        throw new Error(
+          `检测到联调测试 Web 残留（${residuals.join('、')}），已拒绝正式构建；请重新执行正式构建生成资源。`
+        );
+      }
+    }
     if (!skipGradle) runGradle();
 
     const builtApk = path.join(ANDROID_DIR, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
@@ -402,6 +486,9 @@ async function main() {
       }
     }
   } finally {
+    if (isE2e) {
+      activeE2eSnapshot = null;
+    }
     const restores = [
       fsp.writeFile(CAP_CONFIG, originalConfig, 'utf8'),
       fsp.writeFile(MANIFEST, originalManifest, 'utf8')
@@ -410,10 +497,15 @@ async function main() {
       restores.push(
         originalEnvLocal !== null
           ? fsp.writeFile(ENV_LOCAL, originalEnvLocal, 'utf8')
-          : fsp.rm(ENV_LOCAL, { force: true })
+          : fsp.rm(ENV_LOCAL, { force: true }),
+        cleanupE2eGeneratedArtifacts()
       );
     }
     const results = await Promise.allSettled(restores);
+    if (isE2e) {
+      process.removeListener('SIGINT', onSigint);
+      process.removeListener('SIGTERM', onSigterm);
+    }
     // 原文件恢复失败先记录，在 finally 之外抛出，避免覆盖 try 中的原始构建错误。
     restoreFailure = results.find((result) => result.status === 'rejected') ?? null;
   }
