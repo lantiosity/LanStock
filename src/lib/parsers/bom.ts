@@ -113,7 +113,7 @@ export function parseBomMatrix(matrix: Matrix): ParsedBom | null {
       ? `C:${line.lcscCode}`
       : line.mpn || line.value
         ? `M:${mpnKey(line.mpn || line.value)}|${line.pkg.toUpperCase()}`
-        : `D:${line.designators}`;
+        : `D:${line.description}|${line.pkg}|${line.designators}`;
     const existing = groups.get(key);
     if (existing) {
       existing.qty += line.qty;

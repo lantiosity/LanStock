@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest';
+import { extractLcscCode, parseMoney } from '@/lib/normalize';
+import { parseOrderFreeform } from '@/lib/parsers/orders';
+import { parseQrPayload } from '@/lib/parsers/qr';
+import { parseBomMatrix } from '@/lib/parsers/bom';
+
+describe('审阅问题回归：型号/金额/订单/二维码/BOM 解析边界', () => {
+  it('extractLcscCode 不把常见型号内部片段误认成编号，并优先取链接末尾真实编号', () => {
+    for (const mpn of ['74HC595', 'XC6206P332MR', 'RC0603FR-0710KL', 'BC847', 'AT24C256', 'TMC2208']) {
+      expect(extractLcscCode(mpn), mpn).toBe('');
+    }
+    expect(extractLcscCode('https://www.lcsc.com/product-detail/x_XC6206P332MR_C5446.html')).toBe('C5446');
+    expect(extractLcscCode('立创编号：C25804')).toBe('C25804');
+  });
+
+  it('parseMoney 保留科学计数法，不把 5e-7 截断为 5', () => {
+    expect(parseMoney('5e-7')).toBeCloseTo(5e-7, 12);
+    expect(parseMoney('¥1.25e-3')).toBeCloseTo(0.00125, 12);
+  });
+
+  it('自由订单文本区分货币价格与数量，并跳过发货数量为 0 的行', () => {
+    const parsed = parseOrderFreeform('C8734 STM32F103C8T6 10 ¥5\nC25804 CL10B104KB8NNNC 发货数量：0');
+    expect(parsed?.lines).toHaveLength(1);
+    expect(parsed?.lines[0]).toMatchObject({ lcscCode: 'C8734', qty: 10, unitPrice: 5 });
+    expect(parsed?.warnings.join(' ')).toContain('发货数量为 0');
+  });
+
+  it('空格分隔的键值二维码保留全部字段', () => {
+    const parsed = parseQrPayload('pc:C8734 qty:10 pm:STM32F103C8T6 pdi:P-01 on:SO123');
+    expect(parsed.kind).toBe('package');
+    if (parsed.kind === 'package') {
+      expect(parsed).toMatchObject({ lcscCode: 'C8734', qty: 10, mpn: 'STM32F103C8T6', pdi: 'P-01', orderNo: 'SO123' });
+    }
+  });
+
+  it('BOM 中仅含描述的不同物料行不再使用同一个 D: 键错误合并', () => {
+    const parsed = parseBomMatrix([
+      ['位号', '数量', '描述', '封装'],
+      ['D1', '1', '描述A', '0603'],
+      ['D2', '1', '描述B', '0603']
+    ]);
+    expect(parsed?.lines).toHaveLength(2);
+  });
+});

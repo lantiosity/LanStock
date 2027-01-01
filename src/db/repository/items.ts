@@ -65,7 +65,9 @@ export async function updateItem(core: RepositoryCore, itemId: string, patch: Up
       if (!candidate.category) candidate.category = inferCategory({ description: candidate.description, mpn: candidate.mpn, pkg: candidate.pkg });
       if (candidate.lcscCode && !candidate.mpn) candidate.mpn = candidate.lcscCode;
 
-      const others = (await core.db.items.toArray()).filter((i) => i.id !== itemId);
+      const others = (await core.db.items.toArray()).filter(
+        (i) => i.id !== itemId && Boolean(i.isDemo) === Boolean(candidate.isDemo)
+      );
       const collision = findExistingItem(others, {
         lcscCode: candidate.lcscCode,
         mpn: candidate.mpn,
@@ -310,7 +312,9 @@ export async function restoreItem(core: RepositoryCore, itemId: string): Promise
       const existing = await core.db.items.get(itemId);
       if (!existing) throw new Error('库存条目不存在');
       if (!existing.deletedAt) return existing;
-      const others = (await core.db.items.toArray()).filter((i) => i.id !== itemId && !i.deletedAt);
+      const others = (await core.db.items.toArray()).filter(
+        (i) => i.id !== itemId && !i.deletedAt && Boolean(i.isDemo) === Boolean(existing.isDemo)
+      );
       const collision = findExistingItem(others, {
         lcscCode: existing.lcscCode,
         mpn: existing.mpn,

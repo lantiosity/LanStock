@@ -14,8 +14,11 @@ export function stripHtml(input: unknown): string {
 
 /** 从任意文本中提取第一个立创编号（C 开头 + 至少 3 位数字）。 */
 export function extractLcscCode(value: unknown): string {
-  const m = String(value ?? '').toUpperCase().match(/C\d{3,}/);
-  return m ? m[0] : '';
+  const text = String(value ?? '').toUpperCase();
+  // 立创编号必须由非字母数字边界包围：避免 74HC595 / XC6206 / RC0603 / TMC2208 等型号被误识别。
+  // 多个候选时优先取最后一个，兼容商品链接 "..._XC6206P332MR_C5446.html"。
+  const matches = Array.from(text.matchAll(/(?<![A-Z0-9])C\d{3,}(?![A-Z0-9])/g));
+  return matches.length > 0 ? matches[matches.length - 1][0] : '';
 }
 
 /** 规范化立创编号；输入不含合法编号时返回空字符串。 */
@@ -84,8 +87,8 @@ export function parseMoney(value: unknown): number | null {
   let s = String(value ?? '').trim();
   if (!s) return null;
   s = s.replace(/[¥￥$,，\s]/g, '').replace(/^RMB|^CNY/i, '').replace(/元$/, '');
-  if (!/^-?\d+(\.\d+)?$/.test(s)) {
-    const m = s.match(/-?\d+(\.\d+)?/);
+  if (!/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) {
+    const m = s.match(/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/);
     if (!m) return null;
     s = m[0];
   }

@@ -76,7 +76,7 @@ export function buildItemLabelsHtml(
               <span class="tag" title="${safeCategory}">${safeCategory}</span>
             </div>
             <div class="label-main">
-              <img class="qr" src="${qrCodes[index]}" alt="物料二维码" />
+              <img class="qr" src="${escapeHtml(qrCodes[index])}" alt="物料二维码" />
               <div class="info">
                 <div class="mpn">${escapeHtml(item.mpn || '未填型号')}</div>
                 <div class="meta"><span class="code">${escapeHtml(item.lcscCode || '无立创编号')}</span><span>${escapeHtml(item.brand || '未填品牌')}</span></div>

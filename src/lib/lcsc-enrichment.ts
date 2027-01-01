@@ -499,20 +499,24 @@ export async function lookupLcscPrices(
         return { product };
       } catch (error) {
         if (!isRateLimitError(error)) return { error };
-        blockedRounds += 1;
-        if (blockedRounds > maxBlockedRounds) {
-          aborted = true;
-          return { error };
-        }
         const current = now();
-        cooldownUntil = Math.max(cooldownUntil, current + cooldownMs);
-        if (current - lastWaitNotifiedAt > 1000) {
-          lastWaitNotifiedAt = current;
-          options.onWait?.({
-            waitMs: Math.max(0, cooldownUntil - current),
-            done,
-            total
-          });
+        // 并发请求可能在同一轮冷却中同时收到 418：每轮冷却只计数一次，避免 4 路并发把阈值放大 4 倍。
+        if (current >= cooldownUntil) {
+          blockedRounds += 1;
+          if (blockedRounds > maxBlockedRounds) {
+            aborted = true;
+            stopped = true;
+            return { error, stopped: true };
+          }
+          cooldownUntil = current + cooldownMs;
+          if (current - lastWaitNotifiedAt > 1000) {
+            lastWaitNotifiedAt = current;
+            options.onWait?.({
+              waitMs: Math.max(0, cooldownUntil - current),
+              done,
+              total
+            });
+          }
         }
       }
     }
@@ -524,7 +528,7 @@ export async function lookupLcscPrices(
       const res = await lookupOne(code);
       if (res.stopped) {
         stopped = true;
-        failed.push(code);
+        if (!failed.includes(code)) failed.push(code);
         done += 1;
         report();
         return;

@@ -25,7 +25,7 @@ export function normalizeAliasMap(value: unknown): ItemAliasMap {
   let count = 0;
   for (const [from, to] of Object.entries(value as Record<string, unknown>)) {
     if (!validAliasId(from) || !validAliasId(to) || from === to) continue;
-    out[from] = to;
+    Object.defineProperty(out, from, { value: to, enumerable: true, writable: true, configurable: true });
     count += 1;
     if (count >= MAX_ALIAS_ENTRIES) break;
   }
@@ -38,7 +38,7 @@ export function resolveAliasId(id: string, aliases: ItemAliasMap | undefined): s
   let current = id;
   const visited = new Set<string>([current]);
   for (let steps = 0; steps < MAX_ALIAS_ENTRIES; steps++) {
-    const next = aliases[current];
+    const next = Object.hasOwn(aliases, current) ? aliases[current] : undefined;
     if (!next || next === current || visited.has(next)) break;
     current = next;
     visited.add(current);
@@ -63,12 +63,16 @@ export function findItemByIdentity<T extends { id: string }>(
 export function compactAliasMap(aliases: Iterable<[string, string]>): ItemAliasMap {
   const raw: ItemAliasMap = {};
   for (const [from, to] of aliases) {
-    if (validAliasId(from) && validAliasId(to) && from !== to) raw[from] = to;
+    if (validAliasId(from) && validAliasId(to) && from !== to) {
+      Object.defineProperty(raw, from, { value: to, enumerable: true, writable: true, configurable: true });
+    }
   }
   const out: ItemAliasMap = {};
   for (const from of Object.keys(raw).sort()) {
     const resolved = resolveAliasId(from, raw);
-    if (resolved !== from) out[from] = resolved;
+    if (resolved !== from) {
+      Object.defineProperty(out, from, { value: resolved, enumerable: true, writable: true, configurable: true });
+    }
   }
   return out;
 }

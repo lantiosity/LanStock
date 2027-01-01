@@ -199,14 +199,17 @@ export async function enrichInventoryLcscInfo(
       : lcscItemIdFromUrl(target.productUrl || '')
         ? `item:${lcscItemIdFromUrl(target.productUrl || '')}`
         : '';
+    const result = await baseDetailLookup(target);
+    // 仅在请求真正返回后记录，等待中被抢占/未完成的条目不标记为已尝试。
     if (key) attemptedMetadataKeys.add(key);
-    return baseDetailLookup(target);
+    return result;
   };
   const basePriceLookup: LcscLookup = options.priceLookup ?? lookupLcscPrice;
   const trackedPriceLookup: LcscLookup = async (code) => {
     const normalized = normCode(code);
+    const result = await basePriceLookup(code);
     if (normalized) attemptedPriceCodes.add(normalized);
-    return basePriceLookup(code);
+    return result;
   };
 
   const emit = (phase: 'metadata' | 'price', waitSeconds?: number) => {

@@ -1,6 +1,7 @@
 import type { Matrix } from './table';
 import {
   dataRowsAfter,
+  decodeTextBuffer,
   detectHeaderRow,
   normalizeAliasMap,
   parseDelimitedText,
@@ -257,14 +258,16 @@ export function parseOrderFreeform(text: string): ParsedOrder | null {
   rawLines.forEach((rawLine, idx) => {
     const line = cleanLine(rawLine);
     if (!line) return;
-    if (TABLE_SKIP.test(line) && !/C\d{3,}/i.test(line)) return;
-    if (!/C\d{3,}/i.test(line)) {
+    const lineCodes = Array.from(line.matchAll(/(?<![A-Za-z0-9])C\d{3,}(?![A-Za-z0-9])/gi)).map((m) =>
+      m[0].toUpperCase()
+    );
+    if (TABLE_SKIP.test(line) && lineCodes.length === 0) return;
+    if (lineCodes.length === 0) {
       // 允许不含 C 编号但看起来像 “型号 数量 单价” 的行只有在提供了表头时才安全，这里跳过
       if (line.split(/\s+/).length >= 2) warnings.push(`第 ${idx + 1} 行：未找到立创编号，已跳过`);
       return;
     }
-    const codes = Array.from(line.matchAll(/C\d{3,}/gi)).map((m) => m[0].toUpperCase());
-    const lcscCode = codes[0];
+    const lcscCode = lineCodes[lineCodes.length - 1];
     let rest = line.replace(/[，,;；\t]+/g, ' ').replace(/\s+/g, ' ').trim();
 
     const readQtyPatterns = [
@@ -274,12 +277,26 @@ export function parseOrderFreeform(text: string): ParsedOrder | null {
     ];
     let qty: number | null = null;
     let qtyRaw = '';
-    for (const p of readQtyPatterns) {
-      const m = rest.match(p);
-      if (m) {
-        qty = parseQty(m[1]);
-        qtyRaw = m[0];
-        if (qty !== null) break;
+    // 显式“发货数量: 0”表示未发货，不能回退到订购数量或其它 token 猜测数量。
+    const shipped = rest.match(/(?:发货数量|已发数量|shipped\s*(?:qty|quantity)?)\s*[:：=]?\s*(\d+)/i);
+    if (shipped) {
+      qty = parseQty(shipped[1]);
+      qtyRaw = shipped[0];
+      if (qty !== null && qty <= 0) {
+        warnings.push(`第 ${idx + 1} 行：发货数量为 0（尚未发货），已跳过`);
+        return;
+      }
+    }
+    if (qty === null || qty === 0) {
+      qty = null;
+      for (const p of readQtyPatterns) {
+        const m = rest.match(p);
+        if (m) {
+          qty = parseQty(m[1]);
+          qtyRaw = m[0];
+          if (qty !== null && qty > 0) break;
+          qty = null;
+        }
       }
     }
 
@@ -289,11 +306,19 @@ export function parseOrderFreeform(text: string): ParsedOrder | null {
     if (priceExplicit) unitPrice = parseMoney(priceExplicit[1]) ?? 0;
 
     if (qty === null) {
-      // 去掉 C 编号后，将剩余 token 中的纯整数作为数量：取最后一个整数 token（常见行首序号在前、单价为小数）
-      const tokens = rest.split(/\s+/).filter(Boolean).map((tok) => tok.replace(/[¥￥]/g, ''));
+      // 去掉 C 编号与显式价格片段后，将剩余 token 中的纯整数作为数量；
+      // 带货币符号的整数（如 ¥5）是价格，不能当成数量。
+      const fallbackRest = priceExplicit ? rest.replace(priceExplicit[0], ' ') : rest;
+      const tokens = fallbackRest.split(/\s+/).filter(Boolean);
       const ints = tokens
-        .map((tok, i) => ({ tok, i, val: parseQty(tok) }))
-        .filter((x) => x.val !== null && x.val > 0 && !/^\d{4}[-/]\d{1,2}/.test(x.tok));
+        .map((tok, i) => ({ tok, i, val: parseQty(tok.replace(/[¥￥$]/g, '')) }))
+        .filter(
+          (x) =>
+            !/[¥￥$]/.test(x.tok) &&
+            x.val !== null &&
+            x.val > 0 &&
+            !/^\d{4}[-/]\d{1,2}/.test(x.tok)
+        );
       if (ints.length === 0) {
         warnings.push(`第 ${idx + 1} 行：未能识别数量，已跳过`);
         return;
@@ -329,11 +354,14 @@ export function parseOrderFreeform(text: string): ParsedOrder | null {
 
     if (!unitPrice) {
       // 取最后一个带小数点的金额 token（排除被识别为数量的 token）
-      const tokens = rest.split(/\s+/).map((t) => t.replace(/[¥￥,，;；]/g, ''));
+      const rawTokens = rest.split(/\s+/);
+      const tokens = rawTokens.map((t) => t.replace(/[¥￥,，;；]/g, ''));
       for (let i = tokens.length - 1; i >= 0; i--) {
         const tok = tokens[i];
+        const rawTok = rawTokens[i] ?? '';
         if (tok === qtyRaw.replace(/[¥￥,，]/g, '')) continue;
-        if (/^\d+\.\d{1,4}$/.test(tok) && !/^C\d+$/i.test(tok)) {
+        const isCurrencyAmount = /^[¥￥$]\s*\d+(?:\.\d{1,4})?$/.test(rawTok);
+        if ((isCurrencyAmount || /^\d+\.\d{1,4}$/.test(tok)) && !/^C\d+$/i.test(tok)) {
           unitPrice = Number(tok);
           break;
         }
@@ -367,7 +395,13 @@ export async function parseOrderFile(buffer: ArrayBuffer, fileName: string): Pro
   const matrix = await readTableFromBuffer(buffer, fileName);
   const parsed = parseOrderMatrix(matrix, { fileName });
   if (parsed) return parsed;
-  const text = new TextDecoder('utf-8').decode(buffer);
+  const lower = fileName.toLowerCase();
+  const bytes = new Uint8Array(buffer);
+  const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || isZip) {
+    throw new Error('没有识别到订单明细。请确认 Excel 中包含“商品编号 / 厂家型号 / 数量 / 单价”等表头列');
+  }
+  const text = decodeTextBuffer(buffer);
   const free = parseOrderText(text, { fileName });
   if (free) return free;
   throw new Error('没有识别到订单明细。请确认文件包含“商品编号 / 厂家型号 / 数量 / 单价”等列，或尝试粘贴明细文本');

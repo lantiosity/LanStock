@@ -376,6 +376,7 @@ function validateItem(value: unknown, index: number): void {
     invalidSyncData(`${path}.iconMode`, '只能为 auto 或 builtin');
   }
   assertFiniteAmount(item.stock, `${path}.stock`, { min: 0 });
+  if (!Number.isInteger(item.stock)) invalidSyncData(`${path}.stock`, '必须为非负整数');
   assertFiniteAmount(item.minStock, `${path}.minStock`, { min: 0 });
   assertFiniteAmount(item.unitCost, `${path}.unitCost`, { min: 0 });
   assertFiniteAmount(item.moq, `${path}.moq`, { min: 0 });
@@ -404,6 +405,7 @@ function validateMovement(value: unknown, index: number): void {
     invalidSyncData(`${path}.type`, '只能为 in、out 或 adjust');
   }
   assertFiniteAmount(movement.delta, `${path}.delta`);
+  if (!Number.isInteger(movement.delta)) invalidSyncData(`${path}.delta`, '必须为整数');
   assertFiniteAmount(movement.unitCost, `${path}.unitCost`, { min: 0 });
   if (movement.costBefore !== undefined) {
     assertFiniteAmount(movement.costBefore, `${path}.costBefore`, { min: 0 });

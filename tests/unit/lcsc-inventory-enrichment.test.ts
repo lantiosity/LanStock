@@ -418,8 +418,8 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
         }
       }
     ]);
-    // 两个条目的价格查询都已实际发起（第二个触发 418 后停止），因此都标记为已尝试。
-    expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593', 'item-c8734']);
+    // 只有真正返回的价格查询才标记为已尝试；被 418 中断等待中的条目不标记，便于本会话重试。
+    expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593']);
   });
 
   it('开始前已取消则不查询资料与价格', async () => {
@@ -531,7 +531,7 @@ describe('库存立创信息补全：取消与跳过剩余价格', () => {
         }
       }
     ]);
-    expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593', 'item-c8734']);
+    expect([...result.attemptedItemIds].sort()).toEqual(['item-c7593']);
   });
 });
 

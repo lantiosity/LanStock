@@ -101,25 +101,29 @@ export function parseQrPayload(input: string): QrParsed {
 function parseBraceFields(raw: string): Record<string, string> | null {
   const inner = raw.slice(1, -1).trim();
   if (!inner) return null;
-  const fields: Record<string, string> = {};
-  // 立创标签值里一般不含逗号；以逗号+下一个 key 为边界，避免误拆值中的逗号
-  const re = /([A-Za-z_][\w.-]*)\s*:\s*([^]*?)(?=\s*,\s*[A-Za-z_][\w.-]*\s*:|$)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(inner))) {
-    let value = m[2].trim().replace(/^["']|["']$/g, '');
-    if (value.endsWith(',')) value = value.slice(0, -1).trim();
-    fields[m[1]] = value;
-    if (m.index === re.lastIndex) re.lastIndex++;
-  }
+  const fields = parseLooseFields(inner);
   return Object.keys(fields).length ? fields : null;
 }
 
 function parseKeyValues(raw: string): Record<string, string> {
+  return parseLooseFields(raw);
+}
+
+/**
+ * 解析 `key:value` / `key=value` 文本：值可以含空格，字段之间可用逗号、分号或空白分隔。
+ * 通过定位下一个 key 的起点切分，避免旧实现把 `pc:C8734 qty:10` 的 qty 吞进 pc 值导致丢字段。
+ */
+function parseLooseFields(text: string): Record<string, string> {
   const fields: Record<string, string> = {};
-  const re = /([A-Za-z_][\w.-]*)\s*[:=]\s*([^,;\n\r]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw))) {
-    fields[m[1]] = m[2].trim().replace(/^["']|["']$/g, '');
+  const keyRe = /(?:^|[\s,;]+)([A-Za-z_][\w.-]*)\s*[:=]\s*/g;
+  const matches = Array.from(text.matchAll(keyRe));
+  for (let i = 0; i < matches.length; i += 1) {
+    const m = matches[i];
+    const start = (m.index ?? 0) + m[0].length;
+    const end = i + 1 < matches.length ? matches[i + 1].index ?? text.length : text.length;
+    let value = text.slice(start, end).trim();
+    value = value.replace(/[\s,;]+$/, '').trim().replace(/^["']|["']$/g, '');
+    if (value !== '') fields[m[1]] = value;
   }
   return fields;
 }
