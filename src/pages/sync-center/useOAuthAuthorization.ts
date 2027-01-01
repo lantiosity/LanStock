@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { GitOAuthProviderId, GitOAuthStatusResponse, GitProviderId } from '@shared/contracts';
 import { gitClient } from '@/lib/sync/client';
 import { isMobileOAuthClient, shouldAutoOpenOAuthPage } from '@/lib/oauth-browser';
@@ -37,6 +37,11 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
   const [runtimeClientId, setRuntimeClientId] = useState(() => readStoredOAuthClientId('github'));
   const [oauthClientIdInput, setOAuthClientIdInput] = useState(() => readStoredOAuthClientId('github'));
   const [oauthNow, setOAuthNow] = useState(() => Date.now());
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
+  /** 每次发起/取消/切换平台都会推进代次，使迟到的启动或轮询响应失效。 */
+  const startRunRef = useRef(0);
+  const startInFlightRef = useRef(false);
 
   const mobileOAuthClient = isMobileOAuthClient(
     import.meta.env.VITE_TARGET,
@@ -74,6 +79,13 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
   }, []);
 
   useEffect(() => {
+    startRunRef.current += 1;
+    startInFlightRef.current = false;
+    setOAuthFlow(null);
+    setOAuthGrant(null);
+    setOAuthError('');
+    setOAuthBusy(false);
+    setOAuthNow(Date.now());
     const stored = readStoredOAuthClientId(provider);
     setRuntimeClientId(stored);
     setOAuthClientIdInput(stored);
@@ -93,18 +105,18 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
     let timer: number | undefined;
     let interval = Math.max(1, flow.interval);
     const finishWith = (status: 'error' | 'expired' | 'denied') => {
-      if (cancelled) return;
+      if (cancelled || providerRef.current !== flow.provider) return;
       setOAuthFlow((prev) => (prev && prev.deviceCode === flow.deviceCode ? { ...prev, status } : prev));
     };
     const pollOnce = async (): Promise<void> => {
-      if (cancelled) return;
+      if (cancelled || providerRef.current !== flow.provider) return;
       if (Date.now() >= flow.expiresAt) {
         finishWith('expired');
         return;
       }
       try {
         const result = await gitClient.oauthPoll(flow.provider, flow.deviceCode, flow.clientId);
-        if (cancelled) return;
+        if (cancelled || providerRef.current !== flow.provider) return;
         if (result.status === 'success') {
           const grantedAt = Date.now();
           setOAuthGrant({
@@ -117,7 +129,7 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
               : undefined
           });
           const auth = await onAuthenticate(flow.provider, result.token);
-          if (cancelled) return;
+          if (cancelled || providerRef.current !== flow.provider) return;
           if (!auth.ok) {
             setOAuthGrant(null);
             setOAuthError(auth.message);
@@ -143,7 +155,7 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
         }
         if (!cancelled) timer = window.setTimeout(() => void pollOnce(), interval * 1000);
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || providerRef.current !== flow.provider) return;
         setOAuthError(err instanceof Error ? err.message : '查询授权状态失败，请重新发起授权');
         finishWith('error');
       }
@@ -156,6 +168,9 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
   }, [oauthFlow, onAuthenticate]);
 
   const reset = () => {
+    startRunRef.current += 1;
+    startInFlightRef.current = false;
+    setOAuthBusy(false);
     setOAuthFlow(null);
     setOAuthGrant(null);
     setOAuthError('');
@@ -165,20 +180,27 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
   const clearGrant = () => setOAuthGrant(null);
 
   const handleStart = async () => {
-    if (!isOAuthProvider(provider)) return;
+    const requestProvider = provider;
+    if (!isOAuthProvider(requestProvider)) return;
+    if (startInFlightRef.current) return;
     if (!oauthAvailable) {
       setOAuthError('直接登录授权暂不可用，请展开下方“自定义 OAuth Client ID”填写公开的 Client ID，或使用访问令牌登录');
       return;
     }
     const clientId = oauthCustomActive ? runtimeClientId : undefined;
+    const runId = ++startRunRef.current;
+    startInFlightRef.current = true;
     setOAuthBusy(true);
     setOAuthError('');
     onStart?.();
     setOAuthGrant(null);
     try {
-      const started = await gitClient.oauthStart(provider, clientId);
+      const started = await gitClient.oauthStart(requestProvider, clientId);
+      if (runId !== startRunRef.current || providerRef.current !== requestProvider) return;
+      if (started.provider !== requestProvider) throw new Error('授权平台响应不一致，请重新发起授权');
       const flow: OAuthFlowState = {
         ...started,
+        provider: requestProvider,
         clientId,
         expiresAt: Date.now() + started.expiresIn * 1000,
         status: 'waiting'
@@ -193,9 +215,13 @@ export function useOAuthAuthorization({ provider, onAuthenticate, onStart }: OAu
         }
       }
     } catch (err) {
+      if (runId !== startRunRef.current || providerRef.current !== requestProvider) return;
       setOAuthError(err instanceof Error ? err.message : '发起直接登录授权失败，请稍后重试');
     } finally {
-      setOAuthBusy(false);
+      if (runId === startRunRef.current && providerRef.current === requestProvider) {
+        startInFlightRef.current = false;
+        setOAuthBusy(false);
+      }
     }
   };
 

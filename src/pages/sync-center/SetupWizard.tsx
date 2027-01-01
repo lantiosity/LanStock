@@ -1,5 +1,5 @@
 import styles from './sync-center.module.css';
-import { useCallback, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -54,26 +54,39 @@ export function SetupWizard() {
   const [passphrase2, setPassphrase2] = useState('');
   const [wizardError, setWizardError] = useState('');
   const [connecting, setConnecting] = useState(false);
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
+  const authAttemptRef = useRef(0);
 
   const authenticateToken = useCallback(
     async (providerId: GitProviderId, rawToken: string, viaOAuth: boolean): Promise<OAuthAuthenticateResult> => {
+      if (providerRef.current !== providerId) {
+        return { ok: false, message: '登录平台已切换，请重新发起授权登录' };
+      }
+      const attemptId = ++authAttemptRef.current;
       const info = GIT_PROVIDERS.find((p) => p.id === providerId)!;
       setVerifying(true);
       if (!viaOAuth) setWizardError('');
       try {
         const acc = await gitClient.verify(providerId, rawToken);
+        if (authAttemptRef.current !== attemptId || providerRef.current !== providerId) {
+          return { ok: false, message: '登录平台已切换，请重新发起授权登录' };
+        }
         setToken(rawToken);
         setAccount(acc);
         setExistingRepo(`${acc.login}/lanstock-sync`);
         toast.success(`已登录 ${info.name}`, viaOAuth ? `授权成功，账号：${acc.login}` : `账号：${acc.login}`);
         return { ok: true };
       } catch (err) {
+        if (authAttemptRef.current !== attemptId || providerRef.current !== providerId) {
+          return { ok: false, message: '登录平台已切换，请重新发起授权登录' };
+        }
         setAccount(null);
         const message = err instanceof Error ? err.message : '访问令牌验证失败，请检查令牌与网络';
         if (!viaOAuth) setWizardError(message);
         return { ok: false, message };
       } finally {
-        setVerifying(false);
+        if (authAttemptRef.current === attemptId) setVerifying(false);
       }
     },
     [toast]
@@ -91,6 +104,10 @@ export function SetupWizard() {
   const providerInfo = GIT_PROVIDERS.find((p) => p.id === provider)!;
 
   const switchProvider = (next: GitProviderId) => {
+    if (oauth.oauthBusy || verifying || connecting) return;
+    providerRef.current = next;
+    authAttemptRef.current += 1;
+    setVerifying(false);
     setProvider(next);
     setAccount(null);
     setToken('');
@@ -122,7 +139,7 @@ export function SetupWizard() {
 
   const handleConnect = async () => {
     setWizardError('');
-    if (!account) {
+    if (!account || account.provider !== provider) {
       setWizardError('请先完成第一步：验证并登录 Git 账号');
       return;
     }
@@ -284,7 +301,7 @@ export function SetupWizard() {
                 aria-checked={provider === p.id}
                 className={cn(styles['provider-card'], provider === p.id && 'is-active')}
                 onClick={() => switchProvider(p.id)}
-                disabled={verifying || connecting}
+                disabled={verifying || connecting || oauth.oauthBusy}
               >
                 <ProviderMark provider={p.id} size="md" />
                 <span>

@@ -213,4 +213,40 @@ test.describe('同步中心：直接登录授权（OAuth 设备授权）', () =>
     await expect(page.locator('.account-card')).toContainText('lan-dev', { timeout: 15_000 });
     expect(startBody).toEqual({ provider: 'github', clientId: 'runtime-client-id-123456' });
   });
+
+  test('OAuth 启动请求未返回时禁用平台切换，迟到响应不会串到其他平台', async ({ page }) => {
+    await page.addInitScript(() => {
+      window.open = () => null;
+    });
+    await page.route('**/api/git/oauth/status', (route) => fulfillJson(route, OAUTH_STATUS_ENABLED));
+    let releaseStart!: () => void;
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    let markStartSeen!: () => void;
+    const startSeen = new Promise<void>((resolve) => {
+      markStartSeen = resolve;
+    });
+    await page.route('**/api/git/oauth/start', async (route) => {
+      markStartSeen();
+      await startGate;
+      await fulfillJson(route, startResponse('github'));
+    });
+    await page.route('**/api/git/oauth/poll', (route) => fulfillJson(route, { status: 'pending' }));
+
+    await page.goto('/sync');
+    const loginButton = page.getByRole('button', { name: /使用 GitHub 授权登录/ });
+    await expect(loginButton).toBeEnabled({ timeout: 15_000 });
+    await loginButton.click();
+    await startSeen;
+
+    await expect(page.getByRole('radio', { name: /GitHub/ })).toBeDisabled();
+    await expect(page.getByRole('radio', { name: /GitLab/ })).toBeDisabled();
+    await expect(page.getByRole('radio', { name: /Gitee/ })).toBeDisabled();
+
+    releaseStart();
+    await expect(page.getByTestId('oauth-user-code')).toHaveText('ABCD-EFGH');
+    await expect(page.getByRole('radio', { name: /GitHub/ })).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('.account-card')).toHaveCount(0);
+  });
 });
