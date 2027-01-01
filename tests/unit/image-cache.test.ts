@@ -145,6 +145,21 @@ describe('立创主图本机缓存', () => {
     expect(claimImageAutoLoad(IMAGE_URL)).toBe(true);
   });
 
+  it('LRU 淘汰不会清除自动加载标记，同屏图片超过上限时不会反复重载抖动', async () => {
+    const db = makeDb();
+    resetImageCacheMemoryForTests();
+    configureImageCacheLru({ maxEntries: 1, maxBytes: 1024 * 1024 });
+    expect(claimImageAutoLoad(IMAGE_URL)).toBe(true);
+    await cacheImageRecord(makeRecord({ url: IMAGE_URL }), db);
+    await cacheImageRecord(makeRecord({ url: IMAGE_URL_B }), db);
+    expect(getImageCacheMemoryStats().dataEntries).toBe(1);
+    expect(getCachedImageDataSync(IMAGE_URL)).toBeNull();
+    expect(hasCachedImageRecordSync(IMAGE_URL)).toBe(true);
+    // 自动显示层仍保持“每会话最多自动加载一次”，避免淘汰与通知形成循环；
+    // 上传等按需读取场景仍可直接调用 loadCachedImageData 从 IndexedDB 显式取回。
+    expect(claimImageAutoLoad(IMAGE_URL)).toBe(false);
+  });
+
   it('hydrate 不读取非法记录；未缓存的地址不会给出本地数据（调用方回退远端）', async () => {
     const db = makeDb();
     resetImageCacheMemoryForTests();

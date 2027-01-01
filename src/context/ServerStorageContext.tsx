@@ -289,22 +289,26 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
         return;
       }
       const mergedSig = signatureOfData(outcome.merged);
-      const current = await repo.getServerStorageConfig();
+      await withSyncTargetBindingLock(async () => {
+        if (!epochCurrent()) return;
+        const current = await repo.getServerStorageConfig();
+        if (!epochCurrent()) return;
+        if (!current?.enabled || current.serverUrl !== active.serverUrl || current.token !== active.token) return;
+        const needsStatusUpdate =
+          current.lastStatus !== 'success' || current.lastRevision !== outcome.revision || outcome.changed;
+        if (needsStatusUpdate) {
+          const next: ServerStorageConfig = {
+            ...current,
+            lastStatus: 'success',
+            lastSyncAt: outcome.at,
+            lastError: '',
+            lastRevision: outcome.revision
+          };
+          await repo.saveServerStorageConfig(next);
+          if (epochCurrent()) configRef.current = next;
+        }
+      });
       if (!epochCurrent()) return;
-      if (!current?.enabled || current.serverUrl !== active.serverUrl || current.token !== active.token) return;
-      const needsStatusUpdate =
-        current.lastStatus !== 'success' || current.lastRevision !== outcome.revision || outcome.changed;
-      if (needsStatusUpdate) {
-        const next: ServerStorageConfig = {
-          ...current,
-          lastStatus: 'success',
-          lastSyncAt: outcome.at,
-          lastError: '',
-          lastRevision: outcome.revision
-        };
-        configRef.current = next;
-        await repo.saveServerStorageConfig(next);
-      }
       let latestSig: string;
       if (outcome.changed) {
         const fresh = await refresh();
@@ -477,6 +481,7 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
     configRef.current = null;
     if (mountedRef.current) setSyncing(false);
     await withSyncTargetBindingLock(async () => {
+      configRef.current = null;
       await repo.saveServerStorageConfig(null);
     });
     await refresh();

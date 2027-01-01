@@ -104,7 +104,6 @@ function evictOverflow(): boolean {
     const oldest = dataEntries.keys().next().value as string | undefined;
     if (oldest === undefined) break;
     lruDelete(oldest);
-    autoLoadAttempts.delete(oldest);
     changed = true;
   }
   return changed;
