@@ -1204,6 +1204,11 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
     });
     if (metaRes.status === 404) throw new GitServiceError(409, 'CONFLICT', FILE_CONFLICT_MESSAGE);
     const meta = ensureOk(provider, metaRes);
+    const currentBlobId = text(meta.blob_id).trim();
+    if (!currentBlobId || currentBlobId !== version) {
+      // 远端 blob 已不是调用方读取到的版本：直接判冲突，不能拿最新 last_commit_id 静默覆盖其他设备的提交。
+      throw new GitServiceError(409, 'CONFLICT', FILE_CONFLICT_MESSAGE);
+    }
     lockedRevision = text(meta.last_commit_id).trim() || null;
     if (!lockedRevision) {
       throw new GitServiceError(409, 'CONFLICT', 'GitLab 未返回当前文件修订号，无法安全更新，请先重新拉取');

@@ -1569,7 +1569,7 @@ describe('GitLab provider', () => {
         getCount += 1;
         return jsonResponse(
           getCount === 1
-            ? { blob_id: 'current-blob', last_commit_id: 'current-last-commit' }
+            ? { blob_id: 'old-blob-id', last_commit_id: 'current-last-commit' }
             : { blob_id: 'new-blob', last_commit_id: 'new-last-commit' }
         );
       }
@@ -1597,6 +1597,25 @@ describe('GitLab provider', () => {
       last_commit_id: 'current-last-commit'
     });
     expect(result).toEqual({ version: 'new-blob', revision: 'new-last-commit', commit: 'new-last-commit' });
+  });
+
+  it('putFile（更新）：version 缺 revision 且远端 blob_id 已变化时返回 409 CONFLICT，不发送 PUT 覆盖他人提交', async () => {
+    const { git, calls } = gitWith(() =>
+      jsonResponse({ blob_id: 'newer-blob-id', last_commit_id: 'newer-last-commit' })
+    );
+    await expect(
+      git.putFile({
+        provider: 'gitlab',
+        token: GL_TOKEN,
+        repo: gitlabRepo,
+        path: 'lanstock/sync.json',
+        message: 'sync: update',
+        contentBase64: UPLOAD_B64,
+        version: 'old-blob-id'
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe('GET');
   });
 
   it('putFile → getFile 往返：创建与更新均声明 encoding:base64，读取解码一次得到原始同步 JSON', async () => {
