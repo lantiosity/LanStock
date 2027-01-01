@@ -188,6 +188,58 @@ describe('审阅问题回归：核心数据不变量', () => {
     expect(merged.items.find((i) => i.id === 'item-1')?.stock).toBe(10);
   });
 
+  it('同规格多包装仅一个被去重时只中和一条冲正，有效包装的撤销仍保留', () => {
+    const item = makeItem({ stock: 20, unitCost: 1 });
+    const opA = makeOperation({ id: 'op-a', kind: 'inbound', createdAt: T(1) });
+    const opB = makeOperation({ id: 'op-b', kind: 'inbound', createdAt: T(2) });
+    const base = syncData({
+      items: [item],
+      operations: [opA, opB],
+      movements: [
+        makeMovement({ id: 'mv-a-2', operationId: 'op-a', delta: 10, unitCost: 1, sourceKey: 'pdi:2', createdAt: T(1) }),
+        makeMovement({ id: 'mv-b-1', operationId: 'op-b', delta: 10, unitCost: 1, sourceKey: 'pdi:1', createdAt: T(2) })
+      ],
+      suppressedMovementIds: ['mv-a-1']
+    });
+    const undoOp = makeOperation({
+      id: 'undo-a',
+      kind: 'reversal',
+      method: 'undo',
+      createdAt: T(3),
+      reversesOperationId: 'op-a'
+    });
+    const undoMovement = (id: string) =>
+      makeMovement({
+        id,
+        operationId: 'undo-a',
+        type: 'out',
+        delta: -10,
+        unitCost: 1,
+        createdAt: T(3),
+        isReversal: true,
+        reversesOperationId: 'op-a',
+        source: 'system'
+      });
+    const offline = syncData({
+      items: [item],
+      operations: [opA, undoOp],
+      movements: [
+        makeMovement({ id: 'mv-a-1', operationId: 'op-a', delta: 10, unitCost: 1, sourceKey: 'pdi:1', createdAt: T(1) }),
+        makeMovement({ id: 'mv-a-2', operationId: 'op-a', delta: 10, unitCost: 1, sourceKey: 'pdi:2', createdAt: T(1) }),
+        undoMovement('undo-mv-a-1'),
+        undoMovement('undo-mv-a-2')
+      ]
+    });
+
+    const merged = mergeSyncData(base, offline).merged;
+    const remainingUndo = merged.movements.filter((m) => m.operationId === 'undo-a');
+    expect(remainingUndo).toHaveLength(1);
+    expect(merged.suppressedMovementIds).toEqual(
+      expect.arrayContaining(['mv-a-1', remainingUndo[0].id === 'undo-mv-a-1' ? 'undo-mv-a-2' : 'undo-mv-a-1'])
+    );
+    expect(merged.items.find((i) => i.id === 'item-1')?.stock).toBe(10);
+  });
+
   it('旧别名条目不会凭未归档状态回滚主条目较新的归档与资料', () => {
     const main = makeItem({
       id: 'item-main',

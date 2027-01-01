@@ -144,6 +144,8 @@ const CANONICAL_COLUMNS: Array<[InventoryField, string]> = [
 ];
 const CANONICAL_HEADERS = CANONICAL_COLUMNS.map(([, header]) => header);
 const CANONICAL_MAPPING = CANONICAL_COLUMNS.map(([field]) => field);
+const CANONICAL_NORMALIZED_HEADERS = CANONICAL_HEADERS.map((header) => normHeader(header));
+const CANONICAL_NORMALIZED_HEADER_SET = new Set(CANONICAL_NORMALIZED_HEADERS);
 
 type SheetAnalysis = {
   sheet: WorkbookSheet;
@@ -486,10 +488,13 @@ function flatCandidate(analysis: SheetAnalysis): boolean {
   const fields = analysis.fields;
   if (!fields.has('lcscCode') && !fields.has('mpn')) return false;
   if (!fields.has('quantity') && !fields.has('location') && !fields.has('locationId')) return false;
-  // 衍生备份特征列或较完整的标准导出单表（含数量/库位及至少 4 个库存列）才走备份解析；
-  // 只有编号/型号/数量的普通简单表继续交给通用导入向导，避免改变 sourceKind。
-  const normalizedHeaders = analysis.headers.map((header) => normHeader(header));
-  return normalizedHeaders.some((header) => SCHEMA_MARKERS.has(header)) || fields.size >= 4;
+  // 仅衍生备份特征列，或与本应用标准导出完全一致的 16 列单表，才走备份解析；
+  // 普通多列表格（即使列数 >= 4）必须交给通用导入向导，保留自定义列并允许手动列映射。
+  const normalizedHeaders = analysis.headers.map((header) => normHeader(header)).filter(Boolean);
+  const isStandardExport =
+    CANONICAL_NORMALIZED_HEADERS.every((header) => normalizedHeaders.includes(header)) &&
+    normalizedHeaders.every((header) => CANONICAL_NORMALIZED_HEADER_SET.has(header) || header === 'id');
+  return normalizedHeaders.some((header) => SCHEMA_MARKERS.has(header)) || isStandardExport;
 }
 
 function parseFlat(
@@ -531,10 +536,9 @@ export function parseInventoryBackupWorkbook(sheets: WorkbookSheet[]): RawInvent
   const componentAnalysis = pickBest(componentAnalyses, (analysis) => {
     const fields = analysis.fields;
     const core = fields.has('lcscCode') || fields.has('mpn');
-    const markers = ['lcscCode', 'mpn', 'brand', 'pkg', 'category', 'specJson', 'sourceUrl', 'description', 'datasheetUrl']
-      .filter((field) => fields.has(field)).length;
     const nameHint = COMPONENT_SHEET_NAMES.has(normHeader(analysis.sheet.name));
-    return core && (markers >= 3 || nameHint);
+    const structured = analysis.headers.some((header) => SCHEMA_MARKERS.has(normHeader(header)));
+    return core && (nameHint || structured);
   });
   const inventoryAnalysis = pickBest(inventoryAnalyses, (analysis) => {
     const fields = analysis.fields;
@@ -557,8 +561,17 @@ export function parseInventoryBackupWorkbook(sheets: WorkbookSheet[]): RawInvent
   }
 
   if (componentAnalysis) {
+    const component = componentAnalysis;
+    const sameSheetInventory = inventoryAnalyses.find((analysis) => analysis?.sheet === component.sheet);
+    const looksLikeFlatInventory = Boolean(
+      sameSheetInventory &&
+        (sameSheetInventory.fields.has('quantity') ||
+          sameSheetInventory.fields.has('location') ||
+          sameSheetInventory.fields.has('locationId'))
+    );
+    if (looksLikeFlatInventory) return null;
     const malformedInventorySheet = sheets.find((sheet) => {
-      if (sheet === componentAnalysis.sheet) return false;
+      if (sheet === component.sheet) return false;
       if (!INVENTORY_SHEET_NAMES.has(normHeader(sheet.name))) return false;
       const analysis = analyzeSheet(sheet, INVENTORY_ALIASES);
       return !analysis || !analysis.fields.has('componentId');
@@ -566,7 +579,7 @@ export function parseInventoryBackupWorkbook(sheets: WorkbookSheet[]): RawInvent
     if (malformedInventorySheet) {
       throw new Error(`工作表“${malformedInventorySheet.name}”缺少可识别的物料关联或数量列，无法读取库存备份`);
     }
-    return parseRelational(componentAnalysis, null, locationAnalysis);
+    return parseRelational(component, null, locationAnalysis);
   }
 
   if (inventoryAnalysis) {

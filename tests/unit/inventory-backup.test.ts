@@ -297,6 +297,36 @@ describe('多表库存备份：已展平的衍生格式', () => {
     }
   });
 
+  it('普通多列库存表不会被备份解析器劫持：名称保留为描述、型号映射正确、自定义列不丢失', async () => {
+    const headers = ['立创编号', '名称', '型号', '封装', '数量', '自定义列'];
+    const row = ['C9001', '通用名称', 'REAL-MPN', '0603', 7, '保留我'];
+    const buffer = await workbookBuffer([{ name: '库存', rows: [headers, row] }]);
+    const raw = await readInventoryFile(buffer, 'custom-inventory.xlsx');
+    expect(raw.sourceKind).toBe('table');
+    expect(raw.headers).toEqual(headers);
+    expect(raw.rows[0]).toEqual(['C9001', '通用名称', 'REAL-MPN', '0603', '7', '保留我']);
+    expect(raw.mapping).toEqual(['lcscCode', 'description', 'mpn', 'pkg', 'qty', null]);
+    const result = applyInventoryMapping(raw, raw.mapping, DEFAULTS);
+    expect(result.errors).toEqual([]);
+    expect(result.rows[0]).toMatchObject({
+      lcscCode: 'C9001',
+      mpn: 'REAL-MPN',
+      description: '通用名称',
+      pkg: '0603',
+      qty: 7
+    });
+
+    const pasted = parseInventoryText([headers.join(','), row.join(',')].join('\n'));
+    expect(pasted.sourceKind).toBe('table');
+    expect(pasted.headers).toEqual(headers);
+    expect(pasted.mapping).toEqual(['lcscCode', 'description', 'mpn', 'pkg', 'qty', null]);
+
+    const materialNamed = await workbookBuffer([{ name: '物料', rows: [headers, row] }]);
+    const materialRaw = await readInventoryFile(materialNamed, 'material-named.xlsx');
+    expect(materialRaw.sourceKind).toBe('table');
+    expect(materialRaw.headers).toEqual(headers);
+  });
+
   it('普通中文库存表仍走通用解析，不被备份解析器误判；损坏的关联工作表给出明确错误', async () => {
     const generic = await workbookBuffer([
       {

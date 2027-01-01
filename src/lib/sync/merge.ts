@@ -459,6 +459,11 @@ type SourceKeyDuplicateGroup = {
   droppedMovements: Movement[];
 };
 
+/** 与仓储撤销使用相同的确定性冲正流水 ID 规则，用于部分去重时精确配对原流水与冲正。 */
+function deterministicReversalMovementId(originalOperationId: string, originalMovementId: string): string {
+  return `undo-mv-${shortHash(`undo-mv|${originalOperationId}|${originalMovementId}`)}${shortHash(`undo-mv-v2|${originalOperationId}|${originalMovementId}`)}`;
+}
+
 function dedupeSourceKeyInbounds(
   operationMap: Map<string, Operation>,
   movementMap: Map<string, Movement>,
@@ -630,11 +635,27 @@ function dedupeSourceKeyInbounds(
     // 多包装入库单只有部分包装被去重：只中和被去重包装对应的冲正流水，保留其它有效包装的撤销。
     const dedupedLines = sourceDedupedByOp.get(targetId) ?? [];
     if (dedupedLines.length === 0) continue;
-    const toDrop = reverseMovements.filter((m) =>
-      dedupedLines.some(
+    const dropIds = new Set<string>();
+    const unmatchedDeduped: Movement[] = [];
+    // 第一步按确定性冲正 ID 一一配对，确保同规格多包装不会互相误伤。
+    for (const dm of dedupedLines) {
+      const expectedId = deterministicReversalMovementId(targetId, dm.id);
+      const matched = reverseMovements.find((m) => m.id === expectedId && !dropIds.has(m.id));
+      if (matched) dropIds.add(matched.id);
+      else unmatchedDeduped.push(dm);
+    }
+    // 兼容旧快照中非确定性 ID 的冲正：按属性逐条消费，仍保持严格 1 对 1。
+    for (const m of reverseMovements) {
+      if (dropIds.has(m.id)) continue;
+      const index = unmatchedDeduped.findIndex(
         (dm) => dm.itemId === m.itemId && dm.delta === -m.delta && Math.abs(dm.unitCost - m.unitCost) < 1e-9
-      )
-    );
+      );
+      if (index >= 0) {
+        dropIds.add(m.id);
+        unmatchedDeduped.splice(index, 1);
+      }
+    }
+    const toDrop = reverseMovements.filter((m) => dropIds.has(m.id));
     for (const m of toDrop) {
       suppressed.add(m.id);
       dropMovement(m.id);
