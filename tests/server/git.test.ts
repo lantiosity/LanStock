@@ -1299,6 +1299,22 @@ describe('GitLab provider', () => {
     });
   });
 
+  it('GitLab OAuth 访问令牌使用 Authorization: Bearer，PAT 仍使用 PRIVATE-TOKEN', async () => {
+    const oauthToken = 'a'.repeat(64);
+    const { git, calls } = gitWith((call) => {
+      expect(call.headers.authorization).toBe(`Bearer ${oauthToken}`);
+      expect(call.headers['private-token']).toBeUndefined();
+      return jsonResponse({ username: 'oauth-user', name: 'OAuth User', avatar_url: '', web_url: 'https://gitlab.com/oauth-user' });
+    });
+    const result = await git.verify({ provider: 'gitlab', token: oauthToken });
+    expect(result.account.login).toBe('oauth-user');
+    expect(calls).toHaveLength(1);
+    const pat = gitWith(() => jsonResponse({ username: 'pat-user' }));
+    await pat.git.verify({ provider: 'gitlab', token: GL_TOKEN });
+    expect(pat.calls[0].headers['private-token']).toBe(GL_TOKEN);
+    expect(pat.calls[0].headers.authorization).toBeUndefined();
+  });
+
   it('createRepo：POST /projects，JSON 体 {name, path, description, visibility:private, initialize_with_readme:true} 并归一化', async () => {
     const { git, calls } = gitWith(() => jsonResponse(gitlabRepoJson, 201));
 
@@ -1546,8 +1562,19 @@ describe('GitLab provider', () => {
     });
   });
 
-  it('putFile（更新）：version 存在但 revision 缺失时仍用 PUT 且不带 last_commit_id；响应缺失字段时回退到入参', async () => {
-    const { git, calls } = gitWith(() => jsonResponse({}));
+  it('putFile（更新）：version 存在但 revision 缺失时先补齐 last_commit_id；写入后重新读取元数据，绝不回传旧版本', async () => {
+    let getCount = 0;
+    const { git, calls } = gitWith((call) => {
+      if (call.method === 'GET') {
+        getCount += 1;
+        return jsonResponse(
+          getCount === 1
+            ? { blob_id: 'current-blob', last_commit_id: 'current-last-commit' }
+            : { blob_id: 'new-blob', last_commit_id: 'new-last-commit' }
+        );
+      }
+      return jsonResponse({ file_path: 'lanstock/sync.json', branch: 'main' });
+    });
     const result = await git.putFile({
       provider: 'gitlab',
       token: GL_TOKEN,
@@ -1558,11 +1585,18 @@ describe('GitLab provider', () => {
       version: 'old-blob-id'
     });
 
-    expect(calls[0].method).toBe('PUT');
-    const body = parseJsonBody(calls[0]);
-    expect(body).toEqual({ branch: 'main', content: UPLOAD_B64, encoding: 'base64', commit_message: 'sync: update' });
-    expect('last_commit_id' in body).toBe(false);
-    expect(result).toEqual({ version: 'old-blob-id', revision: null, commit: null });
+    expect(calls).toHaveLength(3);
+    expect(calls[0].method).toBe('GET');
+    expect(calls[1].method).toBe('PUT');
+    const body = parseJsonBody(calls[1]);
+    expect(body).toEqual({
+      branch: 'main',
+      content: UPLOAD_B64,
+      encoding: 'base64',
+      commit_message: 'sync: update',
+      last_commit_id: 'current-last-commit'
+    });
+    expect(result).toEqual({ version: 'new-blob', revision: 'new-last-commit', commit: 'new-last-commit' });
   });
 
   it('putFile → getFile 往返：创建与更新均声明 encoding:base64，读取解码一次得到原始同步 JSON', async () => {

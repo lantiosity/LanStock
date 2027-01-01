@@ -505,6 +505,33 @@ describe('OAuth 设备授权服务：内置默认、自定义入口与刷新令�
     expect(form.has('client_secret')).toBe(false);
   });
 
+  it('GitLab 刷新：使用 GitLab OAuth token 端点与公开 Client ID，支持令牌轮换', async () => {
+    const { impl, calls } = makeFetch(() =>
+      jsonResponse({
+        access_token: 'gl-access-new',
+        refresh_token: 'gl-refresh-new',
+        expires_in: 7200,
+        refresh_token_expires_in: 2_592_000
+      })
+    );
+    const service = makeService({ fetchImpl: impl, clientIds: { gitlab: GITLAB_CLIENT_ID } });
+    await expect(
+      service.refresh({ provider: 'gitlab', refreshToken: 'gl-refresh-old' })
+    ).resolves.toEqual({
+      token: 'gl-access-new',
+      refreshToken: 'gl-refresh-new',
+      expiresIn: 7200,
+      refreshTokenExpiresIn: 2_592_000
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://gitlab.com/oauth/token');
+    const form = startBody(calls[0]);
+    expect(form.get('client_id')).toBe(GITLAB_CLIENT_ID);
+    expect(form.get('refresh_token')).toBe('gl-refresh-old');
+    expect(form.get('grant_type')).toBe('refresh_token');
+    expect(form.has('client_secret')).toBe(false);
+  });
+
   it('刷新令牌过期/拒绝映射为 401 AUTH，未知错误为 502 UPSTREAM，不透传上游错误或令牌', async () => {
     const responses = [
       jsonResponse({ error: 'bad_refresh_token', error_description: 'secret-refresh-token-detail' }, 400),
@@ -537,7 +564,7 @@ describe('OAuth 设备授权服务：内置默认、自定义入口与刷新令�
     }
   });
 
-  it('刷新请求校验：非法 refreshToken、非 GitHub provider 与非对象请求均拒绝且不发请求', async () => {
+  it('刷新请求校验：非法 refreshToken、Gitee 与非对象请求均拒绝且不发请求', async () => {
     const { impl, calls } = makeFetch(() => jsonResponse({}));
     const service = createGitOAuthService({ fetchImpl: impl });
     const cases: Array<[unknown, number, RegExp]> = [
@@ -545,7 +572,6 @@ describe('OAuth 设备授权服务：内置默认、自定义入口与刷新令�
       [{ provider: 'github', refreshToken: '   ' }, 400, /缺少刷新令牌/],
       [{ provider: 'github', refreshToken: 123 }, 400, /缺少刷新令牌/],
       [{ provider: 'github', refreshToken: 'x'.repeat(4097) }, 400, /过长/],
-      [{ provider: 'gitlab', refreshToken: 'gl-refresh-token' }, 400, /仅 GitHub App/],
       [{ provider: 'gitee', refreshToken: 'gitee-refresh-token' }, 400, /Gitee 暂不支持/],
       [null, 400, /必须为对象/],
       [{ provider: 'github', refreshToken: 'valid-refresh-token', clientId: 'short' }, 400, /Client ID 格式不正确/]

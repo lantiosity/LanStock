@@ -113,10 +113,24 @@ function truncate(value: string, max: number): string {
 function decodeBase64Utf8(value: unknown): string {
   // 使用标准 Web API（atob + TextDecoder），让同一份服务代码既能在 Node 服务端运行，
   // 也能被 Android WebView 的原生桥接打包复用；Git 平台返回的是标准 Base64（可能带换行）。
-  const binary = atob(text(value).replace(/\s+/g, ''));
+  const normalized = text(value).replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(normalized) || normalized.length % 4 !== 0) {
+    throw new Error('invalid base64');
+  }
+  const binary = atob(normalized);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return new TextDecoder('utf-8').decode(bytes);
+}
+
+/** 解码上游文件内容；缺失或非法 Base64 统一映射为 UPSTREAM，避免 500 或泄露上游细节。 */
+function decodeUpstreamFileContent(provider: GitProviderId, value: unknown): string {
+  if (typeof value !== 'string') throw upstreamFormatError(provider);
+  try {
+    return decodeBase64Utf8(value);
+  } catch {
+    throw upstreamFormatError(provider);
+  }
 }
 
 function encodeRepoPath(filePath: string): string {
@@ -247,16 +261,21 @@ function validateRepo(provider: GitProviderId, rawRepo: unknown): RepoRef {
   const owner = validateName(repo.owner, '仓库所有者 repo.owner', provider === 'gitlab');
   const name = validateName(repo.name, '仓库名称 repo.name', false);
   const branch = optionalText(repo.branch, '仓库分支 repo.branch') || GIT_DEFAULT_BRANCHES[provider];
+  const branchSegments = branch.split('/');
   if (
     branch.length > 250 ||
     /\s/.test(branch) ||
     hasControlChars(branch, { includeDel: true }) ||
     branch.startsWith('/') ||
-    branch.endsWith('/')
+    branch.endsWith('/') ||
+    branchSegments.some((segment) => !segment || segment === '.' || segment === '..')
   ) {
     throw badRequest('仓库分支 repo.branch 不合法');
   }
   const id = text(repo.id).trim();
+  if (id.length <= 300 && id.split(/[\\/]/).some((segment) => segment === '.' || segment === '..')) {
+    throw badRequest('仓库标识 repo.id 不合法');
+  }
   return { provider, owner, name, branch, id: id.length <= 300 ? id : '' };
 }
 
@@ -336,12 +355,12 @@ export function extractGitErrorMessage(bodyText: string): string {
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
-    return truncate(cleanUpstreamText(raw), 600);
+    return cleanUpstreamText(raw);
   }
   const parts: string[] = [];
   collectMessages(parsed, parts, 0);
-  if (parts.length > 0) return truncate(cleanUpstreamText(parts.join('；')), 600);
-  return truncate(cleanUpstreamText(raw), 600);
+  if (parts.length > 0) return cleanUpstreamText(parts.join('；'));
+  return cleanUpstreamText(raw);
 }
 
 /**
@@ -382,6 +401,56 @@ interface GitCallSpec {
   url: string;
   headers: Record<string, string>;
   body?: string;
+}
+
+/** 单个上游响应读取上限：覆盖 25 MB 同步文件及其 Base64/JSON 编码开销，同时阻止无限读取。 */
+const MAX_GIT_RESPONSE_BYTES = 40 * 1024 * 1024;
+/** 超过此大小不再在主线程同步计算纯 JS SHA-1，改用前后元数据一致性校验。 */
+const MAX_SYNC_SHA1_BYTES = 8 * 1024 * 1024;
+
+async function readLimitedResponseText(response: Response, provider: GitProviderId): Promise<string> {
+  const name = GIT_PROVIDER_NAMES[provider];
+  const tooLarge = (): GitServiceError =>
+    new GitServiceError(502, 'UPSTREAM', `${name} 返回的数据过大，已拒绝读取；请检查同步仓库是否包含异常大文件`);
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_GIT_RESPONSE_BYTES) {
+    try {
+      await response.body?.cancel();
+    } catch {
+      // 取消失败不覆盖“响应过大”的明确错误。
+    }
+    throw tooLarge();
+  }
+  if (!response.body) {
+    const raw = await response.text();
+    if (new TextEncoder().encode(raw).length > MAX_GIT_RESPONSE_BYTES) throw tooLarge();
+    return raw;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_GIT_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8').decode(merged);
 }
 
 interface GitHttpResult {
@@ -461,8 +530,9 @@ async function callGitApi(
 
     let raw: string;
     try {
-      raw = await response.text();
-    } catch {
+      raw = await readLimitedResponseText(response, provider);
+    } catch (error) {
+      if (error instanceof GitServiceError) throw error;
       if (controller.signal.aborted) throw timeoutError(provider);
       throw new GitServiceError(502, 'NETWORK', `读取 ${name} 的响应失败，请检查网络后重试`);
     }
@@ -533,9 +603,11 @@ function giteeHeaders(contentType?: string): Record<string, string> {
 }
 
 function gitlabHeaders(token: string, jsonBody = false): Record<string, string> {
+  // GitLab OAuth 2.0 访问令牌（通常为 64 位十六进制）必须走 Bearer；PAT/项目/组令牌仍使用 PRIVATE-TOKEN。
+  const isPat = /^(?:glpat-|gldt-|glptt-|glft-|glrt-|glsoat-)/i.test(token);
   return {
     'User-Agent': GIT_USER_AGENT,
-    'PRIVATE-TOKEN': token,
+    ...(isPat ? { 'PRIVATE-TOKEN': token } : { Authorization: `Bearer ${token}` }),
     Accept: 'application/json',
     ...(jsonBody ? { 'Content-Type': 'application/json' } : {})
   };
@@ -921,7 +993,14 @@ async function verifyGitHubRawContent(
 ): Promise<GitHubContentCheck> {
   if (!version) return 'mismatch';
   if (GITHUB_BLOB_SHA_RE.test(version)) {
-    return gitBlobSha1(content) === version.toLowerCase() ? 'matched' : 'mismatch';
+    const byteLength = new TextEncoder().encode(content).length;
+    if (byteLength <= MAX_SYNC_SHA1_BYTES) {
+      return gitBlobSha1(content) === version.toLowerCase() ? 'matched' : 'mismatch';
+    }
+    // 超大正文避免在主线程同步跑纯 JS SHA-1：改用读取后的元数据确认远端版本仍未变化。
+    const meta = await getGitHubFileMetadata(ctx, token, url);
+    if (meta.missing) return 'missing';
+    return meta.sha !== null && meta.sha === version ? 'matched' : 'mismatch';
   }
   const meta = await getGitHubFileMetadata(ctx, token, url);
   if (meta.missing) return 'missing';
@@ -951,7 +1030,7 @@ async function readGitHubRepositoryFile(ctx: GitContext, token: string, url: str
       if (base64 !== null) {
         // 正文与 sha 来自同一个响应；缺少 sha 时无法作为可安全写回的基线。
         if (!version) throw upstreamFormatError('github');
-        return { file: { exists: true, content: decodeBase64Utf8(base64), version, revision: version } };
+        return { file: { exists: true, content: decodeUpstreamFileContent('github', base64), version, revision: version } };
       }
       // 正文未随 JSON 返回（>1MB 的 GitHub 大文件）：保留 sha，改用 raw 媒体类型读取正文并校验。
     } else if (res.status !== 403 && res.status !== 415) {
@@ -979,7 +1058,7 @@ async function readGitHubRepositoryFile(ctx: GitContext, token: string, url: str
       // 上游忽略了 raw Accept，仍返回 JSON 信封：只接受可解码的 Base64 正文，绝不把信封 JSON 当文件正文。
       const base64 = githubContentsBase64(rawData);
       if (base64 === null) throw upstreamFormatError('github');
-      const content = decodeBase64Utf8(base64);
+      const content = decodeUpstreamFileContent('github', base64);
       const envelopeVersion = text(rawData.sha).trim() || null;
       if (envelopeVersion) {
         // 正文与 sha 来自同一个响应，天然一致。
@@ -1020,9 +1099,12 @@ async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitG
     const url = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodeRepoPath(filePath)}?access_token=${encodeURIComponent(token)}&ref=${encodeURIComponent(repo.branch)}`;
     const res = await callGitApi(ctx, provider, token, { method: 'GET', url, headers: giteeHeaders() });
     if (res.status === 404) return { file: { ...MISSING_FILE } };
+    if (Array.isArray(res.data) && res.data.length === 0) return { file: { ...MISSING_FILE } };
     const data = ensureOk(provider, res);
     const sha = text(data.sha).trim() || null;
-    return { file: { exists: true, content: decodeBase64Utf8(data.content), version: sha, revision: sha } };
+    return {
+      file: { exists: true, content: decodeUpstreamFileContent('gitee', data.content), version: sha, revision: sha }
+    };
   }
 
   const url = `${base}/projects/${encodeURIComponent(gitlabProjectRef(repo))}/repository/files/${encodeURIComponent(filePath)}?ref=${encodeURIComponent(repo.branch)}`;
@@ -1032,7 +1114,7 @@ async function getRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitG
   return {
     file: {
       exists: true,
-      content: decodeBase64Utf8(data.content),
+      content: decodeUpstreamFileContent('gitlab', data.content),
       version: text(data.blob_id).trim() || null,
       revision: text(data.last_commit_id).trim() || null
     }
@@ -1111,8 +1193,24 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
   }
 
   const url = `${base}/projects/${encodeURIComponent(gitlabProjectRef(repo))}/repository/files/${encodeURIComponent(filePath)}`;
+  let lockedRevision = revision;
+  if (version && !lockedRevision) {
+    // GitLab Files API 的乐观锁是 last_commit_id；仅传 version 时必须先取当前 last_commit_id 补齐，
+    // 否则更新会绕过并发保护并可能覆盖其他设备的提交。
+    const metaRes = await callGitApi(ctx, provider, token, {
+      method: 'GET',
+      url: `${url}?ref=${encodeURIComponent(repo.branch)}`,
+      headers: gitlabHeaders(token)
+    });
+    if (metaRes.status === 404) throw new GitServiceError(409, 'CONFLICT', FILE_CONFLICT_MESSAGE);
+    const meta = ensureOk(provider, metaRes);
+    lockedRevision = text(meta.last_commit_id).trim() || null;
+    if (!lockedRevision) {
+      throw new GitServiceError(409, 'CONFLICT', 'GitLab 未返回当前文件修订号，无法安全更新，请先重新拉取');
+    }
+  }
   const body: Record<string, unknown> = { branch: repo.branch, content, encoding: 'base64', commit_message: message };
-  if (revision) body.last_commit_id = revision;
+  if (lockedRevision) body.last_commit_id = lockedRevision;
   if (identity) {
     // GitLab 文件 API 只支持自定义作者；提交者仍由令牌账号决定。
     body.author_name = identity.name;
@@ -1130,10 +1228,35 @@ async function putRepositoryFile(ctx: GitContext, rawReq: unknown): Promise<GitP
       ? FILE_CONFLICT_MESSAGE
       : null
   );
+  let newVersion = text(data.blob_id).trim();
+  let newRevision = text(data.last_commit_id).trim();
+  let commit = text(data.commit_id).trim();
+  if (!newVersion || !newRevision) {
+    // 真实 GitLab Files API 写接口不返回 blob_id/last_commit_id：重新读取文件元数据获取新值，
+    // 绝不把写入前的旧 version/revision 回传给客户端。
+    try {
+      const metaRes = await callGitApi(ctx, provider, token, {
+        method: 'GET',
+        url: `${url}?ref=${encodeURIComponent(repo.branch)}`,
+        headers: gitlabHeaders(token)
+      });
+      if (metaRes.ok) {
+        const meta = asRecord(metaRes.data);
+        if (meta) {
+          if (!newVersion) newVersion = text(meta.blob_id).trim();
+          if (!newRevision) newRevision = text(meta.last_commit_id).trim();
+          if (!commit) commit = text(meta.commit_id).trim() || newRevision;
+        }
+      }
+    } catch {
+      // 写入已成功；元数据补查询失败时返回空版本，迫使调用方重新读取，而不是回传旧版本。
+    }
+  }
+  if (!commit && newRevision) commit = newRevision;
   return {
-    version: text(data.blob_id).trim() || version || null,
-    revision: text(data.last_commit_id).trim() || revision || null,
-    commit: text(data.commit_id).trim() || null
+    version: newVersion || null,
+    revision: newRevision || null,
+    commit: commit || null
   };
 }
 
@@ -1282,9 +1405,15 @@ async function listGitLabPaths(ctx: GitContext, token: string, repo: RepoRef, di
   const base = ctx.apiBases.gitlab;
   const project = encodeURIComponent(gitlabProjectRef(repo));
   const paths = new Set<string>();
-  if (!directory) return paths;
   for (let page = 1; page <= 100; page += 1) {
-    const url = `${base}/projects/${project}/repository/tree?ref=${encodeURIComponent(repo.branch)}&path=${encodeURIComponent(directory)}&recursive=true&per_page=100&page=${page}`;
+    const params = new URLSearchParams({
+      ref: repo.branch,
+      recursive: directory ? 'true' : 'false',
+      per_page: '100',
+      page: String(page)
+    });
+    if (directory) params.set('path', directory);
+    const url = `${base}/projects/${project}/repository/tree?${params.toString()}`;
     const res = await callGitApi(ctx, 'gitlab', token, { method: 'GET', url, headers: gitlabHeaders(token) });
     if (res.status === 404) break;
     if (!res.ok) throw mapGitHttpStatus('gitlab', res.status, res.message);
@@ -1315,8 +1444,8 @@ async function putGitLabFiles(
 
   for (let attempt = 0; attempt < GIT_BATCH_RETRY_LIMIT; attempt += 1) {
     const existingPaths = new Set<string>();
-    if (directories.length === 1) {
-      for (const found of await listGitLabPaths(ctx, token, repo, directories[0])) existingPaths.add(found);
+    for (const directory of directories) {
+      for (const found of await listGitLabPaths(ctx, token, repo, directory)) existingPaths.add(found);
     }
     const missing = files.filter((file) => !existingPaths.has(file.path));
     const existing = allPaths.filter((filePath) => !missing.some((file) => file.path === filePath));

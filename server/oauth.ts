@@ -355,7 +355,6 @@ export function createGitOAuthService(options: GitOAuthServiceOptions = {}): Git
     async refresh(rawReq: unknown): Promise<GitOAuthRefreshResponse> {
       const req = requireObject(rawReq);
       const provider = requireOAuthProvider(req.provider);
-      if (provider !== 'github') throw badRequest('BAD_REQUEST', '仅 GitHub App 授权支持刷新访问令牌');
       const refreshToken = text(req.refreshToken).trim();
       if (!refreshToken) throw badRequest('BAD_REQUEST', '缺少刷新令牌 refreshToken');
       if (refreshToken.length > 4096) throw badRequest('BAD_REQUEST', '刷新令牌 refreshToken 过长');
