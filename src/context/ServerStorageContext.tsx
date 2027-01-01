@@ -160,16 +160,18 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
       patch: Partial<ServerStorageConfig>,
       epoch?: number
     ): Promise<ServerStorageConfig | null> => {
-      if (epoch !== undefined && epoch !== sessionEpochRef.current) return null;
-      const current = await repo.getServerStorageConfig();
-      if (epoch !== undefined && epoch !== sessionEpochRef.current) return null;
-      if (!current?.enabled || current.serverUrl !== active.serverUrl || current.token !== active.token) {
-        return null;
-      }
-      const next: ServerStorageConfig = { ...current, ...patch };
-      configRef.current = next;
-      await repo.saveServerStorageConfig(next);
-      return next;
+      return withSyncTargetBindingLock(async () => {
+        if (epoch !== undefined && epoch !== sessionEpochRef.current) return null;
+        const current = await repo.getServerStorageConfig();
+        if (epoch !== undefined && epoch !== sessionEpochRef.current) return null;
+        if (!current?.enabled || current.serverUrl !== active.serverUrl || current.token !== active.token) {
+          return null;
+        }
+        const next: ServerStorageConfig = { ...current, ...patch };
+        await repo.saveServerStorageConfig(next);
+        configRef.current = next;
+        return next;
+      });
     },
     []
   );
@@ -474,7 +476,9 @@ export function ServerStorageProvider({ children }: { children: ReactNode }) {
     syncedConfigKeyRef.current = '';
     configRef.current = null;
     if (mountedRef.current) setSyncing(false);
-    await repo.saveServerStorageConfig(null);
+    await withSyncTargetBindingLock(async () => {
+      await repo.saveServerStorageConfig(null);
+    });
     await refresh();
   }, [clearPushTimer, clearRetryTimer, refresh]);
 

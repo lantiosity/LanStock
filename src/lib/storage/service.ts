@@ -13,6 +13,7 @@ import {
   runServerSync,
   ServerSyncAbortedError
 } from './engine';
+import { withSyncTargetBindingLock } from '@/lib/sync/engine';
 
 /** 团队存储服务实际使用的仓储方法子集，便于测试与多标签页交错模拟时注入独立实例。 */
 export type ServerStorageRepository = Pick<
@@ -190,7 +191,7 @@ export async function executeServerReload(
  * R01：快照期间若其他标签页退出了团队模式，旧任务既不得上传本地数据，也不得把旧配置写回。
  */
 export async function syncServerStorageOnBoot(target: ServerStorageRepository = defaultRepo): Promise<void> {
-  const config = await target.getServerStorageConfig();
+  const config = await withSyncTargetBindingLock(() => target.getServerStorageConfig());
   if (!config?.enabled) return;
   const expected = { serverUrl: config.serverUrl, token: config.token };
   const outcome = await executeServerSync(config, {
@@ -200,19 +201,21 @@ export async function syncServerStorageOnBoot(target: ServerStorageRepository = 
   // 已被退出/切换连接的任务直接放弃，不能把失败或旧配置写回本地。
   if (!outcome.ok && outcome.aborted) return;
   try {
-    const current = await target.getServerStorageConfig();
-    if (!current?.enabled || current.serverUrl !== config.serverUrl || current.token !== config.token) return;
-    if (outcome.ok) {
-      await target.saveServerStorageConfig({
-        ...current,
-        lastStatus: 'success',
-        lastSyncAt: outcome.at,
-        lastError: '',
-        lastRevision: outcome.revision
-      });
-    } else {
-      await target.saveServerStorageConfig({ ...current, lastStatus: 'error', lastError: outcome.error });
-    }
+    await withSyncTargetBindingLock(async () => {
+      const current = await target.getServerStorageConfig();
+      if (!current?.enabled || current.serverUrl !== config.serverUrl || current.token !== config.token) return;
+      if (outcome.ok) {
+        await target.saveServerStorageConfig({
+          ...current,
+          lastStatus: 'success',
+          lastSyncAt: outcome.at,
+          lastError: '',
+          lastRevision: outcome.revision
+        });
+      } else {
+        await target.saveServerStorageConfig({ ...current, lastStatus: 'error', lastError: outcome.error });
+      }
+    });
   } catch {
     // 状态写入失败不应阻断应用启动
   }

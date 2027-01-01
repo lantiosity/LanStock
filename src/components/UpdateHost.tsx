@@ -70,11 +70,17 @@ export function UpdateHost() {
       tone: 'primary'
     });
     if (!ok) return;
-    const result = await installUpdate();
-    if (result?.error) {
-      toast.error('安装更新失败', result.error);
-    } else if (isAndroid && result?.message) {
-      toast.info('系统安装程序已启动', result.message);
+    try {
+      const result = await installUpdate();
+      if (!result) {
+        toast.error('安装更新失败', '未能启动更新安装，请稍后重试或查看设置 → 软件更新中的状态');
+      } else if (result.error) {
+        toast.error('安装更新失败', result.error);
+      } else if (isAndroid && result.message) {
+        toast.info('系统安装程序已启动', result.message);
+      }
+    } catch (error) {
+      toast.error('安装更新失败', error instanceof Error ? error.message : '安装更新失败，请稍后重试');
     }
   };
 

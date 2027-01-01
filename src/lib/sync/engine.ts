@@ -331,8 +331,13 @@ export async function runSync(options: SyncRunOptions, deps: SyncRunDeps): Promi
         if (!file.content) {
           throw new Error('远端同步文件为空，已停止同步以保护数据');
         }
-        const envelope = parseSyncEnvelope(file.content);
-        remoteData = await decodeSyncEnvelope(envelope, options.decodePassphrase ?? options.passphrase);
+      const envelope = parseSyncEnvelope(file.content);
+        // 一旦本轮已用新口令上传成功，后续冲突重试读到的是“我们刚写入”的远端内容；
+        // 此时必须优先用新口令解密，不能继续拿旧口令触发误导性的 WRONG_PASSPHRASE。
+        remoteData = await decodeSyncEnvelope(
+          envelope,
+          lastSuccess ? options.passphrase : options.decodePassphrase ?? options.passphrase
+        );
       }
 
       const step = await deps.withLock(async () => {
@@ -580,7 +585,13 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
           const [team, current] = await Promise.all([repo.getServerStorageConfig(), repo.getSyncConfig()]);
           if (team?.enabled) return;
           if (!current || gitSyncSessionKey(current) !== expectedKey) return;
-          await repo.saveSyncConfig(config);
+          await repo.saveSyncConfig({
+            ...current,
+            token: config.token,
+            refreshToken: config.refreshToken,
+            tokenExpiresAt: config.tokenExpiresAt,
+            refreshTokenExpiresAt: config.refreshTokenExpiresAt
+          });
         });
       }
     });
@@ -645,17 +656,6 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
     const summary = result.pending
       ? `${summarizeGitSync(result.stats, result.remoteExisted)}（上传期间本机又有新改动，稍后会继续同步）`
       : summarizeGitSync(result.stats, result.remoteExisted);
-    const updated: SyncConfig = {
-      ...effective,
-      lastSyncAt: result.at,
-      lastStatus: 'success',
-      lastError: '',
-      lastMessage: summary,
-      lastSummary: summary,
-      lastRemoteVersion: result.version,
-      lastRemoteRevision: result.revision
-    };
-
     let committed = false;
     await withSyncTargetBindingLock(async () => {
       await assertActive();
@@ -663,6 +663,20 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
       if (!current || gitSyncSessionKey(current) !== expectedKey) {
         throw new SyncSessionAbortedError();
       }
+      // 写回时基于最新持久化配置，只更新本次同步的安全设置（overrides）与结果字段，
+      // 保留其他标签页并发修改的 autoSync 等设置。
+      const updated: SyncConfig = {
+        ...current,
+        ...(overrides?.encryption !== undefined ? { encryption: effective.encryption } : {}),
+        ...(overrides?.passphrase !== undefined ? { passphrase: effective.passphrase } : {}),
+        lastSyncAt: result.at,
+        lastStatus: 'success',
+        lastError: '',
+        lastMessage: summary,
+        lastSummary: summary,
+        lastRemoteVersion: result.version,
+        lastRemoteRevision: result.revision
+      };
       await repo.saveSyncConfig(updated);
       // 本任务自身成功更新安全设置后，后续阶段以新配置作为会话基线；
       // 其他仍持有旧口令会话标识的迟到任务会在核对时被取消。

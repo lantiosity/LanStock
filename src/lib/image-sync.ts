@@ -336,7 +336,8 @@ export async function prepareImageSyncGitConfig(
   }
   try {
     if (isOAuthRefreshTokenExpired(config, now)) {
-      throw new Error('GitHub 授权续期凭证已过期，请重新授权登录');
+      const providerName = config.provider === 'gitlab' ? 'GitLab' : 'GitHub';
+      throw new Error(`${providerName} 授权续期凭证已过期，请重新授权登录`);
     }
     const result = await refreshOAuthTokenIfNeeded(config, {
       refresh: deps.refresh,
@@ -349,7 +350,7 @@ export async function prepareImageSyncGitConfig(
       config,
       refreshed: false,
       authUnavailable: true,
-      error: error instanceof Error ? error.message : 'GitHub 授权续期失败'
+      error: error instanceof Error ? error.message : `${config.provider === 'gitlab' ? 'GitLab' : 'GitHub'} 授权续期失败`
     };
   }
 }

@@ -4,9 +4,9 @@ import type { SyncConfig } from '@/types';
 /** 访问令牌到期前提前续期的余量。 */
 export const OAUTH_TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 
-/** 仅 GitHub App 的过期令牌授权（带刷新令牌与到期时间）需要自动续期。 */
+/** GitHub App 与 GitLab OAuth 的过期令牌授权（带刷新令牌与到期时间）需要自动续期。 */
 export function shouldRefreshOAuthToken(config: SyncConfig, now = Date.now()): boolean {
-  if (config.provider !== 'github' || !config.refreshToken) return false;
+  if ((config.provider !== 'github' && config.provider !== 'gitlab') || !config.refreshToken) return false;
   if (typeof config.tokenExpiresAt !== 'number' || !Number.isFinite(config.tokenExpiresAt)) return false;
   return now >= config.tokenExpiresAt - OAUTH_TOKEN_REFRESH_MARGIN_MS;
 }
@@ -33,11 +33,13 @@ export async function refreshOAuthTokenIfNeeded(
   const now = deps.now?.() ?? Date.now();
   if (!shouldRefreshOAuthToken(config, now)) return { config, refreshed: false };
   if (isOAuthRefreshTokenExpired(config, now)) {
-    throw new Error('GitHub 授权续期凭证已过期，请重新授权登录');
+    const providerName = config.provider === 'gitlab' ? 'GitLab' : 'GitHub';
+    throw new Error(`${providerName} 授权续期凭证已过期，请重新授权登录`);
   }
   const refreshToken = config.refreshToken;
   if (!refreshToken) return { config, refreshed: false };
-  const grant = await deps.refresh('github', refreshToken, config.oauthClientId);
+  const provider = config.provider === 'gitlab' ? 'gitlab' : 'github';
+  const grant = await deps.refresh(provider, refreshToken, config.oauthClientId);
   const refreshedAt = deps.now?.() ?? Date.now();
   const next: SyncConfig = {
     ...config,

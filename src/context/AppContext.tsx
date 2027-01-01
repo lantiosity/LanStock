@@ -101,13 +101,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     setBootError(null);
     (async () => {
+      const bootSeq = ++seq.current;
       try {
         await repo.init();
         // 仅在应用启动时执行一次团队服务器同步；后续刷新直接读取本地缓存，避免递归触发同步。
         await syncServerStorageOnBoot().catch(() => undefined);
         const next = await loadEverything();
-        if (cancelled) return;
-        appliedSeq.current = ++seq.current;
+        // 启动加载期间若已有更新鲜的刷新（本地写入 / 其他标签页广播）完成，旧启动结果不得覆盖它。
+        if (cancelled || bootSeq < appliedSeq.current) return;
+        appliedSeq.current = bootSeq;
         signatureRef.current = computeAppDataSignature(next);
         setData(next);
         setRevision((r) => r + 1);

@@ -4,6 +4,7 @@ import { useSync } from '@/context/SyncContext';
 import { useServerStorage } from '@/context/ServerStorageContext';
 import { repo } from '@/db/repository';
 import { gitClient } from '@/lib/sync/client';
+import { gitSyncSessionKey, withSyncTargetBindingLock } from '@/lib/sync/engine';
 import {
   cacheImageRecord,
   collectLcscImageUrls,
@@ -212,11 +213,30 @@ export function ImageSyncHost() {
         if (authBackoffUntilRef.current > Date.now()) {
           localOnly = true;
         } else {
+          const oauthSessionKey = gitSyncSessionKey(await repo.getSyncConfig());
           const auth = await prepareImageSyncGitConfig({
             loadConfig: () => repo.getSyncConfig(),
             refresh: (provider, refreshToken, clientId) =>
               gitClient.oauthRefresh(provider, refreshToken, clientId),
-            save: (config) => repo.saveSyncConfig(config)
+            save: async (config) => {
+              // 后台续期与断开连接/切换团队存储/修改口令竞争时，绝不覆盖更新的会话配置。
+              await withSyncTargetBindingLock(async () => {
+                const [team, current] = await Promise.all([
+                  repo.getServerStorageConfig(),
+                  repo.getSyncConfig()
+                ]);
+                if (!oauthSessionKey || team?.enabled || !current) return;
+                // 只有当前持久化配置仍是发起续期时的同一会话（仓库/令牌/口令等均未变化）才写入。
+                if (gitSyncSessionKey(current) !== oauthSessionKey) return;
+                await repo.saveSyncConfig({
+                  ...current,
+                  token: config.token,
+                  refreshToken: config.refreshToken,
+                  tokenExpiresAt: config.tokenExpiresAt,
+                  refreshTokenExpiresAt: config.refreshTokenExpiresAt
+                });
+              });
+            }
           });
           if (shouldStop()) return null;
           if (auth.authUnavailable) {
@@ -224,7 +244,14 @@ export function ImageSyncHost() {
             localOnly = true;
             authBackoffUntilRef.current = Date.now() + IMAGE_SYNC_AUTH_BACKOFF_MS;
           } else if (auth.config) {
-            effectiveBinding = resolveImageAssetStore(auth.config, connection.server, commitIdentity);
+            const [latest, team] = await Promise.all([
+              repo.getSyncConfig(),
+              repo.getServerStorageConfig()
+            ]);
+            if (team?.enabled || !latest || gitSyncSessionKey(latest) !== gitSyncSessionKey(auth.config)) {
+              return null;
+            }
+            effectiveBinding = resolveImageAssetStore(latest, connection.server, commitIdentity);
           }
         }
       }
@@ -258,13 +285,14 @@ export function ImageSyncHost() {
           const attempts = (failedRef.current.get(url)?.attempts ?? 0) + 1;
           const retryAt = Date.now() + imageSyncRetryDelayMs(attempts, failure);
           failedRef.current.set(url, { attempts, retryAt, kind: failure.kind });
-          nextWakeAt = Math.max(nextWakeAt ?? 0, retryAt);
+          nextWakeAt = nextWakeAt === null ? retryAt : Math.min(nextWakeAt, retryAt);
         };
         const pauseBatch = (failure: ReturnType<typeof classifyImageSyncFailure>): void => {
           rateLimitStopsRef.current += 1;
           batchPausedUntilRef.current = Date.now() + imageSyncBatchPauseMs(rateLimitStopsRef.current, failure);
           if (failure.kind === 'auth') authBackoffUntilRef.current = batchPausedUntilRef.current;
-          nextWakeAt = Math.max(nextWakeAt ?? 0, batchPausedUntilRef.current);
+          nextWakeAt =
+            nextWakeAt === null ? batchPausedUntilRef.current : Math.min(nextWakeAt, batchPausedUntilRef.current);
         };
         const markSuccess = (url: string): void => {
           failedRef.current.delete(url);
@@ -276,7 +304,7 @@ export function ImageSyncHost() {
           if (shouldStop()) return null;
           const pausedUntil = batchPausedUntilRef.current;
           if (pausedUntil > Date.now()) {
-            nextWakeAt = Math.max(nextWakeAt ?? 0, pausedUntil);
+            nextWakeAt = nextWakeAt === null ? pausedUntil : Math.min(nextWakeAt, pausedUntil);
             break;
           }
           const failed = failedRef.current.get(url);
@@ -327,7 +355,8 @@ export function ImageSyncHost() {
           for (const batch of planImageAssetBatches(prepared.map((item) => item.asset))) {
             if (shouldStop()) return null;
             if (batchPausedUntilRef.current > Date.now()) {
-              nextWakeAt = Math.max(nextWakeAt ?? 0, batchPausedUntilRef.current);
+              nextWakeAt =
+                nextWakeAt === null ? batchPausedUntilRef.current : Math.min(nextWakeAt, batchPausedUntilRef.current);
               break;
             }
             const remaining = lastGitActivityAtRef.current + IMAGE_SYNC_GIT_MIN_INTERVAL_MS - Date.now();
@@ -369,12 +398,12 @@ export function ImageSyncHost() {
         if (effectiveBinding.store && meta?.syncedStore === effectiveBinding.key) continue;
         const pausedUntil = batchPausedUntilRef.current;
         if (pausedUntil > Date.now()) {
-          nextWakeAt = Math.max(nextWakeAt ?? 0, pausedUntil);
+          nextWakeAt = nextWakeAt === null ? pausedUntil : Math.min(nextWakeAt, pausedUntil);
           break;
         }
         const failed = failedRef.current.get(url);
         if (failed && failed.retryAt > Date.now()) {
-          nextWakeAt = Math.max(nextWakeAt ?? 0, failed.retryAt);
+          nextWakeAt = nextWakeAt === null ? failed.retryAt : Math.min(nextWakeAt, failed.retryAt);
           continue;
         }
         if (throttledGit) {
@@ -409,13 +438,14 @@ export function ImageSyncHost() {
             if (failure.kind === 'auth') {
               authBackoffUntilRef.current = Date.now() + pause;
             }
-            nextWakeAt = Math.max(nextWakeAt ?? 0, batchPausedUntilRef.current);
+            nextWakeAt =
+              nextWakeAt === null ? batchPausedUntilRef.current : Math.min(nextWakeAt, batchPausedUntilRef.current);
             break;
           }
           const attempts = (failedRef.current.get(url)?.attempts ?? 0) + 1;
           const retryAt = Date.now() + imageSyncRetryDelayMs(attempts, failure);
           failedRef.current.set(url, { attempts, retryAt, kind: failure.kind });
-          nextWakeAt = Math.max(nextWakeAt ?? 0, retryAt);
+          nextWakeAt = nextWakeAt === null ? retryAt : Math.min(nextWakeAt, retryAt);
         } finally {
           if (throttledGit) lastGitActivityAtRef.current = Date.now();
         }
@@ -428,10 +458,12 @@ export function ImageSyncHost() {
 
       const now = Date.now();
       if (batchPausedUntilRef.current > now) {
-        nextWakeAt = Math.max(nextWakeAt ?? 0, batchPausedUntilRef.current);
+        nextWakeAt =
+          nextWakeAt === null ? batchPausedUntilRef.current : Math.min(nextWakeAt, batchPausedUntilRef.current);
       }
       if (authBackoffUntilRef.current > now) {
-        nextWakeAt = Math.max(nextWakeAt ?? 0, authBackoffUntilRef.current);
+        nextWakeAt =
+          nextWakeAt === null ? authBackoffUntilRef.current : Math.min(nextWakeAt, authBackoffUntilRef.current);
       }
       for (const url of urls) {
         const meta = getCachedImageMetaSync(url);
@@ -439,7 +471,7 @@ export function ImageSyncHost() {
         if (effectiveBinding.store && meta?.syncedStore === effectiveBinding.key) continue;
         const failed = failedRef.current.get(url);
         if (failed && failed.retryAt > now) {
-          nextWakeAt = Math.max(nextWakeAt ?? 0, failed.retryAt);
+          nextWakeAt = nextWakeAt === null ? failed.retryAt : Math.min(nextWakeAt, failed.retryAt);
         }
       }
       return nextWakeAt;

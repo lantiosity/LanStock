@@ -56,11 +56,20 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const lastSyncedSigRef = useRef<string | null>(null);
   const initialSigRef = useRef<string | null>(null);
   const initialAutoStartedRef = useRef(false);
+  /** 连续自动同步失败次数：指数退避，达到阈值后暂停自动重试，手动同步可重置。 */
+  const autoFailuresRef = useRef(0);
+  const [autoRetryTick, setAutoRetryTick] = useState(0);
 
   const signature = useMemo(() => computeDataSignature(items, movements, operations), [items, movements, operations]);
 
   const syncNow = useCallback<SyncNow>(
     (overrides, opts) => {
+      if (!opts?.auto) {
+        if (autoFailuresRef.current !== 0) {
+          autoFailuresRef.current = 0;
+          setAutoRetryTick((tick) => tick + 1);
+        }
+      }
       const startRun = (): Promise<SyncOutcome> => {
         const runId = ++runSeqRef.current;
         activeRunIdRef.current = runId;
@@ -124,6 +133,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
               if (outcome.warning) {
                 toast.warning('同步已完成，但本机刷新失败', outcome.warning);
               }
+              autoFailuresRef.current = 0;
               return {
                 ok: true,
                 summary: outcome.summary,
@@ -131,10 +141,13 @@ export function SyncProvider({ children }: { children: ReactNode }) {
               };
             }
             if (outcome.warning) toast.warning('同步已完成，但本机刷新失败', outcome.warning);
+            const autoFailure = Boolean(opts?.auto) && !outcome.aborted;
+            if (autoFailure) autoFailuresRef.current += 1;
             // 被断开/替代导致的取消不弹出“同步失败”，避免旧任务在已断开界面制造假错误。
-            if (!outcome.aborted && !opts?.quiet) {
+            if (!outcome.aborted && !opts?.quiet && (!opts?.auto || autoFailuresRef.current === 1)) {
               toast.error('同步失败', outcome.error ?? '同步时发生未知错误');
             }
+            if (autoFailure) setAutoRetryTick((tick) => tick + 1);
             return {
               ok: false,
               error: outcome.error,
@@ -144,7 +157,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
           .catch((err): SyncOutcome => {
             // runGitSyncTask 已自行处理错误，此处仅兜底非预期异常。
             const message = err instanceof Error ? err.message : '同步时发生未知错误';
+            if (opts?.auto) autoFailuresRef.current += 1;
             if (!opts?.quiet) toast.error('同步失败', message);
+            if (opts?.auto) setAutoRetryTick((tick) => tick + 1);
             return { ok: false, error: message };
           })
           .finally(() => {
@@ -182,23 +197,27 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       }
 
       return (async (): Promise<SyncOutcome> => {
-        const current = await repo.getSyncConfig();
-        const currentKey = gitSyncSessionKey(current);
-        const existingKey = runningKeyRef.current !== undefined ? runningKeyRef.current : await existing.keyPromise;
-        if (activeRunIdRef.current === existing.runId && currentKey && existingKey && currentKey === existingKey) {
-          // 同一连接会话的重复调用直接复用正在运行的任务。
-          return existing.promise;
+        for (;;) {
+          const current = await repo.getSyncConfig();
+          const currentKey = gitSyncSessionKey(current);
+          const latest = runningMetaRef.current;
+          if (!latest) return startRun();
+          const latestKey = runningKeyRef.current !== undefined ? runningKeyRef.current : await latest.keyPromise;
+          if (currentKey && latestKey && currentKey === latestKey) {
+            // 同一连接会话的重复调用直接复用正在运行的任务。
+            return latest.promise;
+          }
+          if (!currentKey && !latestKey) return latest.promise;
+          // 旧任务属于已断开/已切换的旧连接：只摘除一次旧运行标记，然后重新评估；
+          // 避免两个并发调用同时清除旧任务后各自 startRun 造成重复同步。
+          if (runningMetaRef.current === latest && activeRunIdRef.current === latest.runId) {
+            activeRunIdRef.current = 0;
+            runningMetaRef.current = null;
+            runningKeyRef.current = undefined;
+            syncingRef.current = false;
+            setSyncing(false);
+          }
         }
-        // 旧任务属于已断开/已切换的旧连接：摘除旧运行标记，
-        // 让重新连接后的新任务立即开始，不被旧任务或旧标志阻塞。
-        if (runningMetaRef.current === existing && activeRunIdRef.current === existing.runId) {
-          activeRunIdRef.current = 0;
-          runningMetaRef.current = null;
-          runningKeyRef.current = undefined;
-          syncingRef.current = false;
-          setSyncing(false);
-        }
-        return startRun();
       })();
     },
     [refresh, toast]
@@ -211,10 +230,16 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     if (initialSigRef.current === null) initialSigRef.current = signature;
     if (!syncConfig?.token || !syncConfig.autoSync) return;
     initialAutoStartedRef.current = true;
+    let fired = false;
     const timer = setTimeout(() => {
+      fired = true;
       void syncNow(undefined, { auto: true });
     }, 1500);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      // 定时器尚未触发就被依赖变化取消时，允许重新安排，避免启动自动拉取被永久跳过。
+      if (!fired) initialAutoStartedRef.current = false;
+    };
   }, [ready, signature, syncConfig?.token, syncConfig?.autoSync, serverStorage?.enabled, syncNow]);
 
   // 数据变化后延迟自动同步：只有签名与本机上次同步完成时不同才触发
@@ -226,13 +251,18 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     if (signature === lastSyncedSigRef.current) return;
     if (!syncConfig?.token || !syncConfig.autoSync) return;
     if (syncingRef.current) return;
+    if (autoFailuresRef.current >= 5) return;
+    const retryDelay =
+      autoFailuresRef.current === 0
+        ? 8000
+        : Math.min(300_000, 8000 * 2 ** autoFailuresRef.current);
     const timer = setTimeout(() => {
       void syncNow(undefined, { auto: true });
-    }, 8000);
+    }, retryDelay);
     return () => clearTimeout(timer);
     // syncing 必须在依赖里：同步期间数据发生变化时上面的提前返回会被跳过，
     // 同步结束（syncing 变回 false）后需要重新评估签名并安排下一次同步（R08）。
-  }, [signature, ready, syncing, syncConfig?.token, syncConfig?.autoSync, syncConfig?.repo, syncConfig?.provider, serverStorage?.enabled, syncNow]);
+  }, [signature, ready, syncing, syncConfig?.token, syncConfig?.autoSync, syncConfig?.repo, syncConfig?.provider, serverStorage?.enabled, autoRetryTick, syncNow]);
 
   const contextValue = useMemo(() => ({ syncing, syncNow }), [syncing, syncNow]);
 
