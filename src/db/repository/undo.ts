@@ -142,6 +142,11 @@ export async function undoOperation(core: RepositoryCore, operationId: string, o
           const replay = replayStockCost(nextMovements);
           const current = working.get(itemId);
           if (!current) continue;
+          if (replay.stock < 0) {
+            throw new Error(
+              `无法撤销：“${itemLabel(current)}”在重放历史后将剩余 ${replay.stock} 件库存（不能为负）。请先处理后续出库或调整后再试`
+            );
+          }
           working.set(itemId, { ...current, stock: replay.stock, unitCost: replay.unitCost });
         }
       }

@@ -6,6 +6,7 @@ import { AsyncMutex } from '@/lib/lock';
 import { validateSyncData } from '@/lib/sync/crypto';
 import { planHistoryCompaction, HistoryCompactionError } from '@/lib/sync/compaction';
 import { mergeSyncData, replayStockCost } from '@/lib/sync/merge';
+import { normalizeBackupData } from '@/db/repository/backup';
 
 const T = (day: number, hour = 0): string => new Date(Date.UTC(2026, 0, day, hour)).toISOString();
 const CUTOFF = T(15);
@@ -237,6 +238,89 @@ describe('历史流水压缩（期初结转）规划', () => {
       compactionId: 'compact-b'
     }).data;
     expect(() => mergeSyncData(sideA, sideB)).toThrow(/分别执行了历史流水压缩/);
+  });
+
+  it('结转后的离线撤销保留有效冲正与原单引用；跨结转撤销盘点原单被明确拒绝', () => {
+    const inboundBase: SyncData = {
+      schemaVersion: 1,
+      generatedAt: T(1),
+      items: [item('item-a', 'A', { stock: 10, unitCost: 2 })],
+      operations: [op('op1', 'inbound', T(1))],
+      movements: [mv('m1', 'op1', 'item-a', 'in', 10, 2, T(1))],
+      devices: [],
+      itemAliases: {},
+      suppressedMovementIds: []
+    };
+    const compacted = planHistoryCompaction(inboundBase, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-inbound'
+    }).data;
+    const undoOp = op('undo-op1', 'reversal', T(20), 'undo', { reversesOperationId: 'op1' });
+    const undoMove = mv('undo-mv1', 'undo-op1', 'item-a', 'out', -10, 2, T(20), {
+      isReversal: true,
+      reversesOperationId: 'op1',
+      source: 'system'
+    });
+    const offline: SyncData = {
+      ...inboundBase,
+      generatedAt: T(20),
+      operations: [...inboundBase.operations, undoOp],
+      movements: [...inboundBase.movements, undoMove]
+    };
+    const merged = mergeSyncData(compacted, offline).merged;
+    expect(replayStockCost(merged.movements).stock).toBe(0);
+    expect(merged.operations.map((operation) => operation.id)).toEqual(
+      expect.arrayContaining(['op1', 'undo-op1', compacted.historyCompaction!.openingOperationId])
+    );
+    expect(merged.suppressedMovementIds).toEqual(expect.arrayContaining(['m1']));
+    expect(merged.movements.some((movement) => movement.id === 'undo-mv1')).toBe(true);
+    expect(() => validateSyncData(merged)).not.toThrow();
+    expect(() =>
+      normalizeBackupData({
+        items: merged.items,
+        movements: merged.movements,
+        operations: merged.operations,
+        itemAliases: merged.itemAliases,
+        suppressedMovementIds: merged.suppressedMovementIds,
+        historyCompaction: merged.historyCompaction
+      })
+    ).not.toThrow();
+
+    const countBase: SyncData = {
+      schemaVersion: 1,
+      generatedAt: T(1),
+      items: [item('item-a', 'A', { stock: 11, unitCost: 2 })],
+      operations: [op('op-count', 'adjust', T(1), 'count')],
+      movements: [
+        mv('m-count', 'op-count', 'item-a', 'adjust', 1, 2, T(1), { stockTarget: 11, source: 'count' })
+      ],
+      devices: [],
+      itemAliases: {},
+      suppressedMovementIds: []
+    };
+    const compactedCount = planHistoryCompaction(countBase, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-count'
+    }).data;
+    const offlineCount: SyncData = {
+      ...countBase,
+      generatedAt: T(20),
+      operations: [
+        ...countBase.operations,
+        op('undo-count', 'reversal', T(20), 'undo', { reversesOperationId: 'op-count' })
+      ],
+      movements: [
+        ...countBase.movements,
+        mv('undo-count-mv', 'undo-count', 'item-a', 'out', -1, 2, T(20), {
+          isReversal: true,
+          reversesOperationId: 'op-count',
+          source: 'system'
+        })
+      ]
+    };
+    expect(() => mergeSyncData(compactedCount, offlineCount)).toThrow(/已压缩的盘点或成本调整单据/);
   });
 
   it('拒绝跨越结转时间的撤销/冲正与同一单据两侧拆分', () => {

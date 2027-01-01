@@ -263,6 +263,40 @@ describe('多表库存备份：已展平的衍生格式', () => {
     expect(result.rows[0].notes).toContain('规格参数：阻值: 2.2kΩ');
   });
 
+  it('本应用导出的标准单表 .xlsx 正确保留库存数量、库位与价格；带 ID 列也不会丢失库存', async () => {
+    const headers = [
+      '立创编号', '型号', '品牌', '封装', '分类', '描述', '库存数量', '库存单价（¥）',
+      '库位', '批次', '安全库存', '供应商', '最小起订量', '数据手册链接', '商品链接', '备注'
+    ];
+    const row = [
+      'C7001', 'STD-R-10K', 'StdBrand', '0603', '电阻', '标准单表导出', 12, 0.5,
+      'B-02', 'LOT-1', 5, '立创商城', 100, '', 'https://example.com/p7001', '备注内容'
+    ];
+    for (const withId of [false, true]) {
+      const buffer = await workbookBuffer([
+        { name: '库存', rows: [withId ? ['id', ...headers] : headers, withId ? [1, ...row] : row] }
+      ]);
+      const raw = await readInventoryFile(buffer, withId ? 'inventory-with-id.xlsx' : 'inventory.xlsx');
+      expect(raw.sourceKind).toBe('backup');
+      const result = applyInventoryMapping(raw, raw.mapping, DEFAULTS);
+      expect(result.errors).toEqual([]);
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0]).toMatchObject({
+        lcscCode: 'C7001',
+        mpn: 'STD-R-10K',
+        qty: 12,
+        unitCost: 0.5,
+        location: 'B-02',
+        batch: 'LOT-1',
+        minStock: 5,
+        supplier: '立创商城',
+        moq: 100,
+        productUrl: 'https://example.com/p7001',
+        notes: '备注内容'
+      });
+    }
+  });
+
   it('普通中文库存表仍走通用解析，不被备份解析器误判；损坏的关联工作表给出明确错误', async () => {
     const generic = await workbookBuffer([
       {

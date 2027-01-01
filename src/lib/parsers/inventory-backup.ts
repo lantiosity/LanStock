@@ -124,7 +124,6 @@ const SCHEMA_MARKERS = new Set([
   'partnumber', 'specjson', 'packagename', 'sourceurl', 'componentid', 'locationid',
   'imagepreview', 'displayname', '规格参数'
 ]);
-
 const CANONICAL_COLUMNS: Array<[InventoryField, string]> = [
   ['lcscCode', '立创编号'],
   ['mpn', '型号'],
@@ -183,7 +182,10 @@ function buildFieldMap(headers: string[], aliases: AliasMap): Map<string, number
     if (!header) continue;
     for (const [field, list] of entries) {
       if (fields.has(field)) continue;
-      if (list.some((alias) => alias.length >= 3 && (header.startsWith(alias) || alias.startsWith(header)))) {
+      if (
+        header.length >= 3 &&
+        list.some((alias) => alias.length >= 3 && (header.startsWith(alias) || alias.startsWith(header)))
+      ) {
         fields.set(field, col);
         usedColumns.add(col);
         break;
@@ -484,8 +486,10 @@ function flatCandidate(analysis: SheetAnalysis): boolean {
   const fields = analysis.fields;
   if (!fields.has('lcscCode') && !fields.has('mpn')) return false;
   if (!fields.has('quantity') && !fields.has('location') && !fields.has('locationId')) return false;
+  // 衍生备份特征列或较完整的标准导出单表（含数量/库位及至少 4 个库存列）才走备份解析；
+  // 只有编号/型号/数量的普通简单表继续交给通用导入向导，避免改变 sourceKind。
   const normalizedHeaders = analysis.headers.map((header) => normHeader(header));
-  return normalizedHeaders.some((header) => SCHEMA_MARKERS.has(header));
+  return normalizedHeaders.some((header) => SCHEMA_MARKERS.has(header)) || fields.size >= 4;
 }
 
 function parseFlat(
