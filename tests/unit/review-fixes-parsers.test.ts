@@ -62,6 +62,30 @@ describe('审阅问题回归：型号/金额/订单/二维码/BOM 解析边界',
     expect(parsed?.lines[6]).toMatchObject({ lcscCode: 'C1111', qty: 10, unitPrice: 0.5 });
   });
 
+  it('中文单位不截取封装/型号中的数字与复合词，乘数不截取小数、连字符或下划线后的型号片段', () => {
+    const parsed = parseOrderFreeform(
+      [
+        'C25804 0805片式电阻 200 0.005',
+        'C25804 0603片容 100 0.01',
+        'C25804片状电容 100 0.01',
+        'C1234 74HC595片 20 0.30',
+        'C8734 10 × 5.5',
+        'C8734 STM32F103C8T6 10 * 8.90',
+        'C1234 AT24C02-X1 50 0.50',
+        'C2222 PACK_x2 30 0.20'
+      ].join('\n')
+    );
+    expect(parsed?.lines).toHaveLength(8);
+    expect(parsed?.lines[0]).toMatchObject({ lcscCode: 'C25804', qty: 200, unitPrice: 0.005 });
+    expect(parsed?.lines[1]).toMatchObject({ lcscCode: 'C25804', qty: 100, unitPrice: 0.01 });
+    expect(parsed?.lines[2]).toMatchObject({ lcscCode: 'C25804', qty: 100, unitPrice: 0.01 });
+    expect(parsed?.lines[3]).toMatchObject({ lcscCode: 'C1234', qty: 20, unitPrice: 0.3 });
+    expect(parsed?.lines[4]).toMatchObject({ lcscCode: 'C8734', qty: 10, unitPrice: 5.5 });
+    expect(parsed?.lines[5]).toMatchObject({ lcscCode: 'C8734', qty: 10, unitPrice: 8.9 });
+    expect(parsed?.lines[6]).toMatchObject({ lcscCode: 'C1234', qty: 50, unitPrice: 0.5 });
+    expect(parsed?.lines[7]).toMatchObject({ lcscCode: 'C2222', qty: 30, unitPrice: 0.2 });
+  });
+
   it('空格分隔的键值二维码保留全部字段', () => {
     const parsed = parseQrPayload('pc:C8734 qty:10 pm:STM32F103C8T6 pdi:P-01 on:SO123');
     expect(parsed.kind).toBe('package');
