@@ -139,13 +139,19 @@ export function syncDataContentSignature(data: SyncData): string {
   const aliases = data.itemAliases ?? {};
   const aliasKeys = Object.keys(aliases).sort();
   const suppressed = Array.from(new Set(data.suppressedMovementIds ?? [])).sort();
+  const suppressedItems = Array.from(new Set(data.suppressedItemIds ?? [])).sort();
+  const suppressedOperations = Array.from(new Set(data.suppressedOperationIds ?? [])).sort();
+  const sourceKeySuppressed = Array.from(new Set(data.sourceKeySuppressedMovementIds ?? [])).sort();
   return stableStringify({
     items: [...data.items].sort(compareById),
     movements: [...data.movements].sort(compareById),
     operations: [...data.operations].sort(compareById),
     devices: computeDeviceSignature(data.devices),
     itemAliases: aliasKeys.map((key) => [key, aliases[key]]),
-    suppressedMovementIds: suppressed
+    suppressedMovementIds: suppressed,
+    suppressedItemIds: suppressedItems,
+    suppressedOperationIds: suppressedOperations,
+    sourceKeySuppressedMovementIds: sourceKeySuppressed
   });
 }
 
@@ -344,13 +350,13 @@ export async function runSync(options: SyncRunOptions, deps: SyncRunDeps): Promi
         // 写入本地前（取锁后）再次核对；断开后旧任务不得把合并结果写回本地。
         await assertActive();
         const nowIso = nowFn().toISOString();
-        const local = touchDevice(await deps.loadLocal(), deps.device, nowIso);
+        const baseLocal = await deps.loadLocal();
+        const local = touchDevice(baseLocal, deps.device, nowIso);
         const result = remoteData
           ? mergeSyncData(local, remoteData)
           : { merged: local, stats: emptyMergeStats() };
         const merged: SyncData = { ...result.merged, generatedAt: nowIso };
-        await deps.applyMerged(merged);
-        return { merged, stats: result.stats, nowIso };
+        return { merged, stats: result.stats, nowIso, baseLocal };
       });
 
       const envelope = await encodeSyncData(
@@ -423,8 +429,20 @@ export async function runSync(options: SyncRunOptions, deps: SyncRunDeps): Promi
       let postWriteError: string | null = null;
       try {
         await assertActive();
-        const latestLocal = await deps.withLock(() => deps.loadLocal());
-        pending = !sameSyncDataContent(latestLocal, step.merged);
+        await deps.withLock(async () => {
+          await assertActive();
+          const latestLocal = await deps.loadLocal();
+          if (!sameSyncDataContent(latestLocal, step.baseLocal)) {
+            // 上传期间本机又有新写入：绝不能拿刚上传的旧合并结果覆盖它们，
+            // 保留最新本地数据并进入下一轮合并；远端成功结果可作为下一轮输入。
+            pending = true;
+            return;
+          }
+          // 只有远端推送成功且本机没有并发写入时才落盘合并结果，
+          // 409 冲突重试不会把未确认的中间合成校正写入本地。
+          await deps.applyMerged(step.merged);
+          pending = false;
+        });
       } catch (err) {
         if (isSyncSessionAborted(err)) throw err;
         // 写后读取失败：远端已经写入成功，返回 pending 交由界面在稍后重试，
@@ -573,6 +591,7 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
     }
 
     const refreshed = await refreshOAuthTokenIfNeeded(base, {
+      loadConfig: () => repo.getSyncConfig(),
       refresh:
         deps.oauthRefresh ??
         (async () => {
@@ -581,10 +600,12 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
       save: async (config) => {
         // 只有当前持久化绑定仍是本次会话且未启用团队存储时，才允许保存续期后的令牌，
         // 避免刷新令牌的网络等待期间断开/切换后被旧任务写回旧配置。
-        await withSyncTargetBindingLock(async () => {
+        return withSyncTargetBindingLock(async () => {
           const [team, current] = await Promise.all([repo.getServerStorageConfig(), repo.getSyncConfig()]);
-          if (team?.enabled) return;
-          if (!current || gitSyncSessionKey(current) !== expectedKey) return;
+          if (team?.enabled) throw new SyncSessionAbortedError('已启用团队服务器存储，已取消令牌续期');
+          if (!current || gitSyncSessionKey(current) !== expectedKey) {
+            throw new SyncSessionAbortedError('同步连接已变更，已取消令牌续期');
+          }
           await repo.saveSyncConfig({
             ...current,
             token: config.token,
@@ -592,6 +613,7 @@ export async function runGitSyncTask(deps: RunGitSyncTaskDeps): Promise<GitSyncT
             tokenExpiresAt: config.tokenExpiresAt,
             refreshTokenExpiresAt: config.refreshTokenExpiresAt
           });
+          return true;
         });
       }
     });

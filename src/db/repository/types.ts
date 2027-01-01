@@ -184,6 +184,9 @@ export type BackupRestoreInput = {
   operations: unknown;
   itemAliases?: unknown;
   suppressedMovementIds?: unknown;
+  suppressedItemIds?: unknown;
+  suppressedOperationIds?: unknown;
+  sourceKeySuppressedMovementIds?: unknown;
   historyCompaction?: unknown;
 };
 

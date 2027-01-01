@@ -49,6 +49,11 @@ function openingMeta(item: Item): Movement['itemMeta'] {
   return { mpn: item.mpn, lcscCode: item.lcscCode, pkg: item.pkg, location: item.location, batch: item.batch };
 }
 
+/** 64 位确定性标识（两段独立 FNV-1a），避免 32 位哈希碰撞在落库时静默覆盖物料流水。 */
+function stableIdHash(input: string): string {
+  return `${shortHash(input)}${shortHash(`lanstock-v2|${input}`)}`;
+}
+
 /**
  * 规划一次“期初结转 / 快照压缩”：
  * - 早于 cutoffAt 的流水按物料重放后，改用一条期初余额流水（in 或 delta=0 adjust）表达；
@@ -80,7 +85,7 @@ export function planHistoryCompaction(data: SyncData, options: HistoryCompaction
   const compactionId = options.compactionId?.trim() || uid('compact');
   const lineage = [...(previous?.lineage ?? (previous ? [previous.id] : [])), compactionId];
   if (new Set(lineage).size !== lineage.length) fail('压缩标识与既有结转链路冲突，已取消压缩');
-  const openingOperationId = `opening-op-${shortHash(`${compactionId}|operation`)}`;
+  const openingOperationId = `opening-op-${stableIdHash(`${compactionId}|operation`)}`;
   if (data.operations.some((op) => op.id === openingOperationId)) {
     fail('期初结转单据标识冲突，请重试');
   }
@@ -176,7 +181,7 @@ export function planHistoryCompaction(data: SyncData, options: HistoryCompaction
     // 库存为 0 且没有成本可保留时无需生成零数量期初流水。
     if (state.stock === 0 && state.unitCost === 0) continue;
     const movement: Movement = {
-      id: `opening-mv-${shortHash(`${compactionId}|${itemId}`)}`,
+      id: `opening-mv-${stableIdHash(`${compactionId}|${itemId}`)}`,
       operationId: openingOperationId,
       itemId,
       itemLabel: openingLabel(item),
@@ -192,6 +197,7 @@ export function planHistoryCompaction(data: SyncData, options: HistoryCompaction
       isOpening: true
     };
     if (seenMovementIds.has(movement.id)) fail('期初结转流水标识冲突，请重试');
+    seenMovementIds.add(movement.id);
     openingMovements.push(movement);
   }
 
@@ -222,6 +228,12 @@ export function planHistoryCompaction(data: SyncData, options: HistoryCompaction
   for (const movement of preMovements) suppressed.add(movement.id);
   const movements = [...retainedMovements, ...openingMovements].sort((a, b) => a.id.localeCompare(b.id));
   operations.sort((a, b) => a.id.localeCompare(b.id));
+  if (new Set(movements.map((movement) => movement.id)).size !== movements.length) {
+    fail('期初结转流水标识冲突，请重试');
+  }
+  if (new Set(operations.map((operation) => operation.id)).size !== operations.length) {
+    fail('期初结转单据标识冲突，请重试');
+  }
 
   // 压缩前后逐物料重放结果必须完全一致，否则不落库。
   const fullByItem = new Map<string, Movement[]>();

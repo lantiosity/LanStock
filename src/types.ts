@@ -31,6 +31,12 @@ export type ItemCategory =
  * 库存条目 = 物料 × 库位 × 批次。
  * stock 字段是由 movements 聚合得到的缓存；同步时以流水并集重新计算。
  */
+export type NaturalKeyLifetime = {
+  id: string;
+  createdAt: string;
+  deletedAt: string | null;
+};
+
 export type Item = {
   id: string;
   lcscCode: string;
@@ -58,6 +64,11 @@ export type Item = {
   deletedAt: string | null;
   lww: string;
   isDemo?: boolean;
+  /**
+   * 自然键归并时记录各原始成员的生存区间，用于非传递重叠关系的稳定分群：
+   * 只有两个归并组的全部成员两两重叠才可继续合并，避免旧归档成员在再次合并时被重新牵连。
+   */
+  naturalKeyHistory?: NaturalKeyLifetime[];
 };
 
 /** 库存流水：同步时按 id 取并集，永不修改（append-only）。 */
@@ -133,6 +144,12 @@ export type SyncData = {
   itemAliases?: Record<string, string>;
   /** 因包装 sourceKey 去重而被移除的入库流水 ID；防止已撤销去重结果的旧快照复活旧流水。 */
   suppressedMovementIds?: string[];
+  /** 已明确清除（如演示数据）的物料 ID；合并时永久过滤，避免旧快照将已清除条目复活。 */
+  suppressedItemIds?: string[];
+  /** 已明确清除（如演示数据）的单据 ID；合并时永久过滤，避免旧快照将已清除单据复活。 */
+  suppressedOperationIds?: string[];
+  /** 仅因包装 sourceKey 重复而去重的原入库流水 ID（从未计入库存），用于与期初结转抑制区分。 */
+  sourceKeySuppressedMovementIds?: string[];
   /** 最近一次手动历史流水压缩（期初结转）的元数据；用于跨设备兼容合并与冲突检测。 */
   historyCompaction?: HistoryCompaction;
 };

@@ -1,4 +1,4 @@
-import type { Item, Movement } from '@/types';
+import type { Item, Movement, Operation } from '@/types';
 import type { ItemAliasMap } from '@/lib/sync/aliases';
 import { normalizeAliasMap } from '@/lib/sync/aliases';
 import { replayStockCost } from '@/lib/sync/merge';
@@ -8,6 +8,16 @@ import { normalizeBackupData } from './backup';
 import type { BackupRestoreInput } from './types';
 
 /* 演示数据清理、清空库存及完整备份恢复。 */
+function normalizeIdList(value: unknown): string[] {
+  return Array.from(
+    new Set(
+      (Array.isArray(value) ? value : []).filter(
+        (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200
+      )
+    )
+  ).sort();
+}
+
 export async function clearDemoData(core: RepositoryCore): Promise<{ items: number; movements: number; operations: number }> {
   const result = await core.runExclusive(async () => {
     await core.assertLocalDataMutationAllowed('清除演示数据');
@@ -15,10 +25,13 @@ export async function clearDemoData(core: RepositoryCore): Promise<{ items: numb
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     return core.db.transaction('rw', core.db.items, core.db.movements, core.db.operations, core.db.meta, async () => {
-      const [allItems, allMovements, allOperations] = await Promise.all([
+      const [allItems, allMovements, allOperations, suppressedMovementRow, suppressedItemRow, suppressedOperationRow] = await Promise.all([
         core.db.items.toArray(),
         core.db.movements.toArray(),
-        core.db.operations.toArray()
+        core.db.operations.toArray(),
+        core.db.meta.get(STORAGE_KEYS.suppressedMovementIds),
+        core.db.meta.get(STORAGE_KEYS.suppressedItemIds),
+        core.db.meta.get(STORAGE_KEYS.suppressedOperationIds)
       ]);
       const demoMovements = allMovements.filter((m) => m.isDemo);
       const remainingMovements = allMovements.filter((m) => !m.isDemo);
@@ -35,6 +48,15 @@ export async function clearDemoData(core: RepositoryCore): Promise<{ items: numb
       // 只删除演示单据；若历史脏数据中有真实流水挂在该演示单据下，保留单据以免真实流水失去归属。
       const realMovementOperationIds = new Set(remainingMovements.map((m) => m.operationId));
       const demoOperations = allOperations.filter((o) => o.isDemo && !realMovementOperationIds.has(o.id));
+      // 历史脏数据中仍有真实流水挂在演示单据上时，将该单据转为真实单据，避免残留演示标记阻塞压缩或团队迁移。
+      const retainedDemoOperations = allOperations.filter(
+        (o): o is Operation => Boolean(o.isDemo) && realMovementOperationIds.has(o.id)
+      );
+      const operationsToUpdate: Operation[] = retainedDemoOperations.map((operation) => {
+        const next = { ...operation };
+        delete next.isDemo;
+        return next;
+      });
 
       const itemsToDelete: string[] = [];
       const itemsToUpdate: Item[] = [];
@@ -77,6 +99,22 @@ export async function clearDemoData(core: RepositoryCore): Promise<{ items: numb
       if (itemsToUpdate.length) await core.db.items.bulkPut(itemsToUpdate);
       if (demoMovements.length) await core.db.movements.bulkDelete(demoMovements.map((m) => m.id));
       if (demoOperations.length) await core.db.operations.bulkDelete(demoOperations.map((o) => o.id));
+      if (operationsToUpdate.length) await core.db.operations.bulkPut(operationsToUpdate);
+      const suppressedMovements = new Set(normalizeIdList(suppressedMovementRow?.value));
+      for (const movement of demoMovements) suppressedMovements.add(movement.id);
+      const suppressedItems = new Set(normalizeIdList(suppressedItemRow?.value));
+      for (const itemId of itemsToDelete) suppressedItems.add(itemId);
+      const suppressedOperations = new Set(normalizeIdList(suppressedOperationRow?.value));
+      for (const operation of demoOperations) suppressedOperations.add(operation.id);
+      if (suppressedMovements.size > 0) {
+        await core.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: Array.from(suppressedMovements).sort() });
+      }
+      if (suppressedItems.size > 0) {
+        await core.db.meta.put({ key: STORAGE_KEYS.suppressedItemIds, value: Array.from(suppressedItems).sort() });
+      }
+      if (suppressedOperations.size > 0) {
+        await core.db.meta.put({ key: STORAGE_KEYS.suppressedOperationIds, value: Array.from(suppressedOperations).sort() });
+      }
       if (itemsToUpdate.length) {
         await core.db.meta.put({ key: STORAGE_KEYS.hlcLast, value: clock.current() });
       }
@@ -102,6 +140,9 @@ export async function clearAllInventory(core: RepositoryCore): Promise<void> {
       await core.db.devices.clear();
       await core.db.meta.delete(STORAGE_KEYS.itemAliases);
       await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+      await core.db.meta.delete(STORAGE_KEYS.suppressedItemIds);
+      await core.db.meta.delete(STORAGE_KEYS.suppressedOperationIds);
+      await core.db.meta.delete(STORAGE_KEYS.sourceKeySuppressedMovementIds);
       await core.db.meta.delete(STORAGE_KEYS.historyCompaction);
     });
     const s = await core.ensureSettingsRecord();
@@ -150,6 +191,14 @@ export async function restoreBackup(core: RepositoryCore, backup: BackupRestoreI
         await core.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
       } else {
         await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+      }
+      for (const [key, ids] of [
+        [STORAGE_KEYS.suppressedItemIds, normalized.suppressedItemIds],
+        [STORAGE_KEYS.suppressedOperationIds, normalized.suppressedOperationIds],
+        [STORAGE_KEYS.sourceKeySuppressedMovementIds, normalized.sourceKeySuppressedMovementIds]
+      ] as const) {
+        if (ids.length > 0) await core.db.meta.put({ key, value: ids });
+        else await core.db.meta.delete(key);
       }
       if (normalized.historyCompaction) {
         await core.db.meta.put({ key: STORAGE_KEYS.historyCompaction, value: normalized.historyCompaction });

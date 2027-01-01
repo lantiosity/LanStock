@@ -40,5 +40,8 @@ export const STORAGE_KEYS = {
   identityDefaultsVersion: 'identityDefaultsVersion',
   itemAliases: 'itemAliases',
   suppressedMovementIds: 'suppressedMovementIds',
+  suppressedItemIds: 'suppressedItemIds',
+  suppressedOperationIds: 'suppressedOperationIds',
+  sourceKeySuppressedMovementIds: 'sourceKeySuppressedMovementIds',
   historyCompaction: 'historyCompaction'
 } as const;

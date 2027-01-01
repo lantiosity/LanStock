@@ -1,4 +1,4 @@
-import type { DeviceInfo, HistoryCompaction, Item, Movement, Operation, SyncData } from '@/types';
+import type { DeviceInfo, HistoryCompaction, Item, Movement, NaturalKeyLifetime, Operation, SyncData } from '@/types';
 import { cleanLine, mpnKey, normCode, roundCost } from '@/lib/normalize';
 import { shortHash } from '@/lib/utils';
 import { compactAliasMap, normalizeAliasMap, resolveAliasId, type ItemAliasMap } from './aliases';
@@ -293,6 +293,17 @@ function replayStockState(movements: Movement[]): { stock: number; unitCost: num
       hasRealCost = false;
     }
   }
+  const hasEffectiveMovement = sorted.some((m) => !undoneMovementIds.has(m.id));
+  if (!hasEffectiveMovement) {
+    // 只有被成对移除的成本调价/冲正时，重放空列表不能把原始初始成本清零：
+    // 取最后一条成本冲正所恢复的 unitCost（即原调价前的 costBefore）。
+    const restoredCost = sorted
+      .filter((m) => undoneMovementIds.has(m.id) && m.delta === 0 && isRawReversal(m))
+      .map((m) => m.unitCost)
+      .filter((value) => Number.isFinite(value) && value >= 0)
+      .pop();
+    if (restoredCost !== undefined) cost = restoredCost;
+  }
   return {
     stock,
     unitCost: Math.max(0, cost),
@@ -469,7 +480,8 @@ function dedupeSourceKeyInbounds(
   movementMap: Map<string, Movement>,
   suppressed: Set<string>,
   protectedCompactionUndoTargets: Set<string> = new Set(),
-  compactionCutoffMs?: number
+  compactionCutoffMs?: number,
+  sourceKeySuppressed: Set<string> = new Set()
 ): {
   touchedItemIds: Set<string>;
   suppressedMovementIds: Set<string>;
@@ -501,6 +513,7 @@ function dedupeSourceKeyInbounds(
         Date.parse(m.createdAt) < compactionCutoffMs
       )
     ) {
+      sourceKeySuppressed.add(m.id);
       const dedupedList = sourceDedupedByOp.get(m.operationId);
       if (dedupedList) dedupedList.push(m);
       else sourceDedupedByOp.set(m.operationId, [m]);
@@ -545,6 +558,7 @@ function dedupeSourceKeyInbounds(
     for (const m of group) {
       if (m.id === kept.id) continue;
       droppedMovements.push(m);
+      sourceKeySuppressed.add(m.id);
       const dedupedList = sourceDedupedByOp.get(m.operationId);
       if (dedupedList) dedupedList.push(m);
       else sourceDedupedByOp.set(m.operationId, [m]);
@@ -701,21 +715,77 @@ function naturalKeyOf(item: Item): string | null {
   return JSON.stringify([Boolean(item.isDemo), code ? 'code' : 'mpn', code || mpn, location, batch]);
 }
 
+function ownLifetime(item: Item): NaturalKeyLifetime {
+  return {
+    id: safeText(item.id),
+    createdAt: safeText(item.createdAt),
+    deletedAt: typeof item.deletedAt === 'string' && item.deletedAt ? item.deletedAt : null
+  };
+}
+
+function lifetimeOverlaps(a: NaturalKeyLifetime, b: NaturalKeyLifetime): boolean {
+  const startA = parseTimeMs(a.createdAt) ?? -Infinity;
+  const startB = parseTimeMs(b.createdAt) ?? -Infinity;
+  const endA = a.deletedAt ? parseTimeMs(a.deletedAt) ?? Infinity : Infinity;
+  const endB = b.deletedAt ? parseTimeMs(b.deletedAt) ?? Infinity : Infinity;
+  return startA <= endB && startB <= endA;
+}
+
 /**
- * 同一自然键下是否应归并。双方都活跃或都已归档直接归并；
- * 一方归档、一方活跃时，仅当活跃条目在归档发生前已存在（离线同时创建/更新）才归并。
- * 归档之后才新建的同型号条目是独立重建，必须保留旧归档条目及其流水归属。
+ * 一个条目（可能是此前归并出的主条目）代表的全部原始生存区间。
+ * - 普通条目只有自身 [createdAt, deletedAt 或 ∞]；
+ * - 归并条目保留所有成员区间，当前已归档时把历史未结束区间截到本次归档时间；
+ * - 归并条目重新活跃时，若历史中已无活跃区间则从最近更新时间开始补一个活跃区间。
+ */
+function naturalKeyLifetimes(item: Item): NaturalKeyLifetime[] {
+  const own = ownLifetime(item);
+  const stored: NaturalKeyLifetime[] = [];
+  if (Array.isArray(item.naturalKeyHistory)) {
+    for (const entry of item.naturalKeyHistory) {
+      if (!entry || typeof entry.id !== 'string' || !entry.id) continue;
+      if (typeof entry.createdAt !== 'string' || !entry.createdAt) continue;
+      const deletedAt = typeof entry.deletedAt === 'string' && entry.deletedAt ? entry.deletedAt : null;
+      stored.push({ id: entry.id, createdAt: entry.createdAt, deletedAt });
+    }
+  }
+  if (stored.length === 0) return [own];
+  let hasOpen = false;
+  const normalized = stored.map((entry) => {
+    if (!entry.deletedAt) hasOpen = true;
+    if (item.deletedAt && !entry.deletedAt) return { ...entry, deletedAt: item.deletedAt };
+    return entry;
+  });
+  if (!item.deletedAt && !hasOpen) {
+    normalized.push({ ...own, createdAt: safeText(item.updatedAt) || own.createdAt });
+  }
+  return normalized;
+}
+
+function uniqueLifetimes(spans: NaturalKeyLifetime[]): NaturalKeyLifetime[] {
+  const seen = new Set<string>();
+  const out: NaturalKeyLifetime[] = [];
+  for (const span of spans) {
+    const key = `${span.id}\u0000${span.createdAt}\u0000${span.deletedAt ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(span);
+  }
+  return out.sort(
+    (a, b) =>
+      a.id.localeCompare(b.id) ||
+      (parseTimeMs(a.createdAt) ?? -Infinity) - (parseTimeMs(b.createdAt) ?? -Infinity) ||
+      String(a.deletedAt ?? '').localeCompare(String(b.deletedAt ?? ''))
+  );
+}
+
+/**
+ * 同一自然键下两个条目（或其归并组）是否应归并：必须两边的全部原始成员生存区间两两重叠。
+ * 区间重叠不具备传递性：A-C、C-B 重叠不代表 A-B 重叠，因此不能把 A/C/B 并成一组。
  */
 function canMergeNaturalKeyItems(a: Item, b: Item): boolean {
-  const archivedA = Boolean(a.deletedAt);
-  const archivedB = Boolean(b.deletedAt);
-  if (archivedA === archivedB) return true;
-  const active = archivedA ? b : a;
-  const archived = archivedA ? a : b;
-  const activeCreated = parseTimeMs(active.createdAt);
-  const archivedAt = parseTimeMs(archived.deletedAt);
-  if (activeCreated === null || archivedAt === null) return true;
-  return activeCreated <= archivedAt;
+  const spansA = naturalKeyLifetimes(a);
+  const spansB = naturalKeyLifetimes(b);
+  return spansA.every((left) => spansB.every((right) => lifetimeOverlaps(left, right)));
 }
 
 /** 主条目优先级：active 优先 → lww 较新 → updatedAt 较新 → id 较小（与输入顺序无关）。 */
@@ -828,38 +898,23 @@ function mergeNaturalKeyItems(
   const remap = new Map<string, string>();
   for (const bucket of buckets.values()) {
     if (bucket.length <= 1) continue;
-    const parent = bucket.map((_, index) => index);
-    const find = (index: number): number => {
-      let root = index;
-      while (parent[root] !== root) root = parent[root];
-      let cursor = index;
-      while (parent[cursor] !== cursor) {
-        const next = parent[cursor];
-        parent[cursor] = root;
-        cursor = next;
-      }
-      return root;
-    };
-    const union = (a: number, b: number): void => {
-      const rootA = find(a);
-      const rootB = find(b);
-      if (rootA !== rootB) parent[rootB] = rootA;
-    };
-    for (let i = 0; i < bucket.length; i++) {
-      for (let j = i + 1; j < bucket.length; j++) {
-        if (canMergeNaturalKeyItems(bucket[i], bucket[j])) union(i, j);
-      }
-    }
-    const components = new Map<number, Item[]>();
-    bucket.forEach((item, index) => {
-      const root = find(index);
-      const list = components.get(root);
-      if (list) list.push(item);
-      else components.set(root, [item]);
+    // 生存区间重叠不是传递关系：不能使用并查集把 A-C、B-C 连成 {A,B,C}。
+    // 以最早创建的条目为锚点做确定性分群，只有与组内所有成员都兼容的条目才合并。
+    const ordered = [...bucket].sort((a, b) => {
+      const startDiff = (parseTimeMs(a.createdAt) ?? Infinity) - (parseTimeMs(b.createdAt) ?? Infinity);
+      return startDiff !== 0 ? startDiff : compareIds(a, b);
     });
-    for (const group of components.values()) {
+    const groups: Item[][] = [];
+    for (const item of ordered) {
+      const compatible = groups.find((group) => group.every((member) => canMergeNaturalKeyItems(member, item)));
+      if (compatible) compatible.push(item);
+      else groups.push([item]);
+    }
+    for (const group of groups) {
       if (group.length <= 1) continue;
       const merged = mergeItemGroup(group);
+      const history = uniqueLifetimes(group.flatMap((item) => naturalKeyLifetimes(item)));
+      if (history.length > 1) merged.naturalKeyHistory = history;
       for (const item of group) {
         if (item.id === merged.id) continue;
         remap.set(item.id, merged.id);
@@ -1000,6 +1055,32 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
   }
   const operationMap = unionAppendOnly(local.operations, remote.operations);
   const movementMap = unionAppendOnly(local.movements, remote.movements);
+  // 历史脏数据的演示单据若因挂有真实流水而被清除流程转为真实单据，
+  // 任何一端已确认其真实归属时，合并后必须保留“非演示”状态，不能因旧快照重新携带 isDemo 而再次阻塞压缩/迁移。
+  const realOperationIds = new Set<string>();
+  for (const operation of [...local.operations, ...remote.operations]) {
+    if (!operation.isDemo) realOperationIds.add(operation.id);
+  }
+  for (const [id, operation] of operationMap) {
+    if (!operation.isDemo || !realOperationIds.has(id)) continue;
+    const real: Operation = { ...operation };
+    delete real.isDemo;
+    operationMap.set(id, real);
+  }
+  // syncfix 是根据“非合成流水并集”推导出的负库存校正，不是永久业务流水。
+  // 每次合并都先剔除旧的合成校正再基于最新并集重算，保证合并满足结合律且 409 重试
+  // / 三端乱序同步不会把曾经生成过的校正永久叠加成幽灵库存。
+  const existingSyncFixMovementIds = new Set(
+    Array.from(movementMap.values())
+      .filter((m) => m.id.startsWith('syncfix-mv-'))
+      .map((m) => m.id)
+  );
+  for (const id of Array.from(movementMap.keys())) {
+    if (id.startsWith('syncfix-mv-')) movementMap.delete(id);
+  }
+  for (const id of Array.from(operationMap.keys())) {
+    if (id.startsWith('syncfix-op-')) operationMap.delete(id);
+  }
   for (const [id, movement] of movementMap) {
     const targetId = resolveAliasId(movement.itemId, initialAliases);
     if (targetId === movement.itemId) continue;
@@ -1013,6 +1094,20 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
   //    - R06：同一包装 sourceKey 的重复有效入库只保留一条。
   //    两者都在负库存校正之前完成，保证后续校正基于去重后的流水。
   const suppressedMovementIds = normalizeSuppressedIds(local.suppressedMovementIds, remote.suppressedMovementIds);
+  const suppressedItemIds = normalizeSuppressedIds(local.suppressedItemIds, remote.suppressedItemIds);
+  const suppressedOperationIds = normalizeSuppressedIds(local.suppressedOperationIds, remote.suppressedOperationIds);
+  const sourceKeySuppressedMovementIds = normalizeSuppressedIds(
+    local.sourceKeySuppressedMovementIds,
+    remote.sourceKeySuppressedMovementIds
+  );
+  // 明确清除的演示/墓碑数据在合并时永久过滤，旧设备或旧快照无法将其复活。
+  for (const itemId of suppressedItemIds) itemMap.delete(itemId);
+  for (const operationId of suppressedOperationIds) operationMap.delete(operationId);
+  for (const [movementId, movement] of Array.from(movementMap)) {
+    if (suppressedItemIds.has(movement.itemId) || suppressedOperationIds.has(movement.operationId)) {
+      movementMap.delete(movementId);
+    }
+  }
   const historyCompaction = resolveHistoryCompaction(local.historyCompaction, remote.historyCompaction);
   const protectedCompactionUndoTargets = new Set<string>();
   if (historyCompaction) {
@@ -1039,6 +1134,15 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
           return Number.isFinite(ms) && ms < cutoffMs;
         });
       if (!targetIsPreCutoff) return;
+      // 结转前已被 sourceKey 去重、从未计入库存的原入库单（其原流水均不带库存效果）：
+      // 这不是“已并入期初余额”的跨结转撤销，后续按 sourceKey 去重逻辑中和冲正即可。
+      if (
+        target.kind === 'inbound' &&
+        targetMovements.length > 0 &&
+        targetMovements.every((movement) => sourceKeySuppressedMovementIds.has(movement.id))
+      ) {
+        return;
+      }
       const isCountOrCostAdjustment =
         (target.kind !== 'inbound' && target.kind !== 'outbound') ||
         targetMovements.some(
@@ -1095,7 +1199,8 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     movementMap,
     suppressedMovementIds,
     protectedCompactionUndoTargets,
-    historyCompaction ? Date.parse(historyCompaction.cutoffAt) : undefined
+    historyCompaction ? Date.parse(historyCompaction.cutoffAt) : undefined,
+    sourceKeySuppressedMovementIds
   );
   for (const itemId of sourceDedupe.touchedItemIds) dedupeTouchedItemIds.add(itemId);
   // 0.1) 同自然键、同 isDemo 的重复物料归并（两端离线各自新建相同自然键的不同 UUID 条目）。
@@ -1276,7 +1381,7 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     operationMap.set(operationId, operation);
     movementMap.set(movementId, movement);
     list.push(movement);
-    stats.corrections += 1;
+    if (!existingSyncFixMovementIds.has(movementId)) stats.corrections += 1;
   }
 
   // 2) 由最终流水重放库存与成本
@@ -1389,6 +1494,9 @@ export function mergeSyncData(local: SyncData, remote: SyncData): MergeResult {
     devices: Array.from(deviceMap.values()).sort(compareIds),
     itemAliases: finalAliases,
     suppressedMovementIds: Array.from(sourceDedupe.suppressedMovementIds).sort(),
+    suppressedItemIds: Array.from(suppressedItemIds).sort(),
+    suppressedOperationIds: Array.from(suppressedOperationIds).sort(),
+    sourceKeySuppressedMovementIds: Array.from(sourceKeySuppressedMovementIds).sort(),
     ...(historyCompaction ? { historyCompaction } : {})
   };
   return { merged, stats };

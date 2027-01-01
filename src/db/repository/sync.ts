@@ -7,6 +7,16 @@ import { parseHistoryCompaction } from './compaction';
 import { textOf } from './shared';
 
 /* 本地快照读取、同步合并落库与团队快照替换。 */
+function normalizeIdList(value: unknown): string[] {
+  return Array.from(
+    new Set(
+      (Array.isArray(value) ? value : []).filter(
+        (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200
+      )
+    )
+  ).sort();
+}
+
 export async function loadAll(core: RepositoryCore): Promise<{ items: Item[]; movements: Movement[]; operations: Operation[]; devices: DeviceInfo[] }> {
   const [items, movements, operations, devices] = await Promise.all([
     core.db.items.toArray(),
@@ -22,24 +32,23 @@ export async function loadAll(core: RepositoryCore): Promise<{ items: Item[]; mo
 }
 
 export async function loadSyncData(core: RepositoryCore): Promise<SyncData> {
-  const [items, movements, operations, devices, aliasRow, suppressedRow, compactionRow] = await Promise.all([
+  const [items, movements, operations, devices, aliasRow, suppressedRow, suppressedItemRow, suppressedOperationRow, sourceKeyRow, compactionRow] = await Promise.all([
     core.db.items.toArray(),
     core.db.movements.toArray(),
     core.db.operations.toArray(),
     core.db.devices.toArray(),
     core.db.meta.get(STORAGE_KEYS.itemAliases),
     core.db.meta.get(STORAGE_KEYS.suppressedMovementIds),
+    core.db.meta.get(STORAGE_KEYS.suppressedItemIds),
+    core.db.meta.get(STORAGE_KEYS.suppressedOperationIds),
+    core.db.meta.get(STORAGE_KEYS.sourceKeySuppressedMovementIds),
     core.db.meta.get(STORAGE_KEYS.historyCompaction)
   ]);
   const byId = <T extends { id: string }>(a: T, b: T) => textOf(a.id).localeCompare(textOf(b.id));
-  const rawSuppressed = Array.isArray(suppressedRow?.value) ? (suppressedRow.value as unknown[]) : [];
-  const suppressedMovementIds = Array.from(
-    new Set(
-      rawSuppressed.filter(
-        (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200
-      )
-    )
-  ).sort();
+  const suppressedMovementIds = normalizeIdList(suppressedRow?.value);
+  const suppressedItemIds = normalizeIdList(suppressedItemRow?.value);
+  const suppressedOperationIds = normalizeIdList(suppressedOperationRow?.value);
+  const sourceKeySuppressedMovementIds = normalizeIdList(sourceKeyRow?.value);
   const historyCompaction = parseHistoryCompaction(compactionRow?.value);
   return {
     schemaVersion: 1,
@@ -50,6 +59,9 @@ export async function loadSyncData(core: RepositoryCore): Promise<SyncData> {
     devices: devices.sort(byId),
     itemAliases: normalizeAliasMap(aliasRow?.value),
     suppressedMovementIds,
+    suppressedItemIds,
+    suppressedOperationIds,
+    sourceKeySuppressedMovementIds,
     ...(historyCompaction ? { historyCompaction } : {})
   };
 }
@@ -102,6 +114,15 @@ export async function applyMergedUnlocked(core: RepositoryCore, data: SyncData, 
       await core.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
     } else {
       await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+    }
+    for (const [key, source] of [
+      [STORAGE_KEYS.suppressedItemIds, data.suppressedItemIds],
+      [STORAGE_KEYS.suppressedOperationIds, data.suppressedOperationIds],
+      [STORAGE_KEYS.sourceKeySuppressedMovementIds, data.sourceKeySuppressedMovementIds]
+    ] as const) {
+      const ids = normalizeIdList(source);
+      if (ids.length > 0) await core.db.meta.put({ key, value: ids });
+      else await core.db.meta.delete(key);
     }
     const historyCompaction = parseHistoryCompaction(data.historyCompaction);
     if (historyCompaction) {
@@ -175,6 +196,15 @@ export async function replaceLocalWithServerData(core: RepositoryCore,
         await core.db.meta.put({ key: STORAGE_KEYS.suppressedMovementIds, value: suppressed });
       } else {
         await core.db.meta.delete(STORAGE_KEYS.suppressedMovementIds);
+      }
+      for (const [key, source] of [
+        [STORAGE_KEYS.suppressedItemIds, data.suppressedItemIds],
+        [STORAGE_KEYS.suppressedOperationIds, data.suppressedOperationIds],
+        [STORAGE_KEYS.sourceKeySuppressedMovementIds, data.sourceKeySuppressedMovementIds]
+      ] as const) {
+        const ids = normalizeIdList(source);
+        if (ids.length > 0) await core.db.meta.put({ key, value: ids });
+        else await core.db.meta.delete(key);
       }
       const historyCompaction = parseHistoryCompaction(data.historyCompaction);
       if (historyCompaction) {

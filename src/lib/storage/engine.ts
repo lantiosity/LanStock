@@ -1,7 +1,7 @@
 import type { ServerStorageGetResponse, ServerStoragePutResponse } from '@shared/contracts';
 import type { DeviceInfo, ServerStorageConfig, SyncConfig, SyncData } from '@/types';
 import { validateSyncData } from '@/lib/sync/crypto';
-import { syncDataContentSignature, touchDevice } from '@/lib/sync/engine';
+import { sameSyncDataContent, syncDataContentSignature, touchDevice } from '@/lib/sync/engine';
 import { emptyMergeStats, mergeSyncData, type MergeStats } from '@/lib/sync/merge';
 
 export const SERVER_SYNC_RETRY_LIMIT = 3;
@@ -155,11 +155,12 @@ export function resolveServerPullState(params: {
 /**
  * 团队服务器模式的一次完整同步：
  * 1. 读取服务器快照；
- * 2. 加锁读取本地数据，与服务器数据合并（与 Git 同步相同的并集 / HLC / 补负校正规则）并写入本地；
- * 3. 以读取到的服务器修订号为基准提交合并后的完整快照；若修订号已被其他设备更新，
+ * 2. 加锁读取本地数据，与服务器数据合并（与 Git 同步相同的并集 / HLC / 补负校正规则）；
+ * 3. 以读取到的服务器修订号为基准提交合并后的完整快照，提交成功后再加锁落盘本地（除非 deferApply）；
+ *    若修订号已被其他设备更新，
  *    重新读取并合并，最多重试 SERVER_SYNC_RETRY_LIMIT 次。
  *
- * 先合并落本地再推送，即使推送失败，本地也不会丢失数据；下次同步会继续尝试。
+ * 推送失败不落盘合并结果，避免中间合成校正/未确认快照留在本地；下次同步会继续尝试。
  */
 export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncResult> {
   const nowFn = deps.now ?? (() => new Date());
@@ -178,11 +179,11 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
     const step = await deps.withLock(async () => {
       await assertActive();
       const nowIso = nowFn().toISOString();
-      const local = touchDevice(await deps.loadLocal(), deps.device, nowIso);
+      const baseLocal = await deps.loadLocal();
+      const local = touchDevice(baseLocal, deps.device, nowIso);
       const result = remoteData ? mergeSyncData(local, remoteData) : { merged: local, stats: emptyMergeStats() };
       const merged: SyncData = { ...result.merged, generatedAt: nowIso };
-      if (!deps.deferApply) await deps.applyMerged(merged);
-      return { merged, stats: result.stats, nowIso };
+      return { merged, stats: result.stats, nowIso, baseLocal };
     });
     totalStats = addStats(totalStats, step.stats);
 
@@ -192,10 +193,21 @@ export async function runServerSync(deps: ServerSyncDeps): Promise<ServerSyncRes
       const put = await deps.transport.putSnapshot(remote.revision, step.merged);
       // 上传等待期间退出/切换连接时，旧任务不得把结果继续当作成功写回配置。
       await assertActive();
-      // 提交等待期间本机可能又有新增数据；与已上传快照对比，保留 pending 供界面层继续推送。
-      const latestLocal = await deps.withLock(() => deps.loadLocal());
-      const pending =
-        !deps.deferApply && syncDataContentSignature(latestLocal) !== syncDataContentSignature(step.merged);
+      // 只有远端提交成功后才落盘本地合并结果；若提交期间本机又有新数据，
+      // 不能拿旧合并覆盖它们，保留 pending 交给后续同步继续推送。
+      const pending = await deps.withLock(async () => {
+        await assertActive();
+        const latestLocal = await deps.loadLocal();
+        if (deps.deferApply) return false;
+        if (!sameSyncDataContent(latestLocal, step.baseLocal)) return true;
+        try {
+          await deps.applyMerged(step.merged);
+          return false;
+        } catch {
+          // 远端已提交成功，本地落盘失败不能当作远端失败；保留 pending 让下次同步恢复。
+          return true;
+        }
+      });
       return {
         merged: step.merged,
         stats: totalStats,

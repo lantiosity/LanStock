@@ -22,7 +22,7 @@ import {
   type InventorySortKey
 } from '@/lib/inventory';
 import type { ParsedInventoryRow } from '@/lib/parsers/inventory-import';
-import type { AppSettings, InboundInput, Item, Movement, Operation, SyncData } from '@/types';
+import type { AppSettings, InboundInput, Item, Movement, Operation, SyncConfig, SyncData } from '@/types';
 
 const openDbs: LanStockDB[] = [];
 let seq = 0;
@@ -514,6 +514,82 @@ describe('M-5.2 零库存元数据改价：写入 delta:0 成本调整流水，�
     expect(await repo.db.items.get(itemId)).toMatchObject({ stock: 0, unitCost: 5 });
     const afterUndo = await repo.db.movements.where('itemId').equals(itemId).toArray();
     expect(replayStockCost(afterUndo)).toEqual({ stock: 0, unitCost: 5, hasMovements: true });
+  });
+
+  it('无任何历史流水的零库存条目改价后撤销，恢复改价前成本且同步合并重放仍为 5', async () => {
+    const repo = setup('zero-stock-no-history');
+    await repo.init();
+    const imported = await repo.importRows(
+      [importRow({ lcscCode: 'C50004', mpn: 'NO-HISTORY', location: 'Z-04', batch: '', qty: 0, unitCost: 5 })],
+      'merge',
+      { actor: '测试', createdAt: '2026-12-01T00:00:00.000Z' }
+    );
+    expect(imported.created).toBe(1);
+    const item = (await repo.db.items.toArray()).find((row) => row.lcscCode === 'C50004')!;
+    expect(item).toMatchObject({ stock: 0, unitCost: 5 });
+    expect(await repo.db.movements.where('itemId').equals(item.id).count()).toBe(0);
+
+    const summary = await repo.importRows(
+      [importRow({ lcscCode: 'C50004', mpn: 'NO-HISTORY', location: 'Z-04', batch: '', qty: 0, unitCost: 8 })],
+      'metadata',
+      { actor: '测试', createdAt: '2026-12-02T00:00:00.000Z' }
+    );
+    const op = summary.metadataOperation!;
+    expect(op).toBeTruthy();
+    expect(await repo.db.items.get(item.id)).toMatchObject({ stock: 0, unitCost: 8 });
+
+    await repo.undoOperation(op.id, { actor: '测试', createdAt: '2026-12-03T00:00:00.000Z' });
+    expect(await repo.db.items.get(item.id)).toMatchObject({ stock: 0, unitCost: 5 });
+    const afterUndo = await repo.db.movements.where('itemId').equals(item.id).toArray();
+    expect(afterUndo).toHaveLength(2);
+    expect(replayStockCost(afterUndo)).toEqual({ stock: 0, unitCost: 5, hasMovements: true });
+
+    // 同步合并重放口径一致；对端仅有旧成本、没有这两条调价/冲正流水时也不会被清零。
+    const local = await repo.loadSyncData();
+    const localItem = local.items.find((row) => row.id === item.id)!;
+    const remote: SyncData = {
+      schemaVersion: 1,
+      generatedAt: '2026-12-04T00:00:00.000Z',
+      items: [{ ...localItem, unitCost: 5, lww: '0000000000001:000000:other' }],
+      movements: [],
+      operations: [],
+      devices: []
+    };
+    for (const [left, right] of [[remote, local], [local, remote]] as const) {
+      const { merged } = mergeSyncData(left, right);
+      expect(merged.items.find((row) => row.id === item.id)).toMatchObject({ stock: 0, unitCost: 5 });
+    }
+  });
+
+  it('先盘点 10→20、再盘点 20→5 后撤销第一次盘点仍保持 5，不误报库存不足', async () => {
+    const repo = setup('undo-first-count');
+    await repo.init();
+    const inbound = await repo.inbound(
+      [baseInput({ lcscCode: 'C50005', mpn: 'MULTI-COUNT', location: 'Z-05', batch: '', qty: 10, unitCost: 5 })],
+      { method: 'manual', actor: '测试', createdAt: '2026-12-01T00:00:00.000Z' }
+    );
+    const itemId = inbound.results[0].item.id;
+    const firstCount = await repo.adjustStock(itemId, 20, {
+      actor: '测试',
+      title: '第一次盘点',
+      createdAt: '2026-12-02T00:00:00.000Z'
+    });
+    const secondCount = await repo.adjustStock(itemId, 5, {
+      actor: '测试',
+      title: '第二次盘点',
+      createdAt: '2026-12-03T00:00:00.000Z'
+    });
+    expect(firstCount.item.stock).toBe(20);
+    expect(secondCount.item.stock).toBe(5);
+
+    const undo = await repo.undoOperation(firstCount.operation.id, {
+      actor: '测试',
+      createdAt: '2026-12-04T00:00:00.000Z'
+    });
+    expect(undo.reverseMovements[0]).toMatchObject({ delta: -10, isReversal: true });
+    expect(await repo.db.items.get(itemId)).toMatchObject({ stock: 5 });
+    const moves = await repo.db.movements.where('itemId').equals(itemId).toArray();
+    expect(replayStockCost(moves).stock).toBe(5);
   });
 });
 
@@ -1125,6 +1201,101 @@ describe('M-5.1 Web 多标签：BroadcastChannel 写后通知', () => {
           }
         ]
       })
+    ).not.toBe(signature);
+  });
+
+  it('应用数据签名覆盖同步/团队令牌、刷新令牌与到期时间：同长度替换也会改变签名且不泄露原文', () => {
+    const settings: AppSettings = {
+      workspaceName: '我的元件库',
+      actorName: '我',
+      deviceId: 'dev-1',
+      deviceName: '测试机',
+      defaultLocation: '默认库位',
+      defaultSupplier: '立创商城',
+      defaultMinStock: 10,
+      onboardingDismissed: false
+    };
+    const syncConfig: SyncConfig = {
+      provider: 'github',
+      token: 'ghu-token-aaaa',
+      refreshToken: 'ghr-refresh-aaaa',
+      tokenExpiresAt: 1_800_000_000_000,
+      refreshTokenExpiresAt: 1_810_000_000_000,
+      oauthClientId: 'client-a',
+      accountLogin: 'lan-dev',
+      accountName: 'Lan Dev',
+      accountAvatarUrl: '',
+      accountHtmlUrl: '',
+      owner: 'lan-dev',
+      repo: 'lanstock-sync',
+      repoId: '1',
+      branch: 'main',
+      repoUrl: 'https://github.com/lan-dev/lanstock-sync',
+      encryption: true,
+      passphrase: 'pass-1234',
+      autoSync: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      lastSyncAt: null,
+      lastStatus: 'idle',
+      lastMessage: '',
+      lastError: '',
+      lastRemoteVersion: null,
+      lastRemoteRevision: null,
+      lastSummary: ''
+    };
+    const base = {
+      settings,
+      items: [] as Item[],
+      movements: [] as Movement[],
+      operations: [] as Operation[],
+      devices: [],
+      syncConfig,
+      syncLogs: [],
+      serverStorage: {
+        enabled: false,
+        serverUrl: 'https://inventory.example.com',
+        serverName: '团队库存',
+        token: 'team-token-aaaa',
+        lastSyncAt: null,
+        lastStatus: 'idle' as const,
+        lastError: '',
+        lastRevision: null
+      }
+    };
+    const signature = computeAppDataSignature(base);
+    expect(signature).not.toContain('ghu-token-aaaa');
+    expect(signature).not.toContain('ghr-refresh-aaaa');
+    expect(signature).not.toContain('team-token-aaaa');
+    // 同长度不同令牌（刷新后替换）必须改变签名；否则各标签页会误以为本地数据未变。
+    expect(
+      computeAppDataSignature({ ...base, syncConfig: { ...syncConfig, token: 'ghu-token-bbbb' } })
+    ).not.toBe(signature);
+    expect(
+      computeAppDataSignature({
+        ...base,
+        syncConfig: { ...syncConfig, refreshToken: 'ghr-refresh-bbbb' }
+      })
+    ).not.toBe(signature);
+    expect(
+      computeAppDataSignature({
+        ...base,
+        syncConfig: { ...syncConfig, tokenExpiresAt: 1_800_000_000_001 }
+      })
+    ).not.toBe(signature);
+    expect(
+      computeAppDataSignature({
+        ...base,
+        syncConfig: { ...syncConfig, refreshTokenExpiresAt: 1_810_000_000_001 }
+      })
+    ).not.toBe(signature);
+    expect(
+      computeAppDataSignature({
+        ...base,
+        serverStorage: { ...base.serverStorage, token: 'team-token-bbbb' }
+      })
+    ).not.toBe(signature);
+    expect(
+      computeAppDataSignature({ ...base, syncConfig: { ...syncConfig, passphrase: 'pass-5678' } })
     ).not.toBe(signature);
   });
 });

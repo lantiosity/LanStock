@@ -220,14 +220,14 @@ export function ImageSyncHost() {
               gitClient.oauthRefresh(provider, refreshToken, clientId),
             save: async (config) => {
               // 后台续期与断开连接/切换团队存储/修改口令竞争时，绝不覆盖更新的会话配置。
-              await withSyncTargetBindingLock(async () => {
+              return withSyncTargetBindingLock(async () => {
                 const [team, current] = await Promise.all([
                   repo.getServerStorageConfig(),
                   repo.getSyncConfig()
                 ]);
-                if (!oauthSessionKey || team?.enabled || !current) return;
+                if (!oauthSessionKey || team?.enabled || !current) return false;
                 // 只有当前持久化配置仍是发起续期时的同一会话（仓库/令牌/口令等均未变化）才写入。
-                if (gitSyncSessionKey(current) !== oauthSessionKey) return;
+                if (gitSyncSessionKey(current) !== oauthSessionKey) return false;
                 await repo.saveSyncConfig({
                   ...current,
                   token: config.token,
@@ -235,6 +235,7 @@ export function ImageSyncHost() {
                   tokenExpiresAt: config.tokenExpiresAt,
                   refreshTokenExpiresAt: config.refreshTokenExpiresAt
                 });
+                return true;
               });
             }
           });

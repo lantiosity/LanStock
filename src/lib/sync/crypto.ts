@@ -387,6 +387,20 @@ function validateItem(value: unknown, index: number): void {
   }
   if (!isSafeLww(item.lww)) invalidSyncData(`${path}.lww`, '必须为合法的字符串');
   assertOptionalBooleanField(item, 'isDemo', path);
+  if (item.naturalKeyHistory !== undefined) {
+    if (!Array.isArray(item.naturalKeyHistory) || item.naturalKeyHistory.length > 256) {
+      invalidSyncData(`${path}.naturalKeyHistory`, '必须为不超过 256 项的数组');
+    }
+    item.naturalKeyHistory.forEach((entry, spanIndex) => {
+      const spanPath = `${path}.naturalKeyHistory[${spanIndex}]`;
+      if (!isRecord(entry)) invalidSyncData(spanPath, '必须为对象');
+      assertStringField(entry, 'id', spanPath, { maxLength: MAX_ID_LENGTH });
+      if (!isSafeTimeString(entry.createdAt)) invalidSyncData(`${spanPath}.createdAt`, '必须为合法时间');
+      if (entry.deletedAt !== null && entry.deletedAt !== undefined && !isSafeTimeString(entry.deletedAt)) {
+        invalidSyncData(`${spanPath}.deletedAt`, '必须为 null 或合法的时间字符串');
+      }
+    });
+  }
 }
 
 function validateMovement(value: unknown, index: number): void {
@@ -500,6 +514,20 @@ export function validateSyncData(value: unknown): asserts value is SyncData {
     for (const id of d.suppressedMovementIds) {
       if (typeof id !== 'string' || !id || id.length > MAX_ID_LENGTH) {
         invalidSyncData('suppressedMovementIds', '包含无效的流水 ID');
+      }
+    }
+  }
+  for (const [field, label] of [
+    ['suppressedItemIds', '物料'],
+    ['suppressedOperationIds', '单据'],
+    ['sourceKeySuppressedMovementIds', '源包装去重流水']
+  ] as const) {
+    const ids = d[field];
+    if (ids === undefined) continue;
+    if (!Array.isArray(ids)) invalidSyncData(field, `必须为${label} ID 数组`);
+    for (const id of ids) {
+      if (typeof id !== 'string' || !id || id.length > MAX_ID_LENGTH) {
+        invalidSyncData(field, `包含无效的${label} ID`);
       }
     }
   }

@@ -104,8 +104,9 @@ describe('GitHub App 访问令牌自动续期', () => {
     const config = makeConfig({ tokenExpiresAt: NOW, oauthClientId: undefined });
     const result = await refreshOAuthTokenIfNeeded(config, { refresh, save, now: () => NOW });
     expect(refresh).toHaveBeenCalledWith('github', 'ghr-refresh-old', undefined);
-    expect(result.config.refreshToken).toBeUndefined();
-    expect(result.config.refreshTokenExpiresAt).toBeUndefined();
+    // 上游未轮换 refreshToken 时保留旧值与其到期时间，避免续期后丢失后续刷新能力。
+    expect(result.config.refreshToken).toBe('ghr-refresh-old');
+    expect(result.config.refreshTokenExpiresAt).toBe(config.refreshTokenExpiresAt);
     expect(result.config.tokenExpiresAt).toBe(NOW + 28_800_000);
     expect(save).toHaveBeenCalledWith(result.config);
   });
@@ -126,5 +127,88 @@ describe('GitHub App 访问令牌自动续期', () => {
     await expect(refreshOAuthTokenIfNeeded(config, { refresh, save, now: () => NOW })).rejects.toThrow(/重新授权登录/);
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(save).not.toHaveBeenCalled();
+  });
+
+  it('保存回调返回 false 时抛错，不使用未落盘的新令牌', async () => {
+    const refresh = vi.fn().mockResolvedValue({ token: 'ghu-access-new', refreshToken: 'ghr-refresh-new', expiresIn: 28_800 });
+    const save = vi.fn().mockResolvedValue(false);
+    const config = makeConfig({ tokenExpiresAt: NOW - 1 });
+    await expect(refreshOAuthTokenIfNeeded(config, { refresh, save, now: () => NOW })).rejects.toThrow(/未保存/);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it('并发续期在锁内重读最新配置，只刷新一次且第二个调用复用已保存令牌', async () => {
+    let stored = makeConfig({ tokenExpiresAt: NOW - 1, refreshToken: 'ghr-refresh-one' });
+    const refresh = vi.fn().mockResolvedValue({
+      token: 'ghu-access-two',
+      refreshToken: 'ghr-refresh-two',
+      expiresIn: 28_800,
+      refreshTokenExpiresIn: 15_811_200
+    });
+    const save = vi.fn().mockImplementation(async (next: SyncConfig) => {
+      stored = next;
+    });
+    const initial = stored;
+    const [first, second] = await Promise.all([
+      refreshOAuthTokenIfNeeded(initial, { refresh, save, loadConfig: async () => stored, now: () => NOW }),
+      refreshOAuthTokenIfNeeded(initial, { refresh, save, loadConfig: async () => stored, now: () => NOW })
+    ]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(first.refreshed).toBe(true);
+    expect(second.refreshed).toBe(true);
+    expect(second.config.token).toBe('ghu-access-two');
+    expect(second.config.refreshToken).toBe('ghr-refresh-two');
+  });
+
+  it('锁内重读发现令牌已由其他标签更新或绑定已变化时，不重复刷新也不写旧配置', async () => {
+    const initial = makeConfig({ tokenExpiresAt: NOW - 1 });
+    const refresh = vi.fn();
+    const save = vi.fn();
+    const updated = {
+      ...initial,
+      token: 'ghu-access-other-tab',
+      refreshToken: 'ghr-refresh-other-tab',
+      tokenExpiresAt: NOW + 28_800_000
+    };
+    const reused = await refreshOAuthTokenIfNeeded(initial, {
+      refresh,
+      save,
+      loadConfig: async () => updated,
+      now: () => NOW
+    });
+    expect(refresh).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(reused).toEqual({ config: updated, refreshed: true });
+
+    await expect(
+      refreshOAuthTokenIfNeeded(initial, {
+        refresh,
+        save,
+        loadConfig: async () => ({ ...updated, token: 'ghu-access-new-session', createdAt: '2027-01-01T00:00:00.000Z' }),
+        now: () => NOW
+      })
+    ).rejects.toThrow(/绑定|连接已变更/);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('无 loadConfig 的并发调用共享同一次刷新请求', async () => {
+    let resolveGrant: ((grant: { token: string; refreshToken: string; expiresIn: number }) => void) | undefined;
+    const refresh = vi.fn().mockImplementation(
+      () => new Promise((resolve) => { resolveGrant = resolve; })
+    );
+    const save = vi.fn().mockResolvedValue(undefined);
+    const config = makeConfig({ tokenExpiresAt: NOW - 1, refreshTokenExpiresAt: NOW + 1_000_000 });
+    const first = refreshOAuthTokenIfNeeded(config, { refresh, save, now: () => NOW });
+    const second = refreshOAuthTokenIfNeeded(config, { refresh, save, now: () => NOW });
+    await vi.waitFor(() => expect(resolveGrant).toBeTypeOf('function'));
+    resolveGrant?.({ token: 'ghu-access-shared', refreshToken: 'ghr-refresh-shared', expiresIn: 28_800 });
+    const [a, b] = await Promise.all([first, second]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(a.config.token).toBe('ghu-access-shared');
+    expect(b.config.token).toBe('ghu-access-shared');
   });
 });

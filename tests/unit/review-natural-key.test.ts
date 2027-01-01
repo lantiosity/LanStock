@@ -6,6 +6,8 @@ import { roundCost } from '@/lib/normalize';
 import { createDb, type LanStockDB } from '@/db/db';
 import { createRepository, type InventoryRepository } from '@/db/repository';
 import { AsyncMutex } from '@/lib/lock';
+import { normalizeBackupData } from '@/db/repository/backup';
+import { validateSyncData } from '@/lib/sync/crypto';
 
 /* ------------------------------ 测试夹具 ------------------------------ */
 
@@ -614,5 +616,60 @@ describe('真实仓储：两台设备离线各自入库同自然键物料后合�
     expect(merged.items.some((i) => i.id === a4.results[0].item.id)).toBe(true);
     expect(merged.movements.filter((m) => m.itemId === survivingReal)).toHaveLength(2);
     expect(merged.movements.every((m) => merged.items.some((i) => i.id === m.itemId))).toBe(true);
+  });
+
+  it('归档重建的生存区间不满足传递性时，A/C 归并、B 独立保留', () => {
+    // A 生存 [T1,T2]，C 生存 [T1,T5] 重叠；B 在 T3 重建（生存 [T3,∞)）。
+    // A 与 B 不重叠，因此不能因 A-C、C-B 相连就把 A/B 合并成同一条。
+    const archivedA = makeItem({
+      id: 'item-a',
+      createdAt: T(1),
+      updatedAt: T(2),
+      deletedAt: T(2),
+      lww: '0000000000001:000000:dev-a'
+    });
+    const rebuiltB = makeItem({
+      id: 'item-b',
+      createdAt: T(3),
+      updatedAt: T(3),
+      deletedAt: null,
+      lww: '0000000000003:000000:dev-b'
+    });
+    const archivedC = makeItem({
+      id: 'item-c',
+      createdAt: T(1),
+      updatedAt: T(5),
+      deletedAt: T(5),
+      lww: '0000000000009:000000:dev-c'
+    });
+    const left = syncData({ items: [archivedA, archivedC] });
+    const right = syncData({ items: [rebuiltB] });
+    const merged = mergeSyncData(left, right).merged;
+    expect(merged.items).toHaveLength(2);
+    const active = merged.items.find((row) => row.id === 'item-b');
+    expect(active).toMatchObject({ deletedAt: null, createdAt: T(3), updatedAt: T(3) });
+    const archived = merged.items.find((row) => row.id === 'item-c');
+    expect(archived).toMatchObject({ deletedAt: T(5), createdAt: T(1) });
+    expect(merged.items.some((row) => row.id === 'item-a')).toBe(false);
+    expect(isActiveItem(active!)).toBe(true);
+    expect(isActiveItem(archived!)).toBe(false);
+    expect(archived!.naturalKeyHistory).toEqual([
+      { id: 'item-a', createdAt: T(1), deletedAt: T(2) },
+      { id: 'item-c', createdAt: T(1), deletedAt: T(5) }
+    ]);
+    expect(() => validateSyncData(merged)).not.toThrow();
+    const restored = normalizeBackupData({
+      items: merged.items,
+      movements: merged.movements,
+      operations: merged.operations
+    });
+    expect(restored.items.find((row) => row.id === 'item-c')?.naturalKeyHistory).toEqual(
+      archived!.naturalKeyHistory
+    );
+
+    // 交换合并方向结果一致；再次合并仍保持两条。
+    const reversed = mergeSyncData(right, left).merged;
+    expect(reversed.items).toEqual(merged.items);
+    expect(mergeSyncData(merged, merged).merged.items).toEqual(merged.items);
   });
 });

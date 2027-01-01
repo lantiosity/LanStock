@@ -9,6 +9,7 @@ import type {
   SyncLogEntry
 } from '@/types';
 import { computeDataSignature } from '@/lib/sync/signature';
+import { shortHash } from '@/lib/utils';
 
 /** 简单的异步互斥队列：保证所有库存写操作与同步合并顺序执行。 */
 export class AsyncMutex {
@@ -187,13 +188,15 @@ export type AppDataSignatureInput = {
   serverStorage: ServerStorageConfig | null;
 };
 
-function textLength(value: unknown): number {
-  return typeof value === 'string' ? value.length : 0;
+/** 秘密值的不可逆指纹：长度 + 两段独立 FNV，避免相同长度的新令牌被误判为“数据未变化”。 */
+function secretFingerprint(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) return '0';
+  return `${value.length}:${shortHash(value)}:${shortHash(`lanstock-secret-v2|${value}`)}`;
 }
 
 /**
  * 标签页刷新判定用的应用数据签名：库存/流水/单据/设备沿用 computeDataSignature，
- * 再叠加设置与同步状态（不含任何令牌或口令原文，仅包含其长度）。
+ * 再叠加设置与同步状态（不含令牌、刷新令牌或口令原文，只记录其不可逆指纹）。
  */
 export function computeAppDataSignature(data: AppDataSignatureInput): string {
   const inventory = computeDataSignature(data.items, data.movements, data.operations, data.devices);
@@ -212,6 +215,8 @@ export function computeAppDataSignature(data: AppDataSignatureInput): string {
   const syncPart = sync
     ? [
         sync.provider,
+        sync.repoId ?? '',
+        sync.oauthClientId ?? '',
         sync.owner,
         sync.repo,
         sync.branch,
@@ -225,9 +230,11 @@ export function computeAppDataSignature(data: AppDataSignatureInput): string {
         sync.lastError,
         sync.lastRemoteVersion ?? '',
         sync.lastRemoteRevision ?? '',
-        String(textLength(sync.token)),
-        String(textLength(sync.passphrase)),
-        String(textLength(sync.refreshToken))
+        secretFingerprint(sync.token),
+        secretFingerprint(sync.passphrase),
+        secretFingerprint(sync.refreshToken),
+        sync.tokenExpiresAt === undefined ? '' : String(sync.tokenExpiresAt),
+        sync.refreshTokenExpiresAt === undefined ? '' : String(sync.refreshTokenExpiresAt)
       ].join('|')
     : '';
   const storage = data.serverStorage;
@@ -240,7 +247,7 @@ export function computeAppDataSignature(data: AppDataSignatureInput): string {
         storage.lastStatus,
         storage.lastError,
         storage.lastRevision ?? '',
-        String(textLength(storage.token))
+        secretFingerprint(storage.token)
       ].join('|')
     : '';
   const latestLog = data.syncLogs[0];

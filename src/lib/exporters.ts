@@ -195,15 +195,15 @@ export async function exportInventory(items: Item[], format: InventoryExportForm
   const records = toInventoryExportRecords(items);
   const stamp = timestampForFile();
   if (format === 'csv') {
-    downloadBlob(buildCsvBlob(INVENTORY_EXPORT_COLUMNS, records), `${baseName}-${stamp}.csv`);
+    await downloadBlob(buildCsvBlob(INVENTORY_EXPORT_COLUMNS, records), `${baseName}-${stamp}.csv`);
     return;
   }
   if (format === 'json') {
-    downloadBlob(new Blob([inventoryJsonPayload(items)], { type: 'application/json;charset=utf-8' }), `${baseName}-${stamp}.json`);
+    await downloadBlob(new Blob([inventoryJsonPayload(items)], { type: 'application/json;charset=utf-8' }), `${baseName}-${stamp}.json`);
     return;
   }
   const blob = await buildWorkbookBlob([{ name: '库存清单', columns: INVENTORY_EXPORT_COLUMNS, rows: records }]);
-  downloadBlob(blob, `${baseName}-${stamp}.xlsx`);
+  await downloadBlob(blob, `${baseName}-${stamp}.xlsx`);
 }
 
 /* ------------------------------ 流水导出 ------------------------------ */
@@ -316,11 +316,11 @@ export function buildActivityExportRows(
 export async function exportActivity(format: 'csv' | 'xlsx', rows: ActivityExportRecord[]): Promise<void> {
   const stamp = timestampForFile();
   if (format === 'csv') {
-    downloadBlob(buildCsvBlob(ACTIVITY_COLUMNS, rows), `lanstock-activity-${stamp}.csv`);
+    await downloadBlob(buildCsvBlob(ACTIVITY_COLUMNS, rows), `lanstock-activity-${stamp}.csv`);
     return;
   }
   const blob = await buildWorkbookBlob([{ name: '出入库流水', columns: ACTIVITY_COLUMNS, rows }]);
-  downloadBlob(blob, `lanstock-activity-${stamp}.xlsx`);
+  await downloadBlob(blob, `lanstock-activity-${stamp}.xlsx`);
 }
 
 /* ------------------------------ 模板与模板下载 ------------------------------ */
@@ -337,7 +337,7 @@ const TEMPLATE_HEADERS: Record<TemplateKind, string[]> = {
   'bulk-outbound': ['立创编号', '型号', '出库数量', '备注']
 };
 
-export function downloadTemplateCsv(kind: TemplateKind): void {
+export async function downloadTemplateCsv(kind: TemplateKind): Promise<void> {
   let rows: Array<Array<string | number>>;
   if (kind === 'inventory') {
     rows = [
@@ -357,7 +357,7 @@ export function downloadTemplateCsv(kind: TemplateKind): void {
     rows = [['', 'SAMPLE-RES-10K', 10, '示例：填写库内已有物料的立创编号或型号']];
   }
   const csv = '\uFEFF' + Papa.unparse({ fields: TEMPLATE_HEADERS[kind], data: rows }, { newline: '\r\n' });
-  downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `lanstock-${kind}-template.csv`);
+  await downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `lanstock-${kind}-template.csv`);
 }
 
 /* ------------------------------ 完整本地备份 ------------------------------ */
@@ -373,6 +373,9 @@ export type LocalBackupPayload = {
     operations: Operation[];
     itemAliases?: Record<string, string>;
     suppressedMovementIds?: string[];
+    suppressedItemIds?: string[];
+    suppressedOperationIds?: string[];
+    sourceKeySuppressedMovementIds?: string[];
     historyCompaction?: HistoryCompaction;
   };
 };
@@ -394,13 +397,16 @@ export function buildLocalBackupPayload(
       operations: snapshot.operations,
       itemAliases: snapshot.itemAliases ?? {},
       suppressedMovementIds: snapshot.suppressedMovementIds ?? [],
+      suppressedItemIds: snapshot.suppressedItemIds ?? [],
+      suppressedOperationIds: snapshot.suppressedOperationIds ?? [],
+      sourceKeySuppressedMovementIds: snapshot.sourceKeySuppressedMovementIds ?? [],
       ...(snapshot.historyCompaction ? { historyCompaction: snapshot.historyCompaction } : {})
     }
   };
 }
 
-export function downloadJsonFile(data: unknown, filename: string): void {
-  downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' }), filename);
+export async function downloadJsonFile(data: unknown, filename: string): Promise<void> {
+  await downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' }), filename);
 }
 
 export function backupFileName(): string {

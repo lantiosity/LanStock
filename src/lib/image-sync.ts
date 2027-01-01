@@ -299,7 +299,7 @@ export type ImageSyncOAuthDeps = {
     expiresIn?: number;
     refreshTokenExpiresIn?: number;
   }>;
-  save: (config: SyncConfig) => Promise<void>;
+  save: (config: SyncConfig) => Promise<void | boolean>;
   now?: () => number;
 };
 
@@ -342,6 +342,7 @@ export async function prepareImageSyncGitConfig(
     const result = await refreshOAuthTokenIfNeeded(config, {
       refresh: deps.refresh,
       save: deps.save,
+      loadConfig: deps.loadConfig,
       now: deps.now
     });
     return { config: result.config, refreshed: result.refreshed, authUnavailable: false };

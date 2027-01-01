@@ -514,6 +514,60 @@ describe('合并算法', () => {
     expect(again.merged.movements.filter((m) => m.id.startsWith('syncfix-mv-'))).toHaveLength(1);
     expect(replayStockCost(ab.merged.movements).stock).toBe(0);
   });
+
+  it('syncfix 校正按最新并集重算：后续入库补足负库存后校正消失，三端合并满足结合律', () => {
+    const mkOut = (): SyncData => ({
+      ...emptySyncData('2026-01-04T00:00:00.000Z'),
+      items: [itemBase({ id: 'i1', unitCost: 10 })],
+      movements: [
+        movementBase({ id: 'mv-out', itemId: 'i1', delta: -5, operationId: 'op-out', type: 'out', unitCost: 10 })
+      ],
+      operations: [
+        { id: 'op-out', kind: 'outbound', method: 'quick', title: '出库', ref: '', project: '', actor: '我', note: '', createdAt: '2026-01-01T01:00:00.000Z' }
+      ]
+    });
+    const empty = emptySyncData('2026-01-04T00:00:00.000Z');
+    const mkIn = (): SyncData => ({
+      ...emptySyncData('2026-01-04T00:00:00.000Z'),
+      items: [itemBase({ id: 'i1', unitCost: 10 })],
+      movements: [
+        movementBase({ id: 'mv-in', itemId: 'i1', delta: 10, operationId: 'op-in', unitCost: 10 })
+      ],
+      operations: [
+        { id: 'op-in', kind: 'inbound', method: 'manual', title: '入库', ref: '', project: '', actor: '我', note: '', createdAt: '2026-01-01T00:00:00.000Z' }
+      ]
+    });
+    const out = mkOut();
+    const inbound = mkIn();
+    const corrected = mergeSyncData(out, empty);
+    expect(corrected.stats.corrections).toBe(1);
+    expect(corrected.merged.items.find((item) => item.id === 'i1')?.stock).toBe(0);
+    expect(corrected.merged.movements.filter((m) => m.id.startsWith('syncfix-mv-'))).toHaveLength(1);
+
+    // 另一台设备随后同步到 +10 的真实入库：旧校正必须先移除，否则最终库存会多出 5。
+    const settled = mergeSyncData(corrected.merged, inbound);
+    expect(settled.stats.corrections).toBe(0);
+    expect(settled.merged.items.find((item) => item.id === 'i1')?.stock).toBe(5);
+    expect(settled.merged.movements.some((m) => m.id.startsWith('syncfix-'))).toBe(false);
+    expect(settled.merged.operations.some((o) => o.id.startsWith('syncfix-'))).toBe(false);
+
+    // 旧设备仍携带已含校正的快照或只携带原出库快照，反复合并都不会复活旧校正。
+    const withStaleFix = mergeSyncData(settled.merged, corrected.merged);
+    const withOriginalOut = mergeSyncData(settled.merged, out);
+    for (const result of [withStaleFix, withOriginalOut]) {
+      expect(result.merged.items.find((item) => item.id === 'i1')?.stock).toBe(5);
+      expect(result.merged.movements.some((m) => m.id.startsWith('syncfix-'))).toBe(false);
+    }
+
+    // (out ⊕ empty) ⊕ inbound 与 out ⊕ (empty ⊕ inbound) 的账务内容一致。
+    const left = mergeSyncData(mergeSyncData(out, empty).merged, inbound).merged;
+    const right = mergeSyncData(out, mergeSyncData(empty, inbound).merged).merged;
+    for (const merged of [left, right]) {
+      expect(merged.movements.map((m) => m.id).sort()).toEqual(['mv-in', 'mv-out']);
+      expect(merged.operations.map((o) => o.id).sort()).toEqual(['op-in', 'op-out']);
+      expect(merged.items.find((item) => item.id === 'i1')?.stock).toBe(5);
+    }
+  });
 });
 
 describe('同步引擎（模拟 Git 远端）', () => {
@@ -723,5 +777,73 @@ describe('同步引擎（模拟 Git 远端）', () => {
     // 界面基线必须是已上传快照的签名，而不是刷新后的最新本地签名
     expect(result.uploadedSignature).toBe(uploadedSig);
     expect(result.uploadedSignature).not.toBe(localSig);
+  });
+
+  it('推送失败不把合并生成的 syncfix 校正写入本地；之后成功同步才落盘', async () => {
+    const git = new FakeGit();
+    const a = await makeRepo();
+    const b = await makeRepo();
+    await a.inbound([{ lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 10, unitCost: 10, location: 'A-01' }], { method: 'manual', actor: 'A' });
+    await syncRepo(a, git, { encryption: false, passphrase: '' });
+    await syncRepo(b, git, { encryption: false, passphrase: '' });
+    const aItem = (await a.loadAll()).items[0];
+    const bItem = (await b.loadAll()).items[0];
+    await a.outbound([{ id: 'a', preferredItemId: aItem.id, qty: 8 }], { method: 'quick', actor: 'A' });
+    await syncRepo(a, git, { encryption: false, passphrase: '' });
+    await b.outbound([{ id: 'b', preferredItemId: bItem.id, qty: 8 }], { method: 'quick', actor: 'B' });
+
+    git.beforePut = () => { throw new Error('模拟网络中断'); };
+    await expect(syncRepo(b, git, { encryption: false, passphrase: '' })).rejects.toThrow('模拟网络中断');
+    const failed = await b.loadSyncData();
+    expect(failed.items[0].stock).toBe(2);
+    expect(failed.movements.some((m) => m.id.startsWith('syncfix-'))).toBe(false);
+    expect(failed.operations.some((o) => o.id.startsWith('syncfix-'))).toBe(false);
+
+    git.beforePut = undefined;
+    const retried = await syncRepo(b, git, { encryption: false, passphrase: '' });
+    expect(retried.pushed).toBe(true);
+    const synced = await b.loadSyncData();
+    expect(synced.items[0].stock).toBe(0);
+    expect(synced.movements.filter((m) => m.id.startsWith('syncfix-mv-'))).toHaveLength(1);
+  });
+
+  it('409 重试先不落盘旧合并结果；重读后真实入库已补足余额，校正不会成为幽灵库存', async () => {
+    const git = new FakeGit();
+    const a = await makeRepo();
+    const b = await makeRepo();
+    const c = await makeRepo();
+    await a.inbound([{ lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 10, unitCost: 10, location: 'A-01' }], { method: 'manual', actor: 'A' });
+    await syncRepo(a, git, { encryption: false, passphrase: '' });
+    await syncRepo(b, git, { encryption: false, passphrase: '' });
+    await syncRepo(c, git, { encryption: false, passphrase: '' });
+    const aItem = (await a.loadAll()).items[0];
+    const bItem = (await b.loadAll()).items[0];
+    await a.outbound([{ id: 'a', preferredItemId: aItem.id, qty: 8 }], { method: 'quick', actor: 'A' });
+    await syncRepo(a, git, { encryption: false, passphrase: '' });
+    // C 拿到 stock=2 的远端后离线入库 10；B 同时离线出库 8。
+    await syncRepo(c, git, { encryption: false, passphrase: '' });
+    await c.inbound([{ lcscCode: 'C8734', mpn: 'STM32F103C8T6', qty: 10, unitCost: 10, location: 'A-01' }], { method: 'manual', actor: 'C' });
+    await b.outbound([{ id: 'b', preferredItemId: bItem.id, qty: 8 }], { method: 'quick', actor: 'B' });
+
+    let injected = false;
+    git.putCalls = 0;
+    git.getCalls = 0;
+    git.beforePut = async () => {
+      if (injected) return;
+      injected = true;
+      await syncRepo(c, git, { encryption: false, passphrase: '' });
+    };
+    const result = await syncRepo(b, git, { encryption: false, passphrase: '' });
+    expect(injected).toBe(true);
+    expect(git.putCalls).toBe(3); // B 的冲突提交 + C 的插入提交 + B 的重试提交
+    expect(result.pushed).toBe(true);
+    const local = await b.loadSyncData();
+    // 并集：原始入库 10 - A 出库 8 - B 出库 8 + C 入库 10 = 4；中间态的 +6 校正不得落盘。
+    expect(local.items[0].stock).toBe(4);
+    expect(local.movements.some((m) => m.id.startsWith('syncfix-'))).toBe(false);
+    expect(local.operations.some((o) => o.id.startsWith('syncfix-'))).toBe(false);
+    const remote = parseSyncEnvelope(git.content);
+    if (remote.encrypted) throw new Error('预期明文信封');
+    expect(remote.data.items[0].stock).toBe(4);
   });
 });

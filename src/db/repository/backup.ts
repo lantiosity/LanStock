@@ -88,6 +88,31 @@ function normalizeBackupItem(raw: unknown, index: number): Item {
     backupError(`${where}的 iconMode 无效`);
   }
   const isDemo = raw.isDemo === undefined ? false : backupBoolean(raw.isDemo, `${where}的 isDemo`);
+  let naturalKeyHistory: Item['naturalKeyHistory'];
+  if (raw.naturalKeyHistory !== undefined && raw.naturalKeyHistory !== null) {
+    if (!Array.isArray(raw.naturalKeyHistory) || raw.naturalKeyHistory.length > 256) {
+      backupError(`${where}的 naturalKeyHistory 必须为不超过 256 项的数组`);
+    }
+    const seen = new Set<string>();
+    const spans: NonNullable<Item['naturalKeyHistory']> = [];
+    raw.naturalKeyHistory.forEach((entry, spanIndex) => {
+      if (!isPlainRecord(entry)) backupError(`${where}的 naturalKeyHistory[${spanIndex}] 不是有效对象`);
+      const id = backupText(entry.id, `${where}的 naturalKeyHistory[${spanIndex}].id`, {
+        required: true,
+        max: 200
+      });
+      const spanCreatedAt = backupTime(entry.createdAt, `${where}的 naturalKeyHistory[${spanIndex}].createdAt`);
+      const spanDeletedAt = backupOptionalTime(
+        entry.deletedAt,
+        `${where}的 naturalKeyHistory[${spanIndex}].deletedAt`
+      );
+      const key = `${id}\u0000${spanCreatedAt}\u0000${spanDeletedAt ?? ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      spans.push({ id, createdAt: spanCreatedAt, deletedAt: spanDeletedAt });
+    });
+    if (spans.length > 0) naturalKeyHistory = spans;
+  }
   const datasheetUrl = safeUrl(backupText(raw.datasheetUrl, `${where}的 datasheetUrl`, { max: 1200 }));
   const productUrl = safeUrl(backupText(raw.productUrl, `${where}的 productUrl`, { max: 1200 }));
   const imageUrl = safeUrl(backupText(raw.imageUrl, `${where}的 imageUrl`, { max: 1200 }));
@@ -119,7 +144,8 @@ function normalizeBackupItem(raw: unknown, index: number): Item {
     deletedAt,
     lww,
     ...(raw.iconMode === 'auto' || raw.iconMode === 'builtin' ? { iconMode: raw.iconMode } : {}),
-    ...(isDemo ? { isDemo: true } : {})
+    ...(isDemo ? { isDemo: true } : {}),
+    ...(naturalKeyHistory ? { naturalKeyHistory } : {})
   };
 }
 
@@ -241,6 +267,9 @@ export function normalizeBackupData(backup: unknown): {
   operations: Operation[];
   itemAliases: ItemAliasMap;
   suppressedMovementIds: string[];
+  suppressedItemIds: string[];
+  suppressedOperationIds: string[];
+  sourceKeySuppressedMovementIds: string[];
   historyCompaction?: HistoryCompaction;
 } {
   if (!isPlainRecord(backup)) backupError('备份数据不是有效对象');
@@ -325,6 +354,33 @@ export function normalizeBackupData(backup: unknown): {
       }
     }
   }
+  const normalizeSuppressedIds = (raw: unknown, field: string, label: string): string[] => {
+    const ids: string[] = [];
+    if (raw === undefined || raw === null) return ids;
+    if (!Array.isArray(raw)) backupError(`${field} 必须为数组`);
+    const seen = new Set<string>();
+    for (const rawId of raw) {
+      if (typeof rawId !== 'string' || !rawId || rawId.length > 200) {
+        backupError(`${field} 包含无效的${label} ID`);
+      }
+      if (!seen.has(rawId)) {
+        seen.add(rawId);
+        ids.push(rawId);
+      }
+    }
+    return ids;
+  };
+  const suppressedItemIds = normalizeSuppressedIds(backup.suppressedItemIds, 'suppressedItemIds', '物料');
+  const suppressedOperationIds = normalizeSuppressedIds(
+    backup.suppressedOperationIds,
+    'suppressedOperationIds',
+    '单据'
+  );
+  const sourceKeySuppressedMovementIds = normalizeSuppressedIds(
+    backup.sourceKeySuppressedMovementIds,
+    'sourceKeySuppressedMovementIds',
+    'sourceKey 去重流水'
+  );
   let historyCompaction: HistoryCompaction | undefined;
   if (backup.historyCompaction !== undefined && backup.historyCompaction !== null) {
     const raw = backup.historyCompaction;
@@ -386,5 +442,15 @@ export function normalizeBackupData(backup: unknown): {
       lineage
     };
   }
-  return { items, movements, operations, itemAliases, suppressedMovementIds, historyCompaction };
+  return {
+    items,
+    movements,
+    operations,
+    itemAliases,
+    suppressedMovementIds,
+    suppressedItemIds,
+    suppressedOperationIds,
+    sourceKeySuppressedMovementIds,
+    historyCompaction
+  };
 }

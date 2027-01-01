@@ -61,6 +61,15 @@ export async function undoOperation(core: RepositoryCore, operationId: string, o
       const { iso: nowIso } = parseIsoOrNow(opts.createdAt);
       const actor = clampText(opts.actor, 30) || '我';
       const reverseMovements: Movement[] = [];
+      // 盘点/成本调整必须按完整历史重放校验，不能先用单条 delta 做提前余额判断：
+      // 例如 10→20→5 的两次盘点，撤销第一次时局部 5-10=-5，但真实重放结果仍为 5。
+      const needsHistoryReplay = origMovements.some(
+        (m) =>
+          m.delta === 0 ||
+          typeof m.stockTarget === 'number' ||
+          m.source === 'count' ||
+          (m.source === 'import' && /盘点/.test(m.note))
+      );
 
       const reversalIdFor = (movementId: string): string =>
         deterministicReversalMovementId(original.id, movementId);
@@ -97,13 +106,19 @@ export async function undoOperation(core: RepositoryCore, operationId: string, o
           continue;
         }
         const revDelta = -m.delta;
-        if (current.stock + revDelta < 0) {
+        if (!needsHistoryReplay && current.stock + revDelta < 0) {
           throw new Error(
             `无法撤销：“${itemLabel(current)}”剩余库存不足（需扣回 ${-revDelta}，当前仅 ${current.stock}）。请先处理已消耗的库存或调整后再试`
           );
         }
-        const sc = applyStockCost(current.stock, current.unitCost, revDelta, m.unitCost);
-        const updated: Item = { ...current, stock: sc.stock, unitCost: sc.unitCost };
+        // 盘点/成本重放类单据的真实余额由下方完整重放决定，这里不能再用 applyStockCost
+        // 对单条流水做局部扣减（否则 10→20→5 后撤销第一次盘点会被中间态 5-10 误拦截）。
+        const updated: Item = needsHistoryReplay
+          ? { ...current, stock: Math.max(0, current.stock + revDelta) }
+          : (() => {
+              const sc = applyStockCost(current.stock, current.unitCost, revDelta, m.unitCost);
+              return { ...current, stock: sc.stock, unitCost: sc.unitCost };
+            })();
         working.set(m.itemId, updated);
         reverseMovements.push({
           id: reversalIdFor(m.id),
@@ -127,13 +142,6 @@ export async function undoOperation(core: RepositoryCore, operationId: string, o
 
       // 盘点与成本补价的冲正不是简单的数量/成本加减：重放时需把原流水与冲正成对移出历史，
       // 才能让盘点恢复上一张有效盘点、补价撤销移除其对后续采购成本基础的影响。
-      const needsHistoryReplay = origMovements.some(
-        (m) =>
-          m.delta === 0 ||
-          typeof m.stockTarget === 'number' ||
-          m.source === 'count' ||
-          (m.source === 'import' && /盘点/.test(m.note))
-      );
       if (needsHistoryReplay) {
         const touchedIds = new Set(reverseMovements.map((m) => m.itemId));
         for (const itemId of touchedIds) {
@@ -144,7 +152,7 @@ export async function undoOperation(core: RepositoryCore, operationId: string, o
           if (!current) continue;
           if (replay.stock < 0) {
             throw new Error(
-              `无法撤销：“${itemLabel(current)}”在重放历史后将剩余 ${replay.stock} 件库存（不能为负）。请先处理后续出库或调整后再试`
+              `无法撤销：“${itemLabel(current)}”在重放历史后库存不足，将剩余 ${replay.stock} 件库存（不能为负）。请先处理后续出库或调整后再试`
             );
           }
           working.set(itemId, { ...current, stock: replay.stock, unitCost: replay.unitCost });

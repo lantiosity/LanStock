@@ -73,13 +73,16 @@ export async function compactHistory(
       core.db.devices,
       core.db.meta,
       async () => {
-        const [items, movements, operations, devices, aliasRow, suppressedRow, compactionRow] = await Promise.all([
+        const [items, movements, operations, devices, aliasRow, suppressedRow, suppressedItemRow, suppressedOperationRow, sourceKeyRow, compactionRow] = await Promise.all([
           core.db.items.toArray(),
           core.db.movements.toArray(),
           core.db.operations.toArray(),
           core.db.devices.toArray(),
           core.db.meta.get(STORAGE_KEYS.itemAliases),
           core.db.meta.get(STORAGE_KEYS.suppressedMovementIds),
+          core.db.meta.get(STORAGE_KEYS.suppressedItemIds),
+          core.db.meta.get(STORAGE_KEYS.suppressedOperationIds),
+          core.db.meta.get(STORAGE_KEYS.sourceKeySuppressedMovementIds),
           core.db.meta.get(STORAGE_KEYS.historyCompaction)
         ]);
         const now = options.now ?? new Date();
@@ -99,6 +102,15 @@ export async function compactHistory(
           devices: devices as SyncData['devices'],
           itemAliases: normalizeAliasMap(aliasRow?.value),
           suppressedMovementIds,
+          suppressedItemIds: Array.isArray(suppressedItemRow?.value)
+            ? (suppressedItemRow.value as string[])
+            : [],
+          suppressedOperationIds: Array.isArray(suppressedOperationRow?.value)
+            ? (suppressedOperationRow.value as string[])
+            : [],
+          sourceKeySuppressedMovementIds: Array.isArray(sourceKeyRow?.value)
+            ? (sourceKeyRow.value as string[])
+            : [],
           historyCompaction: parseHistoryCompaction(compactionRow?.value)
         };
         const plan = planHistoryCompaction(snapshot, {

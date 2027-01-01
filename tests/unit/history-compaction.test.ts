@@ -378,6 +378,123 @@ describe('历史流水压缩（期初结转）规划', () => {
       planHistoryCompaction(first.data, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-2' })
     ).toThrow(/必须晚于上次结转时间/);
   });
+
+  it('期初结转标识使用 64 位确定性哈希，并拒绝与已有流水/单据或重复输入冲突', () => {
+    const base = baseSyncData();
+    const plan = planHistoryCompaction(base, {
+      cutoffAt: CUTOFF,
+      now: NOW,
+      compactionId: 'compact-hash'
+    });
+    const openings = plan.data.movements.filter((movement) => movement.isOpening);
+    expect(plan.compaction.openingOperationId).toMatch(/^opening-op-[0-9a-f]{16}$/);
+    expect(openings).toHaveLength(2);
+    for (const movement of openings) {
+      expect(movement.id).toMatch(/^opening-mv-[0-9a-f]{16}$/);
+      expect(movement.operationId).toBe(plan.compaction.openingOperationId);
+    }
+    expect(new Set(openings.map((movement) => movement.id)).size).toBe(2);
+
+    // 期初流水 ID 与同一结转批次绑定的已有留存流水冲突时必须失败，不能静默覆盖。
+    const openingId = openings.find((movement) => movement.itemId === 'item-a')!.id;
+    const collisionMovement: SyncData = {
+      ...base,
+      movements: base.movements.map((movement) => (movement.id === 'm-a-late' ? { ...movement, id: openingId } : movement))
+    };
+    expect(() =>
+      planHistoryCompaction(collisionMovement, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-hash' })
+    ).toThrow(/期初结转流水标识冲突/);
+
+    const collisionOperation: SyncData = {
+      ...base,
+      operations: base.operations.map((operation) =>
+        operation.id === 'op-a-late' ? { ...operation, id: plan.compaction.openingOperationId } : operation
+      ),
+      movements: base.movements.map((movement) =>
+        movement.operationId === 'op-a-late' ? { ...movement, operationId: plan.compaction.openingOperationId } : movement
+      )
+    };
+    expect(() =>
+      planHistoryCompaction(collisionOperation, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-hash' })
+    ).toThrow(/期初结转单据标识冲突/);
+
+    const duplicateMovement: SyncData = {
+      ...base,
+      movements: [...base.movements, { ...base.movements[0] }]
+    };
+    expect(() =>
+      planHistoryCompaction(duplicateMovement, { cutoffAt: CUTOFF, now: NOW, compactionId: 'compact-duplicate' })
+    ).toThrow(/流水 ID 重复/);
+  });
+
+  it('结转前已被 sourceKey 去重的原入库单，在结转后被旧设备撤销时不会扣减期初库存', () => {
+    const stockItem = item('item-s', 'SHARED-PART', { stock: 10, unitCost: 10 });
+    const opA = op('op-scan-a', 'inbound', T(1), 'scan');
+    const opB = op('op-scan-b', 'inbound', T(1, 5), 'scan');
+    const mvA = mv('mv-scan-a', 'op-scan-a', 'item-s', 'in', 10, 10, T(1), {
+      source: 'scan',
+      sourceKey: 'pdi:PACK-1'
+    });
+    const mvB = mv('mv-scan-b', 'op-scan-b', 'item-s', 'in', 10, 10, T(1, 5), {
+      source: 'scan',
+      sourceKey: 'pdi:PACK-1'
+    });
+    const dataA: SyncData = {
+      schemaVersion: 1,
+      generatedAt: T(2),
+      items: [stockItem],
+      movements: [mvA],
+      operations: [opA],
+      devices: [],
+      itemAliases: {},
+      suppressedMovementIds: []
+    };
+    const dataB: SyncData = {
+      ...dataA,
+      movements: [mvB],
+      operations: [opB]
+    };
+    const deduped = mergeSyncData(dataA, dataB).merged;
+    expect(deduped.movements.map((movement) => movement.id)).toEqual(['mv-scan-b']);
+    expect(deduped.sourceKeySuppressedMovementIds).toEqual(['mv-scan-a']);
+    expect(deduped.suppressedMovementIds).toEqual(['mv-scan-a']);
+
+    const compacted = planHistoryCompaction(deduped, {
+      cutoffAt: T(5),
+      now: NOW,
+      compactionId: 'compact-source-key'
+    }).data;
+    expect(compacted.movements.filter((movement) => movement.isOpening)).toHaveLength(1);
+    expect(replayStockCost(compacted.movements).stock).toBe(10);
+    expect(compacted.sourceKeySuppressedMovementIds).toEqual(['mv-scan-a']);
+
+    const undoOp = op('op-undo-a', 'reversal', T(6), 'undo', { reversesOperationId: 'op-scan-a' });
+    const undoMv = mv('mv-undo-a', 'op-undo-a', 'item-s', 'out', -10, 10, T(6), {
+      source: 'system',
+      isReversal: true,
+      reversesOperationId: 'op-scan-a'
+    });
+    const oldDeviceUndo: SyncData = {
+      schemaVersion: 1,
+      generatedAt: T(7),
+      items: [stockItem],
+      movements: [mvA, undoMv],
+      operations: [opA, undoOp],
+      devices: []
+    };
+    const merged = mergeSyncData(compacted, oldDeviceUndo).merged;
+    expect(merged.movements.some((movement) => movement.isReversal || movement.id === 'mv-undo-a')).toBe(false);
+    expect(merged.items.find((row) => row.id === 'item-s')?.stock).toBe(10);
+    expect(replayStockCost(merged.movements).stock).toBe(10);
+    expect(merged.suppressedMovementIds).toEqual(expect.arrayContaining(['mv-scan-a', 'mv-undo-a']));
+    expect(merged.sourceKeySuppressedMovementIds).toEqual(['mv-scan-a']);
+    expect(() => validateSyncData(merged)).not.toThrow();
+
+    // 已清理的旧快照再次传来仍保持同样结果，不会重新引入冲正。
+    const again = mergeSyncData(merged, oldDeviceUndo).merged;
+    expect(again.items.find((row) => row.id === 'item-s')?.stock).toBe(10);
+    expect(again.movements.some((movement) => movement.isReversal || movement.id === 'mv-undo-a')).toBe(false);
+  });
 });
 
 /* ------------------------------ 仓储持久化 ------------------------------ */
