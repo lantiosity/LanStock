@@ -16,6 +16,7 @@ import type { SyncConfig } from '@/types';
 import { repo } from '@/db/repository';
 import { GIT_PROVIDERS } from '@/lib/sync/client';
 import { withSyncTargetBindingLock } from '@/lib/sync/engine';
+import { persistAutoSyncToggle } from '@/lib/sync/auto-sync';
 import { openExternalPage } from '@/lib/external-browser';
 import { useApp } from '@/context/AppContext';
 import { useSync } from '@/context/SyncContext';
@@ -90,8 +91,7 @@ export function ConnectedSync() {
   const handleToggleAuto = async (checked: boolean) => {
     setAutoBusy(true);
     try {
-      const next: SyncConfig = { ...config, autoSync: checked };
-      await repo.saveSyncConfig(next);
+      await persistAutoSyncToggle(repo, config, checked);
       await refresh();
       toast.info(checked ? '已开启自动同步' : '已暂停自动同步', checked ? '之后每次数据变更后会延迟几秒自动同步，启动应用时也会自动拉取。' : '仍可随时点击“立即同步”手动同步。');
       if (checked) {
