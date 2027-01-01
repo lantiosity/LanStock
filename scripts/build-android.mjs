@@ -107,10 +107,14 @@ export function run(command, commandArgs, options = {}) {
   if (result.status !== 0) throw new Error(`命令失败（${result.status}）：${command} ${printableArgs.join(' ')}`);
 }
 
-function runBatOrExe(command, commandArgs, options = {}) {
+export function runBatOrExe(command, commandArgs, options = {}) {
   if (process.platform === 'win32' && /\.(?:bat|cmd)$/i.test(command)) {
     const line = [command, ...commandArgs].map((part) => `"${part}"`).join(' ');
-    run('cmd.exe', ['/d', '/s', '/c', line], options);
+    // cmd /s /c 会剥掉最外层引号：需要额外包一层，并禁止 Node/libuv 再转义内部引号。
+    run('cmd.exe', ['/d', '/s', '/c', `"${line}"`], {
+      ...options,
+      windowsVerbatimArguments: true
+    });
   } else {
     run(command, commandArgs, options);
   }

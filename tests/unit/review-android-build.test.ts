@@ -44,6 +44,7 @@ interface BuildAndroidScript {
     env?: NodeJS.ProcessEnv;
   }): { command: string; args: string[]; options: { env: NodeJS.ProcessEnv } };
   run(command: string, commandArgs: string[], options?: CommandOptions): void;
+  runBatOrExe(command: string, commandArgs: string[], options?: CommandOptions): void;
 }
 
 interface E2eScript {
@@ -333,6 +334,26 @@ describe('run：命令日志与异常信息同样脱敏', () => {
     const combined = `${message}\n${logs.join('\n')}`;
     expect(combined).not.toContain('SPAWN_SECRET_STORE');
     expect(combined).not.toContain('SPAWN_SECRET_KEY');
+  });
+
+  it('runBatOrExe：Windows 下带空格路径的 .bat 及带空格参数可正确执行', async () => {
+    if (process.platform !== 'win32') return;
+    const dir = await makeTempDir('bat space');
+    const bat = await writeTempFile(
+      path.join(dir, '工具 目录'),
+      'echo-args.bat',
+      '@echo off\r\necho %* > "%~dp0args.txt"\r\n'
+    );
+    const { restore } = captureConsoleLog();
+    try {
+      buildAndroid.runBatOrExe(bat, ['verify', '--verbose', 'C:\\path with space\\app apk']);
+    } finally {
+      restore();
+    }
+    const output = await fsp.readFile(path.join(path.dirname(bat), 'args.txt'), 'utf8');
+    expect(output).toContain('verify');
+    expect(output).toContain('--verbose');
+    expect(output).toContain('C:\\path with space\\app apk');
   });
 });
 
