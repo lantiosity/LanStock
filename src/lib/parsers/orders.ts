@@ -272,8 +272,10 @@ export function parseOrderFreeform(text: string): ParsedOrder | null {
 
     const readQtyPatterns = [
       /(?:数量|购买数量|订购数量|发货数量|qty|quantity)\s*[:：=]?\s*(\d+)/i,
-      /[x×*]\s*(\d+)/i,
-      /(\d+)\s*(?:个|只|片|颗|pcs|PCS)\b/
+      // “x10 / ×10 / *10”必须作为独立乘数出现，不能截取 MAX485、HX711、7x7、2x20P 中的字母/数字。
+      /(?<![A-Za-z0-9])[x×*]\s*(\d+)(?![A-Za-z0-9])/i,
+      // 中文单位本身即可作为边界，不能使用 ASCII \b（汉字在 JS 中是非单词字符）。
+      /(\d+)\s*(?:(?:个|只|片|颗|套|件|卷|盘|支|枚|台|块|根|组)|pcs(?![A-Za-z0-9]))/i
     ];
     let qty: number | null = null;
     let qtyRaw = '';

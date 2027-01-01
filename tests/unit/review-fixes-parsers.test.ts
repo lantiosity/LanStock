@@ -35,6 +35,33 @@ describe('审阅问题回归：型号/金额/订单/二维码/BOM 解析边界',
     expect(parsed?.lines.every((line) => Number.isFinite(line.unitPrice))).toBe(true);
   });
 
+  it('自由订单文本不把型号/封装中的 x 当数量，独立 x 与中文单位仍能识别', () => {
+    const parsed = parseOrderFreeform(
+      [
+        'C1234 MAX485ESA 10 0.85',
+        'C5678 HX711 10 0.85',
+        'C6789 LQFP-48 7x7 10 0.5',
+        'C7777 2x20P 50 0.5',
+        'C25804 CL10B104KB8NNNC 100个 0603 0.0043',
+        'C9999 25只 0.5',
+        'C1111 LM358 x10 0.5'
+      ].join('\n')
+    );
+    expect(parsed?.lines).toHaveLength(7);
+    expect(parsed?.lines[0]).toMatchObject({ lcscCode: 'C1234', mpn: 'MAX485ESA', qty: 10, unitPrice: 0.85 });
+    expect(parsed?.lines[1]).toMatchObject({ lcscCode: 'C5678', mpn: 'HX711', qty: 10, unitPrice: 0.85 });
+    expect(parsed?.lines[2]).toMatchObject({ lcscCode: 'C6789', qty: 10, unitPrice: 0.5 });
+    expect(parsed?.lines[3]).toMatchObject({ lcscCode: 'C7777', qty: 50, unitPrice: 0.5 });
+    expect(parsed?.lines[4]).toMatchObject({
+      lcscCode: 'C25804',
+      mpn: 'CL10B104KB8NNNC',
+      qty: 100,
+      unitPrice: 0.0043
+    });
+    expect(parsed?.lines[5]).toMatchObject({ lcscCode: 'C9999', qty: 25, unitPrice: 0.5 });
+    expect(parsed?.lines[6]).toMatchObject({ lcscCode: 'C1111', qty: 10, unitPrice: 0.5 });
+  });
+
   it('空格分隔的键值二维码保留全部字段', () => {
     const parsed = parseQrPayload('pc:C8734 qty:10 pm:STM32F103C8T6 pdi:P-01 on:SO123');
     expect(parsed.kind).toBe('package');
