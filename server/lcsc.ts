@@ -296,11 +296,14 @@ function mapPriceTiers(productVO: Record<string, unknown>): LcscPriceTier[] {
   for (const raw of rawList) {
     const record = asRecord(raw);
     if (!record) continue;
-    // 按站点原始数值语义（Number(...)）转换，仅保留三项均为有限数的阶梯。
-    const start = Number(record.startPurchasedNumber);
-    const end = Number(record.endPurchasedNumber ?? -1);
-    const price = Number(record.productPrice);
-    if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(price)) continue;
+    // 空字符串 / null 不得被 Number() 静默转换成 0 价格或 0 起订量。
+    const start = finiteOrNull(record.startPurchasedNumber);
+    const end =
+      record.endPurchasedNumber === null || record.endPurchasedNumber === undefined || record.endPurchasedNumber === ''
+        ? -1
+        : finiteOrNull(record.endPurchasedNumber);
+    const price = finiteOrNull(record.productPrice);
+    if (start === null || start < 0 || end === null || price === null || price < 0) continue;
     tiers.push({ start, end, price });
   }
   tiers.sort((a, b) => a.start - b.start);
@@ -430,12 +433,12 @@ function mapLcedaPriceTiers(raw: unknown): LcscPriceTier[] {
   for (const entry of list) {
     const record = asRecord(entry);
     if (!record) continue;
-    const start = Number(record.startNumber);
-    const rawEnd = Number(record.endNumber ?? -1);
-    const price = Number(record.price);
-    if (!Number.isFinite(start) || start < 0 || !Number.isFinite(price) || price < 0) continue;
+    const start = finiteOrNull(record.startNumber);
+    const rawEnd = finiteOrNull(record.endNumber);
+    const price = finiteOrNull(record.price);
+    if (start === null || start < 0 || price === null || price < 0) continue;
     // 上游用 -5 / -100 等非正数表示“无上限”，这里统一归一化为 -1。
-    const end = Number.isFinite(rawEnd) && rawEnd > 0 ? rawEnd : -1;
+    const end = rawEnd !== null && rawEnd > 0 ? rawEnd : -1;
     tiers.push({ start, end, price });
   }
   tiers.sort((a, b) => a.start - b.start);
@@ -980,13 +983,13 @@ export function mapQueryProduct(raw: unknown, expectedCode = ''): LcscProduct | 
   for (const rawTier of rawTiers) {
     const tier = asRecord(rawTier);
     if (!tier) continue;
-    const startUnits = Number(tier.startPurchasedNumber ?? tier.spNumber);
-    const endUnits = Number(tier.endPurchasedNumber ?? tier.epNumber ?? -1);
-    const price = Number(tier.productPrice ?? tier.thePrice);
-    if (!Number.isFinite(startUnits) || startUnits < 0 || !Number.isFinite(price) || price < 0) continue;
+    const startUnits = finiteOrNull(tier.startPurchasedNumber ?? tier.spNumber);
+    const endUnits = finiteOrNull(tier.endPurchasedNumber ?? tier.epNumber);
+    const price = finiteOrNull(tier.productPrice ?? tier.thePrice);
+    if (startUnits === null || startUnits < 0 || price === null || price < 0) continue;
     priceTiers.push({
       start: startUnits * ratio,
-      end: Number.isFinite(endUnits) && endUnits > 0 ? endUnits * ratio : -1,
+      end: endUnits !== null && endUnits > 0 ? endUnits * ratio : -1,
       price
     });
   }

@@ -64,6 +64,8 @@ export interface ServerStoragePutInput {
 export interface ServerStorageService {
   /** 公开状态：是否启用以及服务器显示名称（不包含令牌或数据）。 */
   status(): ServerStorageStatusResponse;
+  /** 仅校验访问令牌（不读取数据），供大请求体解析之前鉴权。 */
+  authorize(accessToken: string): void;
   /** 读取当前快照；accessToken 来自 Authorization Bearer。 */
   get(accessToken: string): Promise<ServerStorageGetResponse>;
   /** 以 baseRevision 做乐观锁保存完整快照。 */
@@ -224,6 +226,10 @@ function validateImageAsset(value: unknown, expectedId: string): ImageAsset {
   if (typeof value.updatedAt !== 'string' || value.updatedAt.length === 0) {
     invalidFormat('imageAsset.updatedAt 必须为非空字符串');
   }
+  if (value.url.length > 2048) invalidFormat('imageAsset.url 过长');
+  if (value.updatedAt.length > 64 || !Number.isFinite(Date.parse(value.updatedAt))) {
+    invalidFormat('imageAsset.updatedAt 必须为合法时间字符串');
+  }
   const encoded = value.dataUrl.slice(dataUrlMatch[0].length);
   const decoded = decodeStrictBase64(encoded);
   if (!decoded) {
@@ -235,7 +241,17 @@ function validateImageAsset(value: unknown, expectedId: string): ImageAsset {
   if (decoded.length !== value.bytes) {
     invalidFormat('imageAsset.bytes 与实际图片数据长度不一致');
   }
-  return value as unknown as ImageAsset;
+  // 只返回规范字段，丢弃客户端夹带的多余字段，避免绕过体积/结构限制写入磁盘。
+  return {
+    format: STORAGE_IMAGE_ASSET_FORMAT,
+    version: 1,
+    id: expectedId,
+    url: value.url,
+    dataUrl: value.dataUrl,
+    contentType: value.contentType as string,
+    bytes: value.bytes,
+    updatedAt: value.updatedAt
+  } satisfies ImageAsset;
 }
 
 /**
@@ -389,6 +405,8 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
   let cached: StoredSnapshot | null = null;
   let cachedSignature: SnapshotFileSignature | null = null;
   let writeTail: Promise<void> = Promise.resolve();
+  /** 首次写入前建立主图配额基线，之后随每次成功写入增量维护，避免每次全量 stat。 */
+  let imageUsageCache: { files: number; bytes: number } | null = null;
 
   /** 串行化读写，保证并发 PUT 时修订号判断与文件写入原子一致。 */
   function enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -452,9 +470,9 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
     try {
       await fsp.mkdir(dir, { recursive: true });
       await fsp.writeFile(tempPath, JSON.stringify(snapshot), { encoding: 'utf8', mode: 0o600 });
-      // 记录临时文件签名：rename 后 inode 不变，可准确对应刚写入的快照内容。
-      const stats = await fsp.stat(tempPath);
       await fsp.rename(tempPath, filePath);
+      // rename 会更新目录项 ctime；必须在重命名后取签名，才能与下次读取时 stat(filePath) 一致。
+      const stats = await fsp.stat(filePath);
       return signatureOfStats(stats);
     } catch {
       await fsp.rm(tempPath, { force: true }).catch(() => undefined);
@@ -491,6 +509,9 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
   return {
     status(): ServerStorageStatusResponse {
       return { enabled, name };
+    },
+    authorize(accessToken: string): void {
+      authenticate(accessToken);
     },
 
     async get(accessToken: string): Promise<ServerStorageGetResponse> {
@@ -542,24 +563,27 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
     async getImageAsset(accessToken: string, idRaw: string): Promise<ServerStorageImageAssetResponse> {
       authenticate(accessToken);
       const id = validateImageAssetId(idRaw);
-      let raw: string;
-      try {
-        raw = await fsp.readFile(imageFilePath(id), 'utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { asset: null };
-        throw new StorageServiceError(500, 'INTERNAL', '读取团队服务器主图资产失败');
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        throw new StorageServiceError(500, 'INTERNAL', '团队服务器主图资产文件损坏，无法读取');
-      }
-      try {
-        return { asset: validateImageAsset(parsed, id) };
-      } catch {
-        throw new StorageServiceError(500, 'INTERNAL', '团队服务器主图资产文件损坏，无法读取');
-      }
+      // 与主图写入/快照重命名共用串行队列，避免 Windows 上并发读与 rename 产生 EPERM/EBUSY。
+      return enqueue(async () => {
+        let raw: string;
+        try {
+          raw = await fsp.readFile(imageFilePath(id), 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { asset: null };
+          throw new StorageServiceError(500, 'INTERNAL', '读取团队服务器主图资产失败');
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          throw new StorageServiceError(500, 'INTERNAL', '团队服务器主图资产文件损坏，无法读取');
+        }
+        try {
+          return { asset: validateImageAsset(parsed, id) };
+        } catch {
+          throw new StorageServiceError(500, 'INTERNAL', '团队服务器主图资产文件损坏，无法读取');
+        }
+      });
     },
 
     async putImageAsset(
@@ -583,18 +607,27 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
             throw new StorageServiceError(500, 'INTERNAL', '读取团队服务器主图资产失败，请检查存储目录权限');
           }
         }
-        // 配额：按 images/ 目录内资产 JSON 的磁盘占用计算；覆盖同一资产只计算增量，不重复占用配额。
-        const usage = await measureImagesUsage();
+        // 配额：按 images/ 目录内资产 JSON 的磁盘占用（缓存基线 + 增量）计算；
+        // 覆盖同一资产只计算增量，不重复占用配额。首次先建立基线，之后不再每次全量 stat。
+        if (imageUsageCache === null) imageUsageCache = await measureImagesUsage();
+        let usage = imageUsageCache;
         const projectedFiles = usage.files + (existingBytes === null ? 1 : 0);
         const projectedBytes = usage.bytes - (existingBytes ?? 0) + nextBytes;
-        if (projectedFiles > maxImageFiles) {
+        if (projectedFiles > maxImageFiles || projectedBytes > maxImageTotalBytes) {
+          // 管理员可能在外部清理了主图：超限时重扫一次，避免缓存过期导致误拒绝。
+          usage = await measureImagesUsage();
+          imageUsageCache = usage;
+        }
+        const finalProjectedFiles = usage.files + (existingBytes === null ? 1 : 0);
+        const finalProjectedBytes = usage.bytes - (existingBytes ?? 0) + nextBytes;
+        if (finalProjectedFiles > maxImageFiles) {
           throw new StorageServiceError(
             413,
             'STORAGE_QUOTA_EXCEEDED',
             `团队服务器主图资产数量已达上限（${maxImageFiles} 个），请管理员清理后再试`
           );
         }
-        if (projectedBytes > maxImageTotalBytes) {
+        if (finalProjectedBytes > maxImageTotalBytes) {
           throw new StorageServiceError(
             413,
             'STORAGE_QUOTA_EXCEEDED',
@@ -606,6 +639,7 @@ export function createServerStorage(options: ServerStorageOptions = {}): ServerS
           await fsp.mkdir(imagesDir, { recursive: true });
           await fsp.writeFile(tempPath, serialized, { encoding: 'utf8', mode: 0o600 });
           await fsp.rename(tempPath, target);
+          imageUsageCache = { files: finalProjectedFiles, bytes: finalProjectedBytes };
         } catch {
           await fsp.rm(tempPath, { force: true }).catch(() => undefined);
           throw new StorageServiceError(500, 'INTERNAL', '保存团队服务器主图资产失败，请检查存储目录权限');

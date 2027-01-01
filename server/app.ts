@@ -397,10 +397,27 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const defaultJsonParser = express.json({ limit: JSON_BODY_LIMIT });
   const storageJsonParser = express.json({ limit: STORAGE_JSON_BODY_LIMIT });
   const gitPutJsonParser = express.json({ limit: GIT_PUT_JSON_BODY_LIMIT });
-  app.use('/api/storage', storageJsonParser);
-  app.use('/api/git/file/put', gitPutJsonParser);
-  app.use('/api/git/files/put', gitPutJsonParser);
-  app.use('/api', defaultJsonParser);
+  // 大请求体仅在精确路由上解析；团队存储先校验启用状态与 Bearer 令牌，再读取/解析请求体，避免未认证 OOM。
+  const isLargeStorageBody = (req: Request): boolean =>
+    req.method === 'PUT' &&
+    /^\/api\/storage\/(?:data|assets\/[^/]+)\/?$/.test(req.originalUrl.split('?')[0]);
+  const isLargeGitBody = (req: Request): boolean =>
+    req.method === 'POST' && /^\/api\/git\/files?\/put\/?$/.test(req.originalUrl.split('?')[0]);
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (isLargeStorageBody(req) || isLargeGitBody(req)) {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
+  const requireStorageAuth = (req: Request, _res: Response, next: NextFunction) => {
+    try {
+      storage.authorize(readBearerToken(req));
+      next();
+    } catch (error) {
+      next(error);
+    }
+  };
 
   /* ------------------------------ 健康检查 ------------------------------ */
 
@@ -451,6 +468,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.put(
     '/api/storage/data',
+    requireStorageAuth,
+    storageJsonParser,
     wrap(async (req, res) => {
       const body = readJsonObject(req);
       const baseRevision = body.baseRevision;
@@ -475,6 +494,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.put(
     '/api/storage/assets/:id',
+    requireStorageAuth,
+    storageJsonParser,
     wrap(async (req, res) => {
       const rawId = req.params.id;
       const id = Array.isArray(rawId) ? (rawId[0] ?? '') : rawId;
@@ -678,6 +699,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.post(
     '/api/git/file/put',
+    gitPutJsonParser,
     wrap(async (req, res) => {
       const body = readJsonObject(req);
       const provider = requireProviderField(body);
@@ -707,6 +729,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.post(
     '/api/git/files/put',
+    gitPutJsonParser,
     wrap(async (req, res) => {
       const body = readJsonObject(req);
       const provider = requireProviderField(body);

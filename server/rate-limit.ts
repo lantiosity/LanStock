@@ -80,13 +80,15 @@ export function createRateLimiter(options: RateLimiterOptions = {}): RateLimiter
         if (!entry) {
           entry = { windowStart: current, resetAt: current + rule.windowMs, count: 0 };
           entries.set(key, entry);
-          // 新 key 最后插入，清理时优先淘汰最早的 key，不会立即淘汰当前请求。
-          if (entries.size > maxKeys) prune(current);
         } else {
+          // 窗口重置后刷新插入顺序，避免刚重置的活跃 key 因旧插入位置被 prune 误淘汰。
+          entries.delete(key);
           entry.windowStart = current;
           entry.resetAt = current + rule.windowMs;
           entry.count = 0;
+          entries.set(key, entry);
         }
+        if (entries.size > maxKeys) prune(current);
       }
       entry.count += 1;
       const allowed = entry.count <= rule.limit;
@@ -125,9 +127,29 @@ export const RATE_LIMIT_MESSAGE = '请求过于频繁，请稍后重试';
  */
 export function resolveRateLimitKey(req: Request): string {
   const ip = typeof req.ip === 'string' ? req.ip.trim() : '';
-  if (ip) return ip;
+  if (ip) return normalizeRateLimitIp(ip);
   const remote = req.socket?.remoteAddress;
-  return typeof remote === 'string' && remote.trim() !== '' ? remote.trim() : 'unknown';
+  return typeof remote === 'string' && remote.trim() !== '' ? normalizeRateLimitIp(remote.trim()) : 'unknown';
+}
+
+/** IPv6 按 /64 前缀归并，防止同一主机轮换后 64 位地址绕过限流；IPv4 保持原地址。 */
+export function normalizeRateLimitIp(raw: string): string {
+  let ip = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zone = ip.indexOf('%');
+  if (zone >= 0) ip = ip.slice(0, zone);
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  if (mapped) return mapped[1];
+  if (!ip.includes(':')) return ip;
+  const halves = ip.split('::');
+  if (halves.length > 2) return ip;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && head.length !== 8) return ip;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 0 || (halves.length === 2 && missing < 1)) return ip;
+  const groups = [...head, ...Array(missing).fill('0'), ...tail];
+  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return ip;
+  return `${groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, '')).join(':')}::/64`;
 }
 
 export interface RateLimitMiddlewareOptions {
