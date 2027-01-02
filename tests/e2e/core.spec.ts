@@ -1,6 +1,30 @@
 import { expect, test } from '@playwright/test';
 import { closeDrawer, expandOperationCard, manualInbound, seedDemo } from './helpers';
 
+const SCAN_LCSC_PRODUCT = {
+  lcscCode: 'C7420365',
+  mpn: 'SS34',
+  brand: 'MDD(辰达半导体)',
+  pkg: 'SMA(DO-214AC)',
+  category: '肖特基二极管',
+  description: '肖特基二极管 40V 3A SMA',
+  stock: 1000,
+  price: 0.08,
+  priceTiers: [{ start: 1, end: -1, price: 0.08 }],
+  minBuy: 1,
+  moq: 1,
+  unit: '个',
+  stockStatus: 'yes',
+  productUrl: '',
+  imageUrl: '',
+  datasheetUrl: '',
+  params: {},
+  isMro: false,
+  supplier: '立创商城',
+  minPackageQty: 1,
+  minPackageUnit: '个'
+};
+
 test.describe('工作台与库存', () => {
   test('首次访问引导、演示数据、工作台概览与库存筛选', async ({ page }) => {
     await page.goto('/');
@@ -182,6 +206,18 @@ test.describe('入库流程', () => {
   });
 
   test('扫码入库、立创资料补全、重复扫码拦截、撤销与重新扫码', async ({ page }) => {
+    // 核心 E2E 必须离线可复现：固定立创响应，避免真实上游限流或 403 影响扫码入库断言。
+    await page.route('**/*', (route) => {
+      const hostname = new URL(route.request().url()).hostname;
+      return hostname === '127.0.0.1' || hostname === 'localhost' ? route.continue() : route.abort();
+    });
+    await page.route(/\/api\/lcsc\/(?:product|detail|price)\/C7420365$/, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ item: SCAN_LCSC_PRODUCT })
+      })
+    );
     await page.goto('/inbound/scan');
     const gun = page.locator('.scan-gun-input textarea');
     await gun.fill('{on:SO20261228002,pc:C7420365,pm:SS34,qty:100,mc:12,cc:34,pdi:DEMO-SCAN-0001,hp:01}');

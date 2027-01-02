@@ -99,7 +99,9 @@ test.describe('页面切换动画', () => {
     await expect(page.getByRole('heading', { level: 1, name: '库存管理' })).toBeVisible();
     await page.locator('.nav-item', { hasText: '设置' }).click();
     await expect(page).toHaveURL(/\/settings$/);
+    await expect(page.getByRole('heading', { level: 1, name: '设置' })).toBeVisible();
     await expect(page.locator('.page-transition')).toBeVisible();
+    expect((await pageTransitionStyle(page)).direction).toBe('forward');
 
     await page.goBack();
     await expect(page).toHaveURL(/\/inventory$/);
